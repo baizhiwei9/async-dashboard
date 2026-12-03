@@ -151,6 +151,10 @@ class DashboardAPI:
             if resource == "publish":
                 return await self._post(req, self._publish)
             if resource == "sync":
+                if req.method == "GET":
+                    return await self._sync_state(req)
+                if path.rstrip("/").endswith("/retry"):
+                    return await self._post(req, self._retry)
                 return await self._post(req, self._sync)
             if resource == "servers":
                 return await self._post(req, self._server)
@@ -280,6 +284,27 @@ class DashboardAPI:
                                        server)
         return Response.json({"server": server, "since": since, "facts": rows,
                               "count": len(rows)})
+
+    async def _sync_state(self, req: Request) -> Response:
+        """同步账本：某天 / 某 domain 的数据到底同步到 Server 没有。"""
+        server = req.query.get("server") or ""
+        if self.role != "main":
+            server = self.server_id
+        got = await asyncio.to_thread(
+            self.dash.sync_status,
+            date=req.query.get("date") or "",
+            domain=req.query.get("domain") or "",
+            status=req.query.get("status") or "",
+            server=server)
+        return Response.json({"ok": True, "role": self.role, **got})
+
+    async def _retry(self, payload: Any, req: Request) -> Response:
+        payload = payload if isinstance(payload, dict) else {}
+        date = payload.get("date") or req.query.get("date") or ""
+        domain = payload.get("domain") or req.query.get("domain") or ""
+        got = await asyncio.to_thread(self.dash.sync_pending,
+                                      date=date, domain=domain, force=True)
+        return Response.json({"ok": True, **got})
 
     # ── 写 ──
     async def _write_message(self, payload: Any, req: Request) -> Response:
