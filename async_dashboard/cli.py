@@ -38,7 +38,8 @@ from .storage import backend_from_spec
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
-               "password", "image_retention_days", "write_retry_after")
+               "password", "image_retention_days", "write_retry_after",
+               "machine_tokens")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -71,6 +72,23 @@ def build_dashboard(args) -> AsyncDashboard:
                   ("write_retry_after", "write_retry_after")):
         if not cfg.get(k) and sec.get(sk):
             cfg[k] = sec[sk]
+    # 按机器名的密钥只从仓外 secrets.json / 环境变量来，不进命令行历史
+    try:
+        got_tokens = settings.machine_tokens()
+    except settings.SettingsError as e:
+        print("[async-dashboard] %s" % e, file=sys.stderr)
+        got_tokens = {}
+    if not cfg.get("machine_tokens") and got_tokens:
+        cfg["machine_tokens"] = got_tokens
+    if not isinstance(cfg.get("machine_tokens"), dict):
+        cfg["machine_tokens"] = {}
+    for item in getattr(args, "machine_token", None) or []:
+        name, sep, val = str(item).partition("=")
+        if not sep or not name.strip() or not val.strip():
+            print("[async-dashboard] --machine-token 需要 NAME=TOKEN：%s" % item,
+                  file=sys.stderr)
+            continue
+        cfg["machine_tokens"][name.strip()] = val.strip()
     storage = cfg.pop("storage", "memory")
     if isinstance(storage, str):
         storage = backend_from_spec(storage)
@@ -131,6 +149,9 @@ def main(argv=None) -> int:
         sp.add_argument("--write-retry-after", dest="write_retry_after",
                         type=int, default=None,
                         help="写文件忙时让客户端等多少秒再来（默认 300）")
+        sp.add_argument("--machine-token", dest="machine_token", action="append",
+                        metavar="NAME=TOKEN", default=None,
+                        help="按机器名的密钥（可重复；一般放仓外 secrets.json）")
 
     sp = sub.add_parser("serve", help="起 API + 看板")
     add_common(sp)
