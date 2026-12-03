@@ -27,7 +27,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .auth import KeyStore
-from .bundles import BundleStore
+from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleStore,
+                      normalize_retention_days)
 from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
@@ -61,7 +62,8 @@ class AsyncDashboard:
                  sync_timeout: float = 5.0, files_roots=None,
                  sync_targets=None, max_sync_attempts: int = 5,
                  machine: str = "", client_id: str = "", client_secret: str = "",
-                 password: str = "", sync_policy=None, bundle_root: str = ""):
+                 password: str = "", sync_policy=None, bundle_root: str = "",
+                 image_retention_days=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -91,7 +93,12 @@ class AsyncDashboard:
             targets = SyncTarget.parse(targets)
         self.sync_targets = list(targets)
         self.keys = KeyStore(self.storage)
-        self.bundles = BundleStore(self.storage, bundle_root)
+        # 服务端收到别家图片最多留一周（默认 7，可配，上限 7；0=关掉自动清理）
+        if image_retention_days is None:
+            image_retention_days = os.environ.get("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS")
+        self.image_retention_days = normalize_retention_days(image_retention_days)
+        self.bundles = BundleStore(self.storage, bundle_root,
+                                   image_retention_days=self.image_retention_days)
         self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
@@ -229,6 +236,30 @@ class AsyncDashboard:
 
     def delete_image(self, tab_id: str, name: str) -> bool:
         return self.bundles.delete_image(tab_id, name)
+
+    # ── 图片保留期：服务端到期自动删 ──
+    def purge_images(self, days=None) -> Dict[str, Any]:
+        """立刻清理超过保留期的图片；``days`` 只用于临时覆盖默认值。"""
+        return self.bundles.purge_images(days)
+
+    def image_purge_worker(self, interval: float = PURGE_INTERVAL,
+                           once: bool = False) -> Dict[str, Any]:
+        """常驻清理线程：先扫一遍，之后每 ``interval`` 秒扫一次。
+
+        只有主 Server 的角色会默认开启（见 :meth:`serve`）；分散节点上的图是
+        自己产出的，删本地文件没意义。``once=True`` 只跑一轮，给测试和 CLI 用。
+        """
+        if self.image_retention_days <= 0:
+            return {"skipped": "disabled"}
+        last: Dict[str, Any] = {}
+        while True:
+            try:
+                last = self.purge_images()
+            except Exception as e:                            # noqa: BLE001
+                last = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+            if once:
+                return last
+            time.sleep(max(60.0, float(interval)))
 
     def sync_images_once(self) -> Dict[str, Any]:
         """把本机登记的图片推到主 Server；同一 sha 不重复推。
@@ -751,14 +782,28 @@ class AsyncDashboard:
 
     def serve(self, sync_every: float = 0) -> None:
         self.bootstrap()
+        if self.role == "main" and self.image_retention_days > 0:
+            threading.Thread(target=self.image_purge_worker, daemon=True,
+                             name="image-purge").start()
         if sync_every and float(sync_every) > 0:
             threading.Thread(target=self.sync_worker,
                              args=(float(sync_every), False, ""),
                              daemon=True).start()
         run_server(self.host, self.port, self.api().handle)
 
+    async def _image_purge_loop(self, interval: float = PURGE_INTERVAL) -> None:
+        """异步版清理：先扫一遍，之后定时扫；异常吞掉不影响服务。"""
+        while True:
+            try:
+                await asyncio.to_thread(self.purge_images)
+            except Exception:                                 # noqa: BLE001
+                pass
+            await asyncio.sleep(max(60.0, float(interval)))
+
     async def serve_async(self) -> None:
         from .http import AsyncHTTPServer
         self.bootstrap()
+        if self.role == "main" and self.image_retention_days > 0:
+            asyncio.create_task(self._image_purge_loop())
         srv = AsyncHTTPServer(self.host, self.port, self.api().handle)
         await srv.serve_forever()

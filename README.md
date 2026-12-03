@@ -393,6 +393,20 @@ python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
 
 扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
 
+### 服务端保留期：最多一周，到期自动删
+
+别人推上来的图片不长期占盘：主 Server 每小时扫一次 `images`，把超过保留期的
+**文件 + 登记行一起删**。
+
+| 项 | 值 |
+|---|---|
+| 默认 / 上限 | **7 天**（配 8、30 也只按 7 算） |
+| 关掉 | 填 `0`（不推荐） |
+| 配置 | `--image-retention-days` > `ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS` > `center.image_retention_days` |
+| 手动清 | `POST /api/v1/images/purge`（要 admin token）或 `image purge` |
+
+清理只在 `role=main` 上自动跑；本地客户端 `out/` 与账本不动。详见 `docs/DEPLOY.md`。
+
 **分布式节点自动补推**：本机 `put_images()` / `image push` 落库后，跑
 `sync`、`sync-worker` 或 `serve --sync-every N` 时会把本机图片先推到主 Server
 （同一 sha256 不重复推），然后才推 panel —— 主站收到 `source=/files/bundles/...`

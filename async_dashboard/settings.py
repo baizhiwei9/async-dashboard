@@ -36,6 +36,7 @@
     url             ASYNC_DASHBOARD_URL / ASYNC_DASHBOARD_CENTER / DASH_INGEST_URL
     token           ASYNC_DASHBOARD_TOKEN / ASYNC_DASHBOARD_CENTER_TOKEN / DASH_INGEST_TOKEN
     password        ASYNC_DASHBOARD_PASSWORD
+    image_retention_days  ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS（服务端图片保留天数，默认 7、上限 7）
     client_id       ASYNC_DASHBOARD_CLIENT_ID
     client_secret   ASYNC_DASHBOARD_CLIENT_SECRET
     dashboard_url   ASYNC_DASHBOARD_DASHBOARD_URL
@@ -64,6 +65,7 @@ _ENV_KEYS = {
     "client_id": ("ASYNC_DASHBOARD_CLIENT_ID",),
     "client_secret": ("ASYNC_DASHBOARD_CLIENT_SECRET",),
     "dashboard_url": ("ASYNC_DASHBOARD_DASHBOARD_URL",),
+    "image_retention_days": ("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS",),
 }
 
 

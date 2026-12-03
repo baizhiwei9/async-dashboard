@@ -356,9 +356,21 @@ class DashboardAPI:
 
         与 bundle 的区别：bundle 要求 zip 里必须有 index.html，图片只是附件；这里
         只有图片也能单独成为一页（自动注册 ``image`` 窗口）。
+
+        服务端保留期：``POST /api/v1/images/purge`` 立即清掉超过保留期的图；
+        保留天数默认 7 天（上限 7，``AsyncDashboard(image_retention_days=...)`` /
+        ``ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS`` / CLI ``--image-retention-days``）。
         """
         parts = _split(req.path)
         rest = parts[3:] if len(parts) > 3 else []
+        if rest[:1] == ["purge"]:                      # 保留期清理（服务端运维口）
+            if req.method != "POST":
+                return Response.error("只支持 POST", 405)
+            if not self._write_ok(req):
+                return Response.error("清理需要 token（X-Dashboard-Token）", 401)
+            got = await asyncio.to_thread(self.dash.purge_images)
+            got.update(ok=True, retention_days=self.dash.image_retention_days)
+            return Response.json(got)
         tab = rest[0] if rest else ""
         tab = tab or str(req.query.get("tab") or "")
         if req.method == "GET":
@@ -369,7 +381,8 @@ class DashboardAPI:
                 doc["url"] = "/files/bundles/%s/%s" % (doc.get("tab"),
                                                        doc.get("name"))
             return Response.json({"ok": True, "tab": tab, "images": got,
-                                  "count": len(got)})
+                                  "count": len(got),
+                                  "retention_days": self.dash.image_retention_days})
         if not self._write_ok(req):
             return Response.error("写接口需要 token（X-Dashboard-Token）", 401)
         if not tab:
