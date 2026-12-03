@@ -229,3 +229,20 @@ with lock.write(): ...
 - `iframe` 缺 `src`、图片缺地址、图例为空 → 展示样例并写明缺什么。
 
 目的是让新接入的任务先看到「应该长什么样」，而不是空白页。
+## 十、客户端密钥与机器名
+
+### 密钥
+
+- 每个 client 一条 `clients/<id>`：`machine`、`salt`、`secret_hash`、`enabled`、`scopes`；
+- 签发只返回一次明文 secret；校验 `hmac.compare_digest`；吊销置 `enabled=false`；
+- 请求头 `X-Dashboard-Client` + `X-Dashboard-Secret`（或 `Authorization: Bearer id:secret`）；
+- client 只能写/同步自己 `machine` 的数据，跨机器 403；
+- admin token（`X-Dashboard-Token`）用于 `keys` 管理与兜底。
+
+### 机器名
+
+- `Label` / `Panel` / `Fact` / 账本都带 `machine`；
+- 默认取 `ASYNC_DASHBOARD_MACHINE`，否则主机名；子类可显式指定；
+- 渲染器**不输出** machine / server；
+- `GET /api/v1/machines`、`/machines/<name>`、`tabs?machine=`、`sync/retry?machine=`；
+- 同步账本键：`server|machine|domain|date|target`。
