@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""命令行入口：serve / render / sync / push / demo。
+
+    python -m async_dashboard serve  --config dashboard.json
+    python -m async_dashboard serve  --storage file:/var/lib/dash/dash.json --port 8790
+    python -m async_dashboard render --storage file:/var/lib/dash/dash.json -o index.html
+    python -m async_dashboard sync   --config dashboard.json
+    python -m async_dashboard push   --url http://main:8790 --token x --file payload.json
+    python -m async_dashboard demo   --out demo.html      # 生成一页演示看板
+
+配置文件（JSON）字段与 ``AsyncDashboard`` 参数一致：
+    {"storage": "file:/var/lib/dash/dash.json", "role": "distributed",
+     "server_id": "nas", "upstream": "http://main:8790", "token": "...",
+     "host": "0.0.0.0", "port": 8790, "title": "我的看板"}
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any, Dict
+
+from .client import DashboardClient
+from .dashboard import AsyncDashboard
+from .model import Label, Message, Panel
+from .storage import backend_from_spec
+
+CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
+               "title", "sync_timeout")
+
+
+def load_config(path: str) -> Dict[str, Any]:
+    if not path:
+        return {}
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError) as e:
+        print("[async-dashboard] 配置读不了：%s" % e, file=sys.stderr)
+        return {}
+
+
+def build_dashboard(args) -> AsyncDashboard:
+    cfg = load_config(args.config)
+    for k in CONFIG_KEYS:
+        v = getattr(args, k, None)
+        if v not in (None, ""):
+            cfg[k] = v
+    storage = cfg.pop("storage", "memory")
+    if isinstance(storage, str):
+        storage = backend_from_spec(storage)
+    cfg.setdefault("role", "main")
+    cfg.setdefault("host", "127.0.0.1")
+    cfg.setdefault("port", 8790)
+    return AsyncDashboard(storage=storage, **{k: v for k, v in cfg.items()
+                                              if k in CONFIG_KEYS and k != "storage"})
+
+
+def seed_demo(dash: AsyncDashboard) -> None:
+    """生成一页演示：覆盖所有窗口类型 + 一个空标签的范本样。"""
+    dash.write_message(Message(
+        tab_id="overview", tab_title="总览", order=10,
+        panels=[
+            Panel(id="kpi", label_id="overview", title="核心指标", kind="html", order=1,
+                  content='<div class="sample-grid">'
+                          '<div class="sample-kpi"><b>样本</b><span>128</span></div>'
+                          '<div class="sample-kpi"><b>命中率</b><span>64.1%</span></div>'
+                          '<div class="sample-kpi"><b>状态</b><span>运行中</span></div></div>'),
+            Panel(id="trend", label_id="overview", title="趋势（示例 iframe）", kind="iframe",
+                  order=2, source="about:blank", height="220"),
+            Panel(id="legend", label_id="overview", title="图例", kind="legend", order=3,
+                  content=json.dumps([{"label": "机会", "color": "#37b26c", "value": "12"},
+                                      {"label": "中性", "color": "#4a90e2", "value": "31"},
+                                      {"label": "风险", "color": "#e05a5a", "value": "7"}],
+                                     ensure_ascii=False)),
+            Panel(id="tpl", label_id="overview", title="模板型窗口", kind="template", order=4,
+                  content="<div>今日信号 <b>{{signal}}</b>，置信度 {{score}}</div>",
+                  sample="<div>今日信号 <b>BUY</b>，置信度 0.83（示例）</div>"),
+        ]))
+    dash.write_message(Message(
+        tab_id="empty_tab", tab_title="待接入标签", order=20, panels=[]))
+    print("[async-dashboard] demo 已写入：overview / empty_tab")
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="async-dashboard")
+    p.add_argument("--config", default="", help="JSON 配置文件")
+    sub = p.add_subparsers(dest="cmd")
+
+    def add_common(sp):
+        sp.add_argument("--storage", default=None,
+                        help="memory | file:/path.json | sqlite:/path.db")
+        sp.add_argument("--role", default=None, choices=["main", "distributed"])
+        sp.add_argument("--server-id", dest="server_id", default=None)
+        sp.add_argument("--upstream", default=None)
+        sp.add_argument("--token", default=None)
+        sp.add_argument("--title", default=None)
+
+    sp = sub.add_parser("serve", help="起 API + 看板")
+    add_common(sp)
+    sp.add_argument("--host", default=None)
+    sp.add_argument("--port", type=int, default=None)
+    sp.add_argument("--demo", action="store_true", help="先写入演示标签再起服务")
+
+    sp = sub.add_parser("render", help="渲染成 HTML 文件")
+    add_common(sp)
+    sp.add_argument("-o", "--out", default="dashboard.html")
+    sp.add_argument("--scope", default="all")
+    sp.add_argument("--demo", action="store_true")
+
+    sp = sub.add_parser("sync", help="把本机数据同步到主 Server")
+    add_common(sp)
+
+    sp = sub.add_parser("push", help="推一条消息或一批事实行")
+    sp.add_argument("--url", required=True)
+    sp.add_argument("--token", default="")
+    sp.add_argument("--server-id", dest="server_id", default="")
+    sp.add_argument("--file", required=True, help="JSON 文件（消息或事实 payload）")
+    sp.add_argument("--timeout", type=float, default=5.0)
+
+    sp = sub.add_parser("demo", help="生成演示 HTML")
+    sp.add_argument("-o", "--out", default="demo.html")
+
+    args = p.parse_args(argv)
+    if not args.cmd:
+        p.print_help()
+        return 2
+
+    if args.cmd == "push":
+        with open(os.path.expanduser(args.file), encoding="utf-8") as f:
+            payload = json.load(f)
+        client = DashboardClient(args.url, args.token, timeout=args.timeout,
+                                 server_id=args.server_id)
+        if isinstance(payload, dict) and ("tab" in payload or "panels" in payload):
+            got = client.push_message_sync(Message.from_dict(payload))
+        else:
+            got = client.publish_sync(payload)
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
+    if args.cmd == "demo":
+        dash = AsyncDashboard(storage=None)
+        seed_demo(dash)
+        html = dash.render("all")
+        with open(os.path.expanduser(args.out), "w", encoding="utf-8") as f:
+            f.write(html)
+        print("[async-dashboard] 已写出 %s（%d 字节）" % (args.out, len(html.encode())))
+        return 0
+
+    dash = build_dashboard(args)
+    if getattr(args, "demo", False):
+        seed_demo(dash)
+    if args.cmd == "render":
+        html = dash.render(args.scope)
+        out = os.path.expanduser(args.out)
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(html)
+        print("[async-dashboard] 已写出 %s（%d 字节）" % (out, len(html.encode())))
+        return 0
+    if args.cmd == "sync":
+        got = dash.sync_once()
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+    if args.cmd == "serve":
+        print("[async-dashboard] %s role=%s server=%s storage=%s → http://%s:%s"
+              % (dash.title, dash.role, dash.server_id,
+                 getattr(dash.storage, "name", "?"), dash.host, dash.port))
+        dash.serve()
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
