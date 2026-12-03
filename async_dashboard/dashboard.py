@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from .auth import KeyStore
 from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
@@ -54,7 +55,8 @@ class AsyncDashboard:
                  upstream: str = "", token: str = "", title: str = "Async Dashboard",
                  host: str = "127.0.0.1", port: int = 8790,
                  sync_timeout: float = 5.0, files_roots=None,
-                 sync_targets=None, max_sync_attempts: int = 5):
+                 sync_targets=None, max_sync_attempts: int = 5,
+                 machine: str = "", client_id: str = "", client_secret: str = ""):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -63,6 +65,10 @@ class AsyncDashboard:
         self.role = role if role in ("main", "distributed") else "main"
         default_id = "main" if self.role == "main" else socket.gethostname()
         self.server_id = as_id(server_id or default_id, fallback="server")
+        self.machine = str(machine or os.environ.get("ASYNC_DASHBOARD_MACHINE")
+                           or default_id)[:64]
+        self.client_id = str(client_id or "")
+        self.client_secret = str(client_secret or "")
         self.upstream = str(upstream or "").rstrip("/")
         self.token = str(token or "")
         self.title = title or "Async Dashboard"
@@ -76,10 +82,13 @@ class AsyncDashboard:
         if targets and not isinstance(targets[0], SyncTarget):
             targets = SyncTarget.parse(targets)
         self.sync_targets = list(targets)
-        self.ledger = SyncLedger(self.storage, self.server_id)
+        self.keys = KeyStore(self.storage)
+        self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
-                                       server_id=self.server_id)
+                                       server_id=self.server_id,
+                                       client_id=self.client_id,
+                                       client_secret=self.client_secret)
                        if self.upstream else None)
         self._booted = False
 
@@ -115,6 +124,8 @@ class AsyncDashboard:
         if not isinstance(label, Label):
             raise TypeError("register_label 需要 Label 或 dict")
         label = label.clean()
+        if not label.machine:
+            label.machine = self.machine
         # server_id 留空 = 全局标签（所有服务器都展示）；子类显式给了才按机器隔离
         self.storage.put(self.NS_LABEL, label.id, label.to_row())
         return label
@@ -128,6 +139,8 @@ class AsyncDashboard:
         panel = panel.clean()
         if not panel.server_id:
             panel.server_id = self.server_id
+        if not panel.machine:
+            panel.machine = self.machine
         self.storage.put(self.NS_PANEL, self.panel_key(panel.label_id, panel.id),
                          panel.to_row())
         return panel
@@ -142,12 +155,15 @@ class AsyncDashboard:
             Message.from_dict(message or {})
         if not msg.server_id:
             msg.server_id = self.server_id
+        if not msg.machine:
+            msg.machine = self.machine
         old = self.storage.get(self.NS_LABEL, msg.tab_id) or {}
         label = Label(
             id=msg.tab_id,
             title=msg.tab_title or old.get("title") or msg.tab_id,
             order=msg.order if msg.order != 100 or not old else old.get("order", 100),
             server_id=msg.server_id or old.get("server_id", ""),
+            machine=msg.machine or old.get("machine", ""),
             visibility=msg.visibility if msg.visibility != "public" or not old
             else old.get("visibility", "public"),
             meta={**_as_dict(old.get("meta")), **msg.meta,
@@ -199,6 +215,7 @@ class AsyncDashboard:
         """
         payload = dict(payload or {})
         server = payload.get("server") or payload.get("server_id") or self.server_id
+        machine = payload.get("machine") or self.machine
         facts: List[Fact] = []
         if isinstance(payload.get("facts"), list):
             for raw in payload["facts"]:
@@ -224,6 +241,8 @@ class AsyncDashboard:
         for f in facts:
             if not f.server_id:
                 f.server_id = self.server_id
+            if not f.machine:
+                f.machine = machine
             self.storage.put(self.NS_FACT, self.fact_key(f), f.to_row())
             written += 1
             groups[(f.domain, f.date)] = groups.get((f.domain, f.date), 0) + 1
@@ -236,12 +255,15 @@ class AsyncDashboard:
             if self.role == "main":
                 # 主 Server 自己就是终点：本地写入即视为已同步（保留可查账本）
                 e = self.ledger.mark_synced(domain, date, "main",
-                                            detail="local(main)", rows=n)
+                                            detail="local(main)", rows=n,
+                                            server=server, machine=machine)
             else:
-                e = self.ledger.mark_pending(domain, date, rows=n)
+                e = self.ledger.mark_pending(domain, date, rows=n,
+                                             server=server, machine=machine)
                 for t in self.sync_targets:
                     if t.enabled and t.name != "main":
-                        self.ledger.mark_pending(domain, date, rows=n, target=t.name)
+                        self.ledger.mark_pending(domain, date, rows=n, target=t.name,
+                                                 machine=machine)
             ledger_state.append(e.to_doc())
 
         result: Dict[str, Any] = {"written": written, "server": server,
@@ -269,11 +291,13 @@ class AsyncDashboard:
         sid = str(doc.get("server_id") or "")
         return sid in ("", scope)
 
-    def tabs(self, scope: str = "all") -> List[Dict[str, Any]]:
+    def tabs(self, scope: str = "all", machine: str = "") -> List[Dict[str, Any]]:
         self.bootstrap()
         out = []
         for doc in self.storage.list(self.NS_LABEL):
             if not self._visible(doc, scope):
+                continue
+            if machine and str(doc.get("machine") or doc.get("server_id") or "") != machine:
                 continue
             out.append({k: doc.get(k) for k in
                         ("id", "title", "order", "server_id", "visibility",
@@ -281,12 +305,14 @@ class AsyncDashboard:
         out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
         return out
 
-    def panels_of(self, tab_id: str, scope: str = "all") -> List[Dict[str, Any]]:
+    def panels_of(self, tab_id: str, scope: str = "all",
+                  machine: str = "") -> List[Dict[str, Any]]:
         docs = self.storage.list(self.NS_PANEL, "%s/" % tab_id)
         out = [{**d, "id": str(d.get("id") or ""),
                 "data": _as_dict(d.get("data")),
                 "meta": _as_dict(d.get("meta"))} for d in docs
-               if self._visible(d, scope)]
+               if self._visible(d, scope)
+               and (not machine or str(d.get("machine") or d.get("server_id") or "") == machine)]
         out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
         return out
 
@@ -300,12 +326,12 @@ class AsyncDashboard:
         doc["panels"] = self.panels_of(tab_id, scope)
         return doc
 
-    def state(self, scope: str = "all") -> Dict[str, Any]:
+    def state(self, scope: str = "all", machine: str = "") -> Dict[str, Any]:
         self.bootstrap()
         tabs = []
-        for t in self.tabs(scope):
+        for t in self.tabs(scope, machine):
             t = dict(t)
-            t["panels"] = self.panels_of(t["id"], scope)
+            t["panels"] = self.panels_of(t["id"], scope, machine)
             tabs.append(t)
         return {
             "name": self.name,
@@ -320,7 +346,7 @@ class AsyncDashboard:
         }
 
     def facts(self, domain: str = "", since: str = "", limit: int = 500,
-              server: str = "", date: str = "") -> List[Dict[str, Any]]:
+              server: str = "", date: str = "", machine: str = "") -> List[Dict[str, Any]]:
         rows = []
         for doc in self.storage.list(self.NS_FACT):
             if domain and doc.get("domain") != domain:
@@ -328,6 +354,8 @@ class AsyncDashboard:
             if server and doc.get("server_id") not in ("", server):
                 continue
             if date and str(doc.get("date") or "") != date:
+                continue
+            if machine and str(doc.get("machine") or doc.get("server_id") or "") != machine:
                 continue
             if since and str(doc.get("updated_at") or "") < since:
                 continue
@@ -361,11 +389,39 @@ class AsyncDashboard:
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
+    def machines(self, date: str = "") -> Dict[str, Any]:
+        """机器名管理：每台机器上有多少 tab/panel/事实、同步状态如何。
+
+        机器名只用于管理，渲染层不会输出它。
+        """
+        agg: Dict[str, Dict[str, Any]] = {}
+
+        def touch(name: Any, field: str, updated: str = "") -> None:
+            key = str(name or self.machine)
+            row = agg.setdefault(key, {"machine": key, "tabs": 0, "panels": 0,
+                                       "facts": 0, "last_seen": ""})
+            row[field] += 1
+            if updated and str(updated) > row["last_seen"]:
+                row["last_seen"] = str(updated)
+
+        for d in self.storage.list(self.NS_LABEL):
+            touch(d.get("machine") or d.get("server_id"), "tabs", d.get("updated_at"))
+        for d in self.storage.list(self.NS_PANEL):
+            touch(d.get("machine") or d.get("server_id"), "panels", d.get("updated_at"))
+        for d in self.storage.list(self.NS_FACT):
+            touch(d.get("machine") or d.get("server_id"), "facts", d.get("updated_at"))
+        for name, row in agg.items():
+            st = self.sync_status(date=date, machine=name)
+            row.update({"synced": st["synced"], "pending": st["pending"],
+                        "failed": st["failed"], "all_synced": st["all_synced"]})
+        return {"total": len(agg),
+                "machines": [agg[k] for k in sorted(agg)]}
+
     # ── 同步账本：当天到底同步到 Server 没有 ──
     def sync_status(self, *, date: str = "", domain: str = "",
-                    status: str = "", server: str = "") -> Dict[str, Any]:
+                    status: str = "", server: str = "", machine: str = "") -> Dict[str, Any]:
         got = self.ledger.entries(server=server or self.server_id, domain=domain,
-                                  date=date, status=status)
+                                  date=date, status=status, machine=machine)
         counts = {s: 0 for s in ("pending", "synced", "failed", "skipped")}
         for e in got:
             counts[e.status] = counts.get(e.status, 0) + 1
@@ -390,13 +446,15 @@ class AsyncDashboard:
                  "quality": f.get("quality") or "ok"} for f in facts or []]
 
     def sync_pending(self, *, date: str = "", domain: str = "",
-                     limit: int = 50, force: bool = False) -> Dict[str, Any]:
+                     limit: int = 50, force: bool = False,
+                     machine: str = "") -> Dict[str, Any]:
         """把 pending/failed 的账本条目补推到主 Server / 额外目标。
 
         - 成功 → ``synced``；失败 → ``failed`` + attempts+1，等下一轮
         - 没配目标 → 保持 pending，返回 ``skipped="no target"``（不伪造成功）
         """
-        entries = self.ledger.entries(server=self.server_id, date=date, domain=domain)
+        entries = self.ledger.entries(server=self.server_id, date=date, domain=domain,
+                                      machine=machine)
         todo = [e for e in entries if e.status in ("pending", "failed")
                 and (force or e.attempts < self.max_sync_attempts)]
         todo.sort(key=lambda e: (e.status != "pending", e.date, e.domain))
@@ -420,7 +478,8 @@ class AsyncDashboard:
                                     "error": "no upstream"})
                     continue
                 facts = self.facts(domain=e.domain, date=e.date,
-                                   server=self.server_id, limit=5000)
+                                   server=self.server_id, limit=5000,
+                                   machine=e.machine)
                 got = self.client.sync_bundle_sync({
                     "server": {"id": self.server_id, "role": self.role,
                                "title": self.title, "url": self.upstream},
@@ -431,14 +490,16 @@ class AsyncDashboard:
                 target = next((t for t in self.sync_targets if t.name == e.target), None)
                 if not target or not target.url:
                     self.ledger.mark_failed(e.domain, e.date, e.target,
-                                            error="target url empty", rows=e.rows)
+                                            error="target url empty", rows=e.rows,
+                                            machine=e.machine)
                     failed += 1
                     results.append({"domain": e.domain, "date": e.date,
                                     "target": e.target, "ok": False,
                                     "error": "target url empty"})
                     continue
                 facts = self.facts(domain=e.domain, date=e.date,
-                                   server=self.server_id, limit=5000)
+                                   server=self.server_id, limit=5000,
+                                   machine=e.machine)
                 client = DashboardClient(target.url, target.token or self.token,
                                          timeout=self.sync_timeout,
                                          server_id=self.server_id)
@@ -450,11 +511,13 @@ class AsyncDashboard:
                 err = "" if ok else str(got.get("error") or got.get("detail") or "")[:300]
             if ok:
                 self.ledger.mark_synced(e.domain, e.date, e.target,
-                                        detail="pushed", rows=e.rows)
+                                        detail="pushed", rows=e.rows,
+                                        machine=e.machine)
                 synced += 1
             else:
                 self.ledger.mark_failed(e.domain, e.date, e.target,
-                                        error=err or "unknown", rows=e.rows)
+                                        error=err or "unknown", rows=e.rows,
+                                        machine=e.machine)
                 failed += 1
             results.append({"domain": e.domain, "date": e.date,
                             "target": e.target, "ok": ok, "error": err})
@@ -482,6 +545,8 @@ class AsyncDashboard:
         """主服务器侧：接收一个分布式节点的整包并落库。"""
         payload = dict(payload or {})
         server = as_id(server, fallback="distributed")
+        machine = ((payload.get("server") or {}).get("machine")
+                   if isinstance(payload.get("server"), dict) else "") or server
         counts = {"labels": 0, "panels": 0, "facts": 0, "messages": 0}
         groups: Dict[tuple, int] = {}
         self.touch_server(payload.get("server") if isinstance(payload.get("server"), dict)
@@ -514,6 +579,7 @@ class AsyncDashboard:
             if f is None:
                 continue
             f.server_id = f.server_id or server
+            f.machine = f.machine or machine
             self.storage.put(self.NS_FACT, self.fact_key(f), f.to_row())
             counts["facts"] += 1
             groups[(f.domain, f.date)] = groups.get((f.domain, f.date), 0) + 1
@@ -521,7 +587,7 @@ class AsyncDashboard:
         for (domain, date), n in groups.items():
             self.ledger.mark_synced(domain, date, "main",
                                     detail="received from %s" % server,
-                                    rows=n, server=server)
+                                    rows=n, server=server, machine=machine)
         return counts
 
     # ── 渲染与服务 ──
