@@ -456,6 +456,29 @@ DELETE /api/v1/embeds/<tab>/<K2>    删掉这一个窗口
 `html`，有 `image_url` 走 `image`，否则 `iframe`）。URL 只允许 `http(s)://` 或站内
 `/` 开头，挡住 `javascript:` 这类。K1+K2 都相同时回 `exists: true` 并照常覆盖。
 
+### 兼容「只存 blob」的媒体服务（X-Token）
+
+有些远端不是 Async Dashboard，而是一个只负责存文件的媒体服务（例如
+`precious-server`：`POST /api/v1/images/{task_key}`）。client 对它也能直接用：
+
+- token 一次发三个 header：`X-Dashboard-Token` / `X-Ingest-Token` / `X-Token`，
+  谁认哪个都行；我们自己的 Server 只读自己认识的那个，多带一个没影响。
+- 响应自动映射成我们的口径：它回 `{id, task_key, filename, sha256, url_path}`，
+  client 给你 `{ok: true, key, key2: "", count: 1, images: [...], url_path, sha256}`；
+  列表 `{task_key, items}` → `{ok: true, key, count, images}`。
+- 错误可判定：401 → `auth_failed`，404 → `unsupported`（bundle/embed 会附
+  `message`：该服务不解包网页包），400 提到文件名 → `bad_filename`（远端只收 ASCII 名）。
+
+```bash
+# 直接把图推到这个媒体服务（tab 就是它的 task_key；文件名请用 ASCII）
+python -m async_dashboard image push --url https://precious.coze.site --token *** \
+    --tab factor_rotation --file factor_board.png
+python -m async_dashboard image list --url https://precious.coze.site --token *** --tab factor_rotation
+```
+
+它没有 `/api/v1/bundles`、`/api/v1/embeds`，所以网页包和嵌入窗口这类仍要走
+Async Dashboard 主站；单页报告可以先做成自包含单 HTML 再当图片传。
+
 ### tab key 已存在：回告「本地已有」+ 飞书提醒
 
 写 bundle / 图片 / 标签时，服务端只看 **tab key**（不看标题）判断是否已有：

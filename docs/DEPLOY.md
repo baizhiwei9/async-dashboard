@@ -226,6 +226,20 @@ POST /api/v1/embeds/<tab>/<K2>     {"url": "https://..."} 或 {"html": "..."}
 不动整页。`kind` 支持 `iframe|html|markdown|image`；URL 必须是 `http(s)://` 或站内
 `/` 开头。
 
+## 九、对接只认 X-Token 的媒体服务
+
+远端若不是 Async Dashboard（例如 `precious-server`，路由
+`POST /api/v1/images/{task_key}`、`GET /api/v1/images/{task_key}`），client 可直接用：
+
+- token 同时发 `X-Dashboard-Token`、`X-Ingest-Token`、`X-Token` 三个 header；
+- 上传响应 `{id, task_key, filename, sha256, url_path}` 自动映射为
+  `{ok, key, key2, count, images, url_path, sha256}`；列表 `{task_key, items}` 同理；
+- 错误带标记：`auth_failed`（401）、`unsupported`（404，bundle/embed 附 `message`）、
+  `bad_filename`（400 且提示文件名非法，远端只收 `字母数字 . _ -`，≤120）；
+- `image list` 先问 `/api/v1/images?tab=`，遇到 404 自动退到 `/api/v1/images/<task_key>`。
+
+这类服务不解包 zip，也没有 tabs/panels：网页包与会话式看板仍需 Async Dashboard 主站。
+
 通知出口：`feishu.webhook`（仓外 secrets，和 center 同一份文件）或
 `ASYNC_DASHBOARD_FEISHU_WEBHOOK`；同一个 (机器, key, 类型) 默认 **10 分钟**只提醒
 一次（`duplicate_throttle`），避免客户端重试把飞书刷爆。关掉提醒：

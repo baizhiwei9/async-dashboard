@@ -294,8 +294,8 @@ def main(argv=None) -> int:
         elif act == "purge":
             got = client._request("POST", "/api/v1/images/purge", None, None)
         elif act == "list":
-            query = ("?tab=%s" % urllib.parse.quote(args.tab)) if args.tab else ""
-            got = client._request("GET", "/api/v1/images%s" % query, None, None)
+            # 两种服务都试：我们的 Server 走 ?tab=，媒体服务走 /api/v1/images/<task_key>
+            got = client.list_images(args.tab)
         else:
             if not args.tab or not args.name:
                 print("delete 需要 --tab 与 --name", file=sys.stderr)
