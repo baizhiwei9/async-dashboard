@@ -308,8 +308,12 @@ class DashboardClient:
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def push_image_sync(self, tab: str, name: str, data: bytes, *,
-                        title: str = "", panel: str = "") -> Dict[str, Any]:
+                        title: str = "", panel: str = "",
+                        blob: bool = False) -> Dict[str, Any]:
         """推单张图片：body 为原始字节，文件名走 query；``panel`` 是窗口 key（K2）。
+
+        ``blob=True`` 带 ``?blob=1``，告诉新服务「即使看内容是 HTML 也按图片
+        附件存」——``web push`` 的内联自包含页依赖这个，回读/iframe 语义不变。
 
         两种服务都能收：我们的 Server 走 ``/api/v1/images/<tab>?name=``，
         precious-server 走同一路径（它的 ``<task_key>`` 就是 tab），响应由
@@ -319,9 +323,12 @@ class DashboardClient:
             return {"ok": False, "skipped": "no url"}
         import mimetypes
         ctype = mimetypes.guess_type(str(name))[0] or "application/octet-stream"
-        query = urllib.parse.urlencode({"name": str(name or ""),
-                                        "title": str(title or ""),
-                                        "panel": panel or ""})
+        query = {"name": str(name or ""),
+                 "title": str(title or ""),
+                 "panel": panel or ""}
+        if blob:
+            query["blob"] = "1"
+        query = urllib.parse.urlencode(query)
         path = "/api/v1/images/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                          query)
         return self._request_raw(path, bytes(data or b""), content_type=ctype,
@@ -360,7 +367,7 @@ class DashboardClient:
         fname = str(name or "page.html")
         if not fname.lower().endswith((".html", ".htm")):
             fname += ".html"
-        got = self.push_image_sync(tab, fname, body, title=title)
+        got = self.push_image_sync(tab, fname, body, title=title, blob=True)
         got["webpage"] = report
         got["name"] = fname
         if got.get("ok"):

@@ -474,6 +474,19 @@ python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
 
 扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
 
+**只开图片接口的部署也能收网页**：`POST /api/v1/images/<tab>` 收到非图片扩展名、
+内容为 HTML / zip / gzip 时，自动按网页包处理（解包、注册 `htmlzip` 窗口，等同
+`POST /api/v1/bundles`），不会再回「不是支持的图片格式」。所以老站点即使没有
+`/api/v1/bundles`，直接往上推 `index.html` / `report.zip` 也能出页面：
+
+```bash
+curl -X POST "$BASE/api/v1/images/stock?name=index.html&title=日报" \
+     -H "X-Dashboard-Token: $TOKEN" --data-binary @report/index.html
+```
+
+`web push` 内联后的自包含 HTML 靠 `?blob=1` 保留原来的 blob 语义（当图片附件存、
+按 `/api/v1/images/<tab>/<name>` 读回），不会被误转成网页包。
+
 ### 两级 key：K1 是 tab 页，K2 是里面的窗口
 
 上传不止一个 key。**K1** 是标签页（tab），**K2** 是嵌在标签页里的那个窗口：
