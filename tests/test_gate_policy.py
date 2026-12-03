@@ -27,16 +27,16 @@ def _get(api, **kw):
 
 
 def test_gate_basics():
-    gate = PageGate("654321")
+    gate = PageGate("demo-pass")
     assert gate.enabled
-    assert gate.ok_password("654321") and not gate.ok_password("654320")
+    assert gate.ok_password("demo-pass") and not gate.ok_password("654320")
     tok = gate.issue()
     assert gate.valid(tok) and not gate.valid("123.bad")
     assert "password" in gate.login_page()
 
 
 def test_page_requires_login_then_cookie_works():
-    dash = AsyncDashboard(MemoryBackend(), password="654321")
+    dash = AsyncDashboard(MemoryBackend(), password="demo-pass")
     api = dash.api()
     page = _get(api, path="/")
     assert page.status == 401 and "口令".encode() in page.body
@@ -47,7 +47,7 @@ def test_page_requires_login_then_cookie_works():
     assert bad.status == 401
     ok = _get(api, method="POST", path="/login",
               headers={"content-type": "application/x-www-form-urlencoded"},
-              body=b"password=654321")
+              body=b"password=demo-pass")
     assert ok.status == 302 and "ad_session=" in ok.headers.get("Set-Cookie", "")
     cookie = ok.headers["Set-Cookie"].split(";")[0]
     good = _get(api, path="/", headers={"cookie": cookie})
