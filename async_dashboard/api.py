@@ -397,7 +397,7 @@ class DashboardAPI:
 
         **Blob 直接收**：body 不需要声明 Content-Type，服务端按内容识别 zip /
         gzip / HTML；认不出来的二进制返回 400。一次性 Blob（每天重传）加
-        ``?retention_days=1``，到期自动整页清理；普通日报不传则永久保留。
+        ``?retention_days=1``（最长 7 天），到期自动整页清理；普通日报不传则永久保留。
         """
         parts = _split(req.path)
         rest = parts[3:] if len(parts) > 3 else []

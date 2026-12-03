@@ -94,10 +94,11 @@ def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS)
 
 
 def normalize_bundle_retention(value, default: int = 0) -> int:
-    """网页包保留天数：缺省 ``0`` = 不自动删；负数/非法回落默认，上限 30 天。
+    """网页包保留天数：缺省 ``0`` = 不自动删；负数/非法回落默认，**上限一周**。
 
-    一次性 Blob（每天重传）用 ``retention_days=1``；普通日报包不传，永久保留
-    （下次同 key 上传会覆盖）。``0`` 明确表示不参加自动清理。
+    一次性 Blob（每天重传）用 ``retention_days=1``，想留久一点最多传 7；
+    传 8、30 这类值会压到 7，不会悄悄留更久。普通日报包不传（0 = 永久），
+    下次同 key 上传会覆盖。
     """
     if value in (None, ""):
         return default
@@ -334,7 +335,7 @@ class BundleStore:
         被清掉之后，仍能按 DB 里的这一份重新解包出来。
 
         ``retention_days`` > 0 时记 ``expires_at``，到期由清理任务删掉整页；
-        一次性 Blob（每天重传）传 1 即可，日报类不传（0 = 永久）。
+        一次性 Blob（每天重传）传 1 即可，**最长 7 天**；日报类不传（0 = 永久）。
         """
         tab = str(tab or "").strip()
         if not TAB_RE.match(tab):

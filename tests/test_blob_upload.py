@@ -6,10 +6,11 @@ import gzip
 import io
 import json
 import zipfile
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from async_dashboard import AsyncDashboard
-from async_dashboard.bundles import NS_BUNDLE, _parse_ts
+from async_dashboard.bundles import (NS_BUNDLE, _parse_ts,
+                                     normalize_bundle_retention)
 from async_dashboard.http import Request
 from async_dashboard.storage import MemoryBackend
 
@@ -94,6 +95,34 @@ def test_retention_days_records_expiry(tmp_path):
     assert _parse_ts(info["expires_at"]) is not None
     doc = d.storage.get(NS_BUNDLE, "daily_blob")
     assert doc["retention_days"] == 1
+
+
+def test_blob_body_stored_in_backend(tmp_path):
+    """压缩包本体（zip_b64）落库：磁盘被清掉也能按库里这份恢复。"""
+    d = _dash(tmp_path)
+    d.put_bundle("stored_blob", HTML.encode(), retention_days=1)
+    doc = d.storage.get(NS_BUNDLE, "stored_blob")
+    assert doc["zip_b64"]
+    assert d.bundles.data("stored_blob") == HTML.encode()
+
+
+def test_retention_days_capped_to_one_week(tmp_path):
+    d = _dash(tmp_path)
+    info = d.put_bundle("long_blob", HTML.encode(), retention_days=30)
+    assert info["retention_days"] == 7
+    expires = _parse_ts(info["expires_at"])
+    left = expires - datetime.now().astimezone()
+    assert timedelta(days=6, hours=23) < left <= timedelta(days=7, seconds=5)
+
+
+def test_retention_normalizer_caps_and_defaults():
+    assert normalize_bundle_retention(7) == 7
+    assert normalize_bundle_retention(8) == 7
+    assert normalize_bundle_retention(30) == 7
+    assert normalize_bundle_retention("3") == 3
+    assert normalize_bundle_retention(None) == 0        # 不传 = 永久
+    assert normalize_bundle_retention("abc") == 0
+    assert normalize_bundle_retention(-1) == 0
 
 
 def test_purge_removes_expired_only(tmp_path):
