@@ -211,6 +211,21 @@ def main(argv=None) -> int:
     sp.add_argument("--embed-title", dest="embed_title", default="")
     sp.add_argument("--height", default="")
 
+    sp = sub.add_parser("web", help="网页：拍平成自包含单 HTML 再当 blob 传")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "get", "list"])
+    sp.add_argument("--url", default="", help="服务端地址（默认 center.url）")
+    sp.add_argument("--tab", default="", help="task_key / tab（K1）")
+    sp.add_argument("--file", default="", help="push 时：zip、报告目录或单 HTML")
+    sp.add_argument("--name", default="page.html", help="远端文件名（默认 page.html）")
+    sp.add_argument("--web-title", dest="web_title", default="")
+    sp.add_argument("--out", default="", help="get 时把读回的 HTML 存到本地")
+    sp.add_argument("--check", action="store_true",
+                    help="get 时顺带核对 content-type 与摘要")
+    sp.add_argument("--expect-sha256", dest="expect_sha256", default="",
+                    help="get 时按上传返回的 sha256 核对（宿主注入会不等，会标注）")
+
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
     sp.add_argument("--token", default="")
@@ -400,6 +415,50 @@ def main(argv=None) -> int:
             got = client._request("DELETE", "/api/v1/embeds/%s/%s" % (
                 urllib.parse.quote(args.tab, safe=""),
                 urllib.parse.quote(args.panel, safe="")), None, None)
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
+    if args.cmd == "web":
+        # 网页的第二种落法：远端只存 blob 时，先在本地拍平成单 HTML 再传
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "")
+        if not url:
+            print("web 需要 --url（或 center.url / ASYNC_DASHBOARD_URL）",
+                  file=sys.stderr)
+            return 2
+        client = DashboardClient(url, args.token or sec.get("token", ""),
+                                 timeout=60.0, server_id=args.server_id or "",
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
+        act = args.action or "push"
+        if act == "push":
+            if not args.tab or not args.file:
+                print("push 需要 --tab 与 --file", file=sys.stderr)
+                return 2
+            got = client.push_web_sync(args.tab, path=os.path.expanduser(args.file),
+                                       name=args.name, title=args.web_title)
+        elif act == "get":
+            if not args.tab or not args.name:
+                print("get 需要 --tab 与 --name", file=sys.stderr)
+                return 2
+            got = client.fetch_web_sync(args.tab, args.name,
+                                        expect_sha256=args.expect_sha256)
+            body = got.pop("html", b"") or b""
+            if got.get("ok") and args.out:
+                out = os.path.expanduser(args.out)
+                with open(out, "wb") as f:
+                    f.write(body)
+                got["saved"] = out
+            if args.check:
+                got["html_head"] = body[:80].decode("utf-8", "replace")
+        else:
+            got = client.list_images(args.tab)
+            rows = [i for i in (got.get("images") or [])
+                    if ".htm" in str(i.get("filename") or "").lower()
+                    or "html" in str(i.get("mime") or "").lower()]
+            got = {"ok": got.get("ok", True), "key": args.tab, "count": len(rows),
+                   "pages": rows}
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
 

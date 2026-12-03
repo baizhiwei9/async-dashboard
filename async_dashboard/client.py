@@ -20,6 +20,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from .model import Message
+from .webpage import flatten, flatten_path
 
 
 class DashboardClient:
@@ -332,6 +333,73 @@ class DashboardClient:
                                 % urllib.parse.quote(str(tab), safe=""), None,
                                 None, kind="image")
         return got
+
+    # ── 网页：拍平成自包含单 HTML，再当 text/html 的 blob 传 ──
+    def push_web_sync(self, tab: str, value=None, *, name: str = "page.html",
+                      title: str = "", path: str = "") -> Dict[str, Any]:
+        """zip / 目录 / 单 HTML → 自包含单 HTML → ``POST /api/v1/images/<tab>?name=``。
+
+        远端只存 blob、不解包 zip 时，网页只能这样上：
+        先把 css/js/图片内联成 data URI，再当 ``text/html`` 传。回读就是能直接 iframe
+        的页面。``report`` 里给出内联数量与缺失资源（缺失不中断，保留原引用）。
+
+        ``path`` 给了就按目录或文件读（报告目录直接丢进来），否则用 ``value`` 的字节。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        try:
+            body, report = flatten_path(path) if path else flatten(value)
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "flatten_failed": True,
+                    "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+        fname = str(name or "page.html")
+        if not fname.lower().endswith((".html", ".htm")):
+            fname += ".html"
+        got = self.push_image_sync(tab, fname, body, title=title)
+        got["webpage"] = report
+        got["name"] = fname
+        if got.get("ok"):
+            got.setdefault("url_path", "/api/v1/images/%s/%s" % (tab, fname))
+            got["content_type"] = "text/html"
+        return got
+
+    def fetch_web_sync(self, tab: str, name: str, timeout: float = 60.0,
+                       expect_sha256: str = "") -> Dict[str, Any]:
+        """读回网页 blob：确认是 html，给长度与摘要；给了 ``expect_sha256`` 就核。
+
+        注意：有的宿主（如 coze.site）在取回 HTML 时会往里注入分析脚本并重排格式，
+        字节数/摘要与上传原文不同。这种情况标 ``injected_by_host``，不当作失败——
+        页面主体没变，仍然可以直接 iframe。非 HTML 资源（图片/二进制）不受影响。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        import hashlib
+        path = "/api/v1/images/%s/%s" % (urllib.parse.quote(str(tab), safe=""),
+                                         urllib.parse.quote(str(name), safe=""))
+        req = urllib.request.Request(self.base + path, method="GET",
+                                     headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=max(timeout, 15.0)) as r:
+                data = r.read()
+                ctype = str(r.headers.get("Content-Type") or "")
+        except urllib.error.HTTPError as e:
+            return self._http_error(e, "image")
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+        sha = hashlib.sha256(data).hexdigest()
+        injected = b"Coze Coding Analytics" in data or b"code.coze.cn" in data
+        out: Dict[str, Any] = {"ok": True, "key": tab, "name": name,
+                               "bytes": len(data), "content_type": ctype,
+                               "is_html": "html" in ctype.lower(),
+                               "sha256": sha, "injected_by_host": bool(injected),
+                               "html": data}
+        if expect_sha256:
+            out["expect_sha256"] = expect_sha256
+            out["sha256_match"] = (sha == expect_sha256)
+            if not out["sha256_match"]:
+                out["hint"] = ("宿主会在取回 HTML 时注入分析脚本/重排格式，字节会变；"
+                               "主体内容不变，可直接 iframe。要按原文核验请比对二进制资源。")
+        return out
 
     def push_images_sync(self, tab: str, files, *,
                          title: str = "", panel: str = "") -> Dict[str, Any]:

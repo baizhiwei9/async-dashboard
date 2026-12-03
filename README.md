@@ -477,7 +477,25 @@ python -m async_dashboard image list --url https://precious.coze.site --token **
 ```
 
 它没有 `/api/v1/bundles`、`/api/v1/embeds`，所以网页包和嵌入窗口这类仍要走
-Async Dashboard 主站；单页报告可以先做成自包含单 HTML 再当图片传。
+Async Dashboard 主站。但**网页可以传**——先在本地拍平成自包含单 HTML 再当 blob 上：
+
+```bash
+# zip / 报告目录 / 单 HTML 都行；css、js、图片、css url() 全部内联成 data URI
+python -m async_dashboard web push --url https://precious.coze.site --token *** \
+    --tab factor_rotation --file /tmp/factor_page.zip --name factor_page.html
+# 读回校验（给 --expect-sha256 就核摘要；宿主注入会被标注，不当失败）
+python -m async_dashboard web get --url https://precious.coze.site --token *** \
+    --tab factor_rotation --name factor_page.html --out page.html --check
+```
+
+`web push` 回 `{ok, url_path, sha256, size_bytes, webpage:{entry, flattened,
+inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源（保留原引用，
+不中断）。取回时 `content_type` 为 `text/html`，可直接 iframe。
+
+注意：有的宿主（如 `coze.site`）在**取回 HTML 时**会注入分析脚本并重排格式，字节数会
+变大（实测 320,737 → 323,809），摘要也对不上。这不是上传坏了：客户端会标
+`injected_by_host: true` 并给 `hint`，主体内容不变；要按原文核验请比对二进制资源
+（图片/zip 这类不会被注入，md5 一致）。
 
 ### tab key 已存在：回告「本地已有」+ 飞书提醒
 

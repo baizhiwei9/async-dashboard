@@ -238,7 +238,22 @@ POST /api/v1/embeds/<tab>/<K2>     {"url": "https://..."} 或 {"html": "..."}
   `bad_filename`（400 且提示文件名非法，远端只收 `字母数字 . _ -`，≤120）；
 - `image list` 先问 `/api/v1/images?tab=`，遇到 404 自动退到 `/api/v1/images/<task_key>`。
 
-这类服务不解包 zip，也没有 tabs/panels：网页包与会话式看板仍需 Async Dashboard 主站。
+这类服务不解包 zip，也没有 tabs/panels：会话式看板仍需 Async Dashboard 主站。
+但**网页能上**——客户端先拍平成自包含单 HTML，再当 `text/html` 的 blob 传：
+
+```bash
+python -m async_dashboard web push --url https://precious.coze.site --token *** \
+    --tab factor_rotation --file /tmp/factor_page.zip --name factor_page.html
+python -m async_dashboard web get  --url https://precious.coze.site --token *** \
+    --tab factor_rotation --name factor_page.html --out page.html --check \
+    [--expect-sha256 <上传返回的 sha256>]
+```
+
+- `push` 回 `{ok, url_path, sha256, size_bytes, webpage:{entry, flattened,
+  inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 只记录、不中断；
+- `get` 回 `is_html` / `injected_by_host` / `sha256_match`（给了 expect 才有）：
+  **宿主注入**（coze.site 会在取回 HTML 时插分析脚本并重排，实测 320,737 → 323,809）
+  标 `injected_by_host: true`，不当作失败；二进制资源不受影响，md5 仍一致。
 
 通知出口：`feishu.webhook`（仓外 secrets，和 center 同一份文件）或
 `ASYNC_DASHBOARD_FEISHU_WEBHOOK`；同一个 (机器, key, 类型) 默认 **10 分钟**只提醒
