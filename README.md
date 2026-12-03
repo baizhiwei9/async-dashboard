@@ -101,6 +101,7 @@ dash.serve()
 | GET | `/api/v1/tabs/<id>` | 单标签 + 窗口 |
 | GET | `/api/v1/facts?domain=&since=&limit=` | 事实行 |
 | GET | `/api/v1/events?since=<rev>&timeout=25` | 长轮询等版本变化 |
+| GET | `/api/v1/sync?date=&domain=&status=` | 同步账本：当天数据同步到 Server 没有 |
 | GET | `/` | 渲染 HTML 看板 |
 
 写（需要 token；未配 token 时只允许本机回环）：
@@ -112,6 +113,7 @@ dash.serve()
 | POST | `/api/v1/panels` | upsert 窗口 |
 | POST | `/api/v1/publish` | 事实行，兼容 PR237 的 `{domain, rows}` |
 | POST | `/api/v1/sync` | 分布式 → 主 Server 整包同步 |
+| POST | `/api/v1/sync/retry` | 强制重推 pending/failed |
 | GET | `/api/v1/drain?server=&since=` | 按游标拉某节点的事实行 |
 
 鉴权：`X-Dashboard-Token`（兼容旧的 `X-Ingest-Token`）。
@@ -128,6 +130,52 @@ dash.serve()
 同步：分布式 `sync_once()` 把本机标签、窗口、事实打包 `POST /api/v1/sync`，
 主 Server 落库后 `state()` 自动多出这个节点的标签。转发失败只返回错误，
 **不影响本地任务**（和 PR237 的语义一致）。
+
+## 同步账本与分布式 Task
+
+看板读库，库是**不同 Task 分别写的**。写成功 ≠ 已同步到主 Server，所以框架内置
+一本同步账本：每次写入先记 `pending`，推送成功记 `synced`，失败记 `failed`
+（带尝试次数和错误），由 worker 补推。
+
+```python
+with dash.task("clearance_cycle", date="2026-12-03") as t:
+    t.publish({"domain": "clearance_cycle", "rows": rows})  # 本地落库 + 标 pending
+    t.sync()                                                # 推主 Server
+    print(t.status())   # {"total":1, "synced":1, "pending":0, "all_synced":True, ...}
+```
+
+账本记录（命名空间 `sync_state`）：
+
+| 字段 | 含义 |
+|---|---|
+| `server` / `domain` / `date` / `target` | 哪台机器、哪个任务、哪一天、推到哪儿 |
+| `status` | `pending` / `synced` / `failed` / `skipped` |
+| `synced` | **当天这组数据是否已同步到 Server**（布尔） |
+| `attempts` / `last_error` / `synced_at` | 重试次数、最后一次错误、成功时间 |
+
+用 `SqliteBackend` 时另建 `sync_state` 视图，可以直接 SQL：
+
+```sql
+SELECT date, domain, synced FROM sync_state WHERE synced = 0;
+```
+
+查询与补推：
+
+```bash
+python -m async_dashboard status --date 2026-12-03       # 当天同步到 Server 没有
+python -m async_dashboard sync-worker --interval 60      # 常驻补推 pending/failed
+python -m async_dashboard serve --sync-every 60          # 服务内置 worker
+```
+
+API：`GET /api/v1/sync?date=&domain=&status=` 查账本，`POST /api/v1/sync/retry`
+强制重推；主 Server 收到 `sync` 后会把对应条目标成 `synced`。
+
+额外目标（不止主 Server）用 `sync_targets` 配置，每个目标各记一条账本：
+
+```python
+dash = AsyncDashboard(..., sync_targets=[
+    {"name": "backup", "url": "http://backup:8790/api", "token": "***"}])
+```
 
 ## 多进程读写锁
 
