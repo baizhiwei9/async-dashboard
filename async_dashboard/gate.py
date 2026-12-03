@@ -9,7 +9,7 @@
 
 用法：
 
-    dash = MyDashboard(password="654321")     # 或环境变量 ASYNC_DASHBOARD_PASSWORD
+    dash = MyDashboard(password="demo-pass")     # 或环境变量 ASYNC_DASHBOARD_PASSWORD
     dash.serve()
 
 没配口令（空串）时整个门是透明代理，行为与以前完全一致。

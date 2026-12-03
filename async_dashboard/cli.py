@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""命令行入口：serve / render / sync / push / demo。
+"""命令行入口：serve / render / sync / status / settings / push / demo。
 
     python -m async_dashboard serve  --config dashboard.json
     python -m async_dashboard serve  --storage file:/var/lib/dash/dash.json --port 8790
@@ -9,12 +9,17 @@
     python -m async_dashboard push   --url http://main:8790 --token x --file payload.json
     python -m async_dashboard image  push --url http://main:8790 --tab t --file a.png
     python -m async_dashboard bundle push --url http://main:8790 --tab t --file r.zip
+    python -m async_dashboard settings                     # 看配置从哪读、有哪些键
     python -m async_dashboard demo   --out demo.html      # 生成一页演示看板
 
 配置文件（JSON）字段与 ``AsyncDashboard`` 参数一致：
     {"storage": "file:/var/lib/dash/dash.json", "role": "distributed",
      "server_id": "nas", "upstream": "http://main:8790", "token": "...",
      "host": "0.0.0.0", "port": 8790, "title": "我的看板"}
+
+敏感值（token / 口令 / 客户端密钥）不写进这份文件，也不写进仓库：
+统一放仓外 ``secrets.json`` 的 ``center`` 段（默认与业务仓飞书凭据同一份），
+见 ``docs/DEPLOY.md`` 与 ``settings.py``。优先级：命令行 > --config > center 段。
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ import sys
 import urllib.parse
 from typing import Any, Dict
 
+from . import settings
 from .client import DashboardClient
 from .dashboard import AsyncDashboard
 from .model import Label, Message, Panel
@@ -53,6 +59,16 @@ def build_dashboard(args) -> AsyncDashboard:
         v = getattr(args, k, None)
         if v not in (None, ""):
             cfg[k] = v
+    # 命令行 > --config > 仓外 secrets.json 的 center 段（与飞书凭据同一份）
+    try:
+        sec = settings.center()
+    except settings.SettingsError as e:
+        print("[async-dashboard] %s" % e, file=sys.stderr)
+        sec = {}
+    for k, sk in (("upstream", "url"), ("token", "token"), ("password", "password"),
+                  ("client_id", "client_id"), ("client_secret", "client_secret")):
+        if not cfg.get(k) and sec.get(sk):
+            cfg[k] = sec[sk]
     storage = cfg.pop("storage", "memory")
     if isinstance(storage, str):
         storage = backend_from_spec(storage)
@@ -180,20 +196,30 @@ def main(argv=None) -> int:
     sp = sub.add_parser("demo", help="生成演示 HTML")
     sp.add_argument("-o", "--out", default="demo.html")
 
+    sub.add_parser("settings", help="看配置从哪读、有哪些键（值打码）")
+
     args = p.parse_args(argv)
     if not args.cmd:
         p.print_help()
         return 2
 
+    if args.cmd == "settings":
+        print(json.dumps(settings.describe(), ensure_ascii=False, indent=2))
+        return 0
+
     if args.cmd == "image":
-        url = args.url or os.environ.get("ASYNC_DASHBOARD_URL") or ""
+        # 与 bundle 同一套取参顺序：命令行 > center 段
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "")
         if not url:
-            print("image 需要 --url（或 ASYNC_DASHBOARD_URL）", file=sys.stderr)
+            print("image 需要 --url（或 center.url / ASYNC_DASHBOARD_URL）",
+                  file=sys.stderr)
             return 2
-        client = DashboardClient(url, args.token or os.environ.get("ASYNC_DASHBOARD_TOKEN", ""),
+        client = DashboardClient(url, args.token or sec.get("token", ""),
                                  timeout=30.0, server_id=args.server_id or "",
-                                 client_id=args.client_id or "",
-                                 client_secret=args.client_secret or "")
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
         act = args.action or "push"
         if act == "push":
             if not args.tab or not args.file:
@@ -221,14 +247,17 @@ def main(argv=None) -> int:
         return 0 if got.get("ok") else 1
 
     if args.cmd == "bundle":
-        url = args.url or os.environ.get("ASYNC_DASHBOARD_URL") or ""
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "")
         if not url:
-            print("bundle 需要 --url（或 ASYNC_DASHBOARD_URL）", file=sys.stderr)
+            print("bundle 需要 --url（或 center.url / ASYNC_DASHBOARD_URL）",
+                  file=sys.stderr)
             return 2
-        client = DashboardClient(url, args.token or os.environ.get("ASYNC_DASHBOARD_TOKEN", ""),
+        client = DashboardClient(url, args.token or sec.get("token", ""),
                                  timeout=30.0, server_id=args.server_id or "",
-                                 client_id=args.client_id or "",
-                                 client_secret=args.client_secret or "")
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
         act = args.action or "push"
         if act == "push":
             if not args.tab or not args.file:
@@ -263,8 +292,9 @@ def main(argv=None) -> int:
     if args.cmd == "push":
         with open(os.path.expanduser(args.file), encoding="utf-8") as f:
             payload = json.load(f)
-        client = DashboardClient(args.url, args.token, timeout=args.timeout,
-                                 server_id=args.server_id)
+        sec = settings.center() if not args.token else {}
+        client = DashboardClient(args.url, args.token or sec.get("token", ""),
+                                 timeout=args.timeout, server_id=args.server_id)
         if isinstance(payload, dict) and ("tab" in payload or "panels" in payload):
             got = client.push_message_sync(Message.from_dict(payload))
         else:

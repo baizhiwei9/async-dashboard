@@ -285,12 +285,41 @@ GET /api/v1/tabs?machine=nas
 POST /api/v1/sync/retry?machine=nas
 ```
 
+## 配置：仓外一份 secrets.json（与飞书同文件）
+
+中心地址、admin token、页面口令、客户端密钥都**不进仓库**。它们放仓外一个 JSON
+（建议 `0600`），和业务仓的飞书凭据**同一份文件**——同一台机器、同一拨人维护，
+分两份只会漂移：
+
+```
+~/.config/stock-dashboard/secrets.json
+```
+
+```json
+{"center": {"url": "https://center.example", "token": "...", "password": "...",
+            "dashboard_url": "https://page.example",
+            "client_id": "", "client_secret": ""},
+ "feishu": {"webhook": "..."}}
+```
+
+```bash
+python -m async_dashboard settings     # 从哪读、有哪些段、哪些键有值（值打码）
+```
+
+查找顺序：`$ASYNC_DASHBOARD_CONFIG` → `$COZE_SECRETS` → `$APP_SECRETS_FILE` →
+`~/.config/stock-dashboard/secrets.json` → `~/.config/async-dashboard/secrets.json`。
+前三个是显式指定：文件不存在**直接报错**，不静默回落。
+取值优先级：命令行 > `--config` > `center` 段 > 内置默认；环境变量可临时覆盖。
+
+仓库只有 `secrets.example.json`（全空占位），完整部署说明见 `docs/DEPLOY.md`。
+**服务端和客户端是同一份代码**，只差 `role=main` / `role=distributed`。
+
 ## 页面口令
 
 给看板加一道「输入密码才能看」的门（只挡读，写接口仍走 token / 客户端密钥）：
 
 ```python
-dash = MyDashboard(password="654321")       # 或 ASYNC_DASHBOARD_PASSWORD / serve --password
+dash = MyDashboard(password="demo-pass")       # 或 ASYNC_DASHBOARD_PASSWORD / serve --password
 dash.serve()
 ```
 
