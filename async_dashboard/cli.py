@@ -197,6 +197,8 @@ def main(argv=None) -> int:
                     help="面板标题（默认用 tab 名）")
     sp.add_argument("--panel", default="",
                     help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
+    sp.add_argument("--retention-days", dest="retention_days", type=int, default=0,
+                    help="保留天数：一次性 Blob 传 1，到期自动清理；0 = 永久")
 
     sp = sub.add_parser("embed", help="嵌入式标签：K2 窗口（iframe / 内联 HTML）")
     add_common(sp)
@@ -343,13 +345,16 @@ def main(argv=None) -> int:
                 got = client.push_bundle_sync(args.tab, f.read(),
                                               entry=args.entry,
                                               title=args.bundle_title,
-                                              panel=args.panel)
+                                              panel=args.panel,
+                                              retention_days=args.retention_days)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 rid = dash.enqueue_retry("bundle", tab=args.tab,
                                          file=os.path.expanduser(args.file),
                                          entry=args.entry or "index.html",
                                          title=args.bundle_title,
+                                         panel=args.panel,
+                                         retention_days=args.retention_days,
                                          delay=got.get("retry_after")).get("id")
                 got["retry_id"] = rid
                 print("服务端正在写文件，已排重试：%s" % (rid or ""),

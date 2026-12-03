@@ -325,7 +325,8 @@ class DashboardAPI:
     async def _bundles(self, req: Request) -> Response:
         """HTML 压缩包：**tab 是 key，zip 是 value**。
 
-        POST   /api/v1/bundles/<tab>?panel=<K2>   body=zip 原始字节（或 JSON {"zip_b64":...}）
+        POST   /api/v1/bundles/<tab>?panel=<K2>   body=任意 Blob（zip/gzip/HTML 原始字节，或 JSON）
+        POST   /api/v1/bundles/purge              立刻清理到期的网页包（运维口）
         GET    /api/v1/bundles                    列表
         GET    /api/v1/bundles/<tab>[?panel=<K2>] 元信息
         GET    /api/v1/bundles/<tab>/download[?panel=<K2>]  下载 zip
@@ -333,9 +334,21 @@ class DashboardAPI:
 
         两级 key：``<tab>`` 是 K1（标签页），``panel`` 是 K2（页里的嵌入窗口）。
         不传 K2 就是老行为（一个 tab 一个网页包）。
+
+        **Blob 直接收**：body 不需要声明 Content-Type，服务端按内容识别 zip /
+        gzip / HTML；认不出来的二进制返回 400。一次性 Blob（每天重传）加
+        ``?retention_days=1``，到期自动整页清理；普通日报不传则永久保留。
         """
         parts = _split(req.path)
         rest = parts[3:] if len(parts) > 3 else []
+        if rest[:1] == ["purge"]:                      # 到期网页包清理（服务端运维口）
+            if req.method != "POST":
+                return Response.error("只支持 POST", 405)
+            if not self._write_ok(req):
+                return Response.error("清理需要 token（X-Dashboard-Token）", 401)
+            got = await asyncio.to_thread(self.dash.purge_bundles)
+            got.update(ok=True)
+            return Response.json(got)
         tab = rest[0] if rest else ""
         action = rest[1] if len(rest) > 1 else ""
         key2 = str(req.query.get("panel") or req.query.get("panel_key") or "").strip()
@@ -376,12 +389,15 @@ class DashboardAPI:
         panel_existed = self.dash.panel_exists(tab, pid_guess)
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
+        retention = req.query.get("retention_days") or req.query.get("ttl_days") or 0
         raw = req.body or b""
         if "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
             entry = str(payload.get("entry") or entry)
             title = str(payload.get("title") or title)
             panel = str(payload.get("panel") or payload.get("panel_key") or panel)
+            retention = (payload.get("retention_days") or payload.get("ttl_days")
+                         or retention)
             # value 不一定是压缩包：zip 的 base64、HTML 的 base64、HTML 原文/转义都收，
             # 具体解码交给 BundleStore（zip 魔数 / base64 / html.unescape 自动识别）
             for key in ("zip_b64", "content_b64", "html_b64", "html", "content", "value"):
@@ -391,7 +407,7 @@ class DashboardAPI:
         try:
             info = await asyncio.to_thread(self.dash.put_bundle, tab, raw,
                                            entry=entry, title=title,
-                                           panel=panel,
+                                           panel=panel, retention_days=retention,
                                            machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)
