@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""可选 SQLite 存储后端。
+
+**不属于框架核心**：框架默认用 ``MemoryBackend``/``FileBackend``，这个模块是给
+「要重启不丢、数据量到几万条」的子类（比如 stock-dashboard 的落库转发）直接注入用的。
+
+实现的是同一个四方法协议：``put / get / list / delete``，外加 ``revision``。
+跨进程写用 ``RWLock`` 串行化，SQLite 自身再兜一层 WAL + busy_timeout。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+from ..lock import RWLock
+from ..storage import StorageBackend
+
+
+class SqliteBackend(StorageBackend):
+    name = "sqlite"
+
+    def __init__(self, path: str, timeout: float = 5.0):
+        self.path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self.timeout = timeout
+        self.lock = RWLock(self.path + ".lock")
+        self._local = threading.Lock()
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS docs (
+                        ns   TEXT NOT NULL,
+                        key  TEXT NOT NULL,
+                        doc  TEXT NOT NULL,
+                        PRIMARY KEY (ns, key)
+                    );
+                    CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=self.timeout)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # ── 协议 ──
+    def put(self, ns: str, key: str, doc: Dict[str, Any]) -> None:
+        body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO docs(ns,key,doc) VALUES(?,?,?) "
+                        "ON CONFLICT(ns,key) DO UPDATE SET doc=excluded.doc",
+                        (ns, key, body))
+                    conn.execute(
+                        "INSERT INTO meta(k,v) VALUES('revision',?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (str(self._bump(conn)),))
+            finally:
+                conn.close()
+
+    def _bump(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT v FROM meta WHERE k='revision'").fetchone()
+        try:
+            cur = int(row["v"]) if row else 0
+        except (TypeError, ValueError):
+            cur = 0
+        return cur + 1
+
+    def get(self, ns: str, key: str) -> Optional[Dict[str, Any]]:
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                row = conn.execute(
+                    "SELECT doc FROM docs WHERE ns=? AND key=?", (ns, key)).fetchone()
+            finally:
+                conn.close()
+        if not row:
+            return None
+        try:
+            return json.loads(row["doc"])
+        except ValueError:
+            return None
+
+    def list(self, ns: str, prefix: str = "") -> List[Dict[str, Any]]:
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                if prefix:
+                    rows = conn.execute(
+                        "SELECT doc FROM docs WHERE ns=? AND key LIKE ? ORDER BY key",
+                        (ns, prefix.replace("%", "\\%") + "%")).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT doc FROM docs WHERE ns=? ORDER BY key", (ns,)).fetchall()
+            finally:
+                conn.close()
+        out = []
+        for r in rows:
+            try:
+                out.append(json.loads(r["doc"]))
+            except ValueError:
+                continue
+        return out
+
+    def delete(self, ns: str, key: str) -> bool:
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                with conn:
+                    cur = conn.execute("DELETE FROM docs WHERE ns=? AND key=?", (ns, key))
+                    if cur.rowcount:
+                        conn.execute(
+                            "INSERT INTO meta(k,v) VALUES('revision',?) "
+                            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                            (str(self._bump(conn)),))
+                    return bool(cur.rowcount)
+            finally:
+                conn.close()
+
+    def revision(self) -> int:
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                row = conn.execute("SELECT v FROM meta WHERE k='revision'").fetchone()
+            finally:
+                conn.close()
+        try:
+            return int(row["v"]) if row else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def health(self) -> Dict[str, Any]:
+        rev = self.revision()
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                n = conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
+            finally:
+                conn.close()
+        return {"backend": self.name, "path": self.path,
+                "revision": rev, "docs": n}
