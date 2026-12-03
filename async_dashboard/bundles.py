@@ -134,6 +134,47 @@ MARKUP_RE = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9:-]*(\s|/?>|$)|<!doctype\s+h
                        re.IGNORECASE)
 
 
+def html_entry_has_content(path: str, limit: int = 262144) -> Tuple[bool, str]:
+    """入口页有没有能看的正文：返回 ``(ok, 原因)``。
+
+    空壳 HTML、纯 JSON 错误文档、只有注释的页面在浏览器里就是白页/乱码。
+    这类包收进来只会让看板上多一个打不开的窗口，所以：
+    - 上传时直接拒掉（``BundleError``，推送端能看到失败）；
+    - 渲染时再查一遍（老数据 / 文件被清理后残留的窗口不再显示）。
+    """
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(limit)
+    except OSError as e:
+        return False, "读不到文件：%s" % e
+    if not raw:
+        return False, "文件是空的"
+    text = raw.decode("utf-8", "replace")
+    stripped = text.strip()
+    # 纯 JSON：多半是把接口报错当页面推上来了（iframe 打开就是乱码）
+    if stripped.startswith(("{", "[")):
+        try:
+            json.loads(stripped)
+            return False, "内容是 JSON 而不是 HTML"
+        except ValueError:
+            pass
+    # <head> 里的 <title>/<meta> 不算正文：只有标题的页面打开也是白页
+    body = re.sub(r"(?is)<head\b.*?</head>", " ", text)
+    body = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", body)
+    body = re.sub(r"(?is)<!--.*?-->", " ", body)
+    # 图表/图片页可能一个字没有，但有 <img>/<canvas>/<svg>/<table> 也能看
+    media = re.findall(r"(?i)<(?:img|canvas|svg|video|audio|table|script)\b[^>]*"
+                       r"(?:src=|>)", body)
+    # 外链脚本可能在 <head> 里（例如图表库自己渲染），用全文判断
+    external_script = re.search(r"(?i)<script\b[^>]*\bsrc\s*=", text)
+    plain = re.sub(r"(?s)<[^>]+>", " ", body)
+    plain = re.sub(r"&[a-zA-Z#0-9]+;", " ", plain)
+    plain = " ".join(plain.split())
+    if plain or media or external_script:
+        return True, ""
+    return False, "页面没有可显示的内容"
+
+
 def _looks_base64(text: str) -> bool:
     t = re.sub(r"\s+", "", str(text or ""))
     return len(t) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", t) is not None
@@ -401,6 +442,9 @@ class BundleStore:
                         break
                 else:
                     raise BundleError("压缩包里没有入口页（index.html）")
+            ok, why = html_entry_has_content(os.path.join(tmp, entry))
+            if not ok:
+                raise BundleError("入口页没有可显示内容（%s）" % why)
             if replace:
                 shutil.rmtree(out, ignore_errors=True)
                 os.replace(tmp, out)
@@ -434,6 +478,9 @@ class BundleStore:
             os.makedirs(os.path.dirname(dest) or tmp, exist_ok=True)
             with open(dest, "wb") as f:
                 f.write(data)
+            ok, why = html_entry_has_content(dest)
+            if not ok:
+                raise BundleError("入口页没有可显示内容（%s）" % why)
             if replace:
                 shutil.rmtree(out, ignore_errors=True)
                 os.replace(tmp, out)

@@ -72,13 +72,30 @@ section.tab>h2{margin:2px 0 4px;font-size:17px}
 .tab-note{color:var(--dim);font-size:12px;margin-bottom:14px}
 article.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
 margin-bottom:16px;overflow:hidden}
-article.panel>header{display:flex;align-items:center;gap:10px;padding:10px 14px;
-border-bottom:1px solid var(--line)}
-article.panel>header h3{margin:0;font-size:14px;font-weight:600}
+article.panel>header{display:flex;align-items:center;gap:8px 10px;padding:10px 14px;
+border-bottom:1px solid var(--line);flex-wrap:wrap}
+article.panel>header h3{margin:0;font-size:14px;font-weight:600;line-height:1.4;
+flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.panel-badges{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+margin-left:auto;max-width:100%}
+@media (max-width:640px){
+article.panel>header h3{flex:1 1 100%}
+.panel-badges{margin-left:0}
+}
 .kind{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;
 padding:1px 7px}
 .src{font-size:11px;color:var(--warn);border:1px solid rgba(224,163,58,.45);
 border-radius:999px;padding:1px 8px;font-weight:400;white-space:nowrap}
+.zoom{font-size:11px;color:var(--accent);border:1px solid rgba(74,144,226,.5);
+border-radius:999px;padding:1px 8px;text-decoration:none;white-space:nowrap}
+.zoom:hover{background:rgba(74,144,226,.12)}
+.dtime{font-size:11px;color:var(--dim);border:1px dashed var(--line);border-radius:999px;
+padding:1px 8px;white-space:nowrap}
+.fsbtn{background:transparent;border:1px solid var(--line);color:var(--dim);
+padding:4px 10px;border-radius:8px;cursor:pointer;font-size:12px}
+.fsbtn:hover{color:var(--txt);border-color:var(--accent)}
+body.fs main{padding:10px 16px}
+body.fs .panel-body iframe{height:calc(100vh - 170px)!important;min-height:480px}
 .panel-body{padding:14px}
 .panel-body iframe{width:100%;border:0;border-radius:6px;background:#fff}
 .panel-body img{max-width:100%;border-radius:6px;display:block}
@@ -177,7 +194,32 @@ _JS = """
       });
     });
   });
-  if (groups.length) activateMachine(groups[0].getAttribute('data-machine'));
+  var fsbtn = document.getElementById('page-fs');
+  if (fsbtn){
+    var paintFs = function(){
+      var on = !!document.fullscreenElement;
+      fsbtn.textContent = on ? '⛶ 退出全屏' : '⛶ 全屏';
+      document.body.classList.toggle('fs', on);
+    };
+    fsbtn.addEventListener('click', function(){
+      var d = document.documentElement;
+      if (!document.fullscreenElement){
+        var req = d.requestFullscreen || d.webkitRequestFullscreen;
+        if (req) req.call(d);
+      } else {
+        var ex = document.exitFullscreen || document.webkitExitFullscreen;
+        if (ex) ex.call(document);
+      }
+    });
+    document.addEventListener('fullscreenchange', paintFs);
+    document.addEventListener('webkitfullscreenchange', paintFs);
+  }
+  if (groups.length){
+    var first = groups[0].getAttribute('data-machine');
+    if (typeof DEFAULT_MACHINE !== 'undefined' && groupOf(DEFAULT_MACHINE))
+      first = DEFAULT_MACHINE;
+    activateMachine(first);
+  }
 })();
 """
 
@@ -343,13 +385,26 @@ def _src_badge(machine: Any, local: str) -> str:
 
 def _foreign_panel_src(panel: Dict[str, Any], local: str,
                        tab_machine: str) -> str:
-    """tab 自己已经标了来源就不用重复；只有窗口来源又不一样时才标。"""
-    name = str(panel.get("machine") or "").strip()
-    if not name or name == tab_machine:
-        return ""
-    if local and name == local:
+    """远程机器推来的每个窗口都标上 ``src``，子标签里也能看到来源。"""
+    name = str(panel.get("machine") or tab_machine or "").strip()
+    if not name or (local and name == local):
         return ""
     return name
+
+
+def _fmt_data_time(value: Any) -> str:
+    """把数据时间统一成 ``YYYY-MM-DD HH:MM``。
+
+    本机任务给的是 ``2026-12-04 09:30``；别的机器推上来的老客户端没有带时间，
+    主站会退回上传时间（ISO，如 ``2026-12-04T02:50:00+0800``）。两种都认。
+    """
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})", s)
+    if m:
+        return "%s %s" % (m.group(1), m.group(2))
+    return s
 
 
 def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
@@ -422,12 +477,26 @@ def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
 
     src_html = ('<span class="src" title="网页来源机器">src: %s</span>'
                 % esc(src)) if src else ""
+    meta = panel.get("meta") or {}
+    dtime = _fmt_data_time(meta.get("data_time"))
+    dtime_html = ""
+    if dtime:
+        dtime_html = ('<span class="dtime" title="%s">数据时间 %s</span>'
+                      % (esc("这一格内容对应的数据生成时间"
+                             + ("（按上传时间估，推送端未带时间）"
+                                if meta.get("data_time_fallback") else "")),
+                         esc(dtime)))
+    zoom_html = ""
+    if source and kind in ("iframe", "htmlzip", "image"):
+        zoom_html = ('<a class="zoom" href="%s" target="_blank" rel="noopener" '
+                     'title="在新标签打开，可整页/全屏查看">⤢ 放大</a>'
+                     % esc(source))
     return """
 <article class="panel kind-%s" id="panel-%s">
-  <header><h3>%s</h3>%s<span class="kind">%s</span></header>
+  <header><h3>%s</h3><span class="panel-badges">%s%s%s<span class="kind">%s</span></span></header>
   <div class="panel-body">%s%s</div>
 </article>""" % (esc(kind), esc(panel.get("id")), esc(title or panel.get("id")),
-                 src_html, esc(kind), sample_html, body)
+                 dtime_html, src_html, zoom_html, esc(kind), sample_html, body)
 
 
 def _is_window(panel: Dict[str, Any]) -> bool:
@@ -443,8 +512,186 @@ def _is_window(panel: Dict[str, Any]) -> bool:
     return bool(meta.get("embed") or meta.get("bundle") or meta.get("image"))
 
 
+def _drop_legacy_pending(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """丢掉旧版遗留的 ``<task>__pending`` 占位。
+
+    早期落库时「暂无产出」用 ``<task>__pending``，正式报告用 ``<task>__report``；
+    主站没有删窗口的接口，任务有产出后旧的占位会一直挂在页面上。只要同一任务
+    已经有正式窗口，就把占位从渲染结果里去掉（不动存储，只影响本次渲染）。
+    """
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = list(tab.get("panels") or [])
+        real = {str(p.get("id") or "").split("__")[0] for p in panels
+                if not str(p.get("id") or "").endswith("__pending")}
+        if real:
+            panels = [p for p in panels
+                      if not (str(p.get("id") or "").endswith("__pending")
+                              and str(p.get("id") or "").split("__")[0] in real)]
+        row = dict(tab)
+        row["panels"] = panels
+        out.append(row)
+    return out
+
+
+_STAMP_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?")
+
+
+def _panel_stamp(panel: Dict[str, Any]) -> str:
+    """窗口内容的时间：优先数据时间，其次落库时间，统一成可比较的字符串。"""
+    meta = panel.get("meta") or {}
+    for raw in (meta.get("data_time"), panel.get("updated_at")):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        m = _STAMP_RE.match(s)
+        if not m:
+            return s
+        return "%s-%s-%s %s:%s:%s" % (m.group(1), m.group(2), m.group(3),
+                                       m.group(4), m.group(5),
+                                       m.group(6) or "00")
+    return ""
+
+
+def _panel_stem(panel: Dict[str, Any]) -> str:
+    """窗口 id 去掉日期和尾部 hash：同一张日报每天推上来能归到一组。"""
+    pid = str(panel.get("id") or "")
+    if pid.startswith("img__"):
+        pid = pid.split("__", 2)[-1]
+    pid = re.sub(r"_[0-9a-f]{6,}$", "", pid)
+    return re.sub(r"\d+", "", pid)
+
+
+def _dedupe_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """同一个标签里，同标题 + 同来源文件（日期/hash 归一后）只留最近一版。
+
+    远端机器每天推图，文件名带日期，每推一次就多挂一个窗口；页面上同名的
+    旧窗口没有意义。用「类型 + 标题 + 去掉日期/hash 的窗口 key」做去重键，
+    保留 ``data_time``（没有就用落库时间）最新的那个。不同图（nav/stats、
+    v5/v6 信号）key 不同，不会被误合并。
+    """
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = list(tab.get("panels") or [])
+        best: Dict[tuple, int] = {}
+        for idx, panel in enumerate(panels):
+            key = (str(panel.get("kind") or ""),
+                   " ".join(str(panel.get("title") or "").split()),
+                   _panel_stem(panel))
+            cur = best.get(key)
+            if cur is None or _panel_stamp(panel) >= _panel_stamp(panels[cur]):
+                best[key] = idx
+        keep = set(best.values())
+        row = dict(tab)
+        row["panels"] = [p for i, p in enumerate(panels) if i in keep]
+        out.append(row)
+    return out
+
+
+def _split_by_machine(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """同一个标签里混了不同机器推来的窗口时，按机器拆成多个标签。
+
+    标签在存储里是按 id 全局覆盖的：远端旧版机器还在推 ``p_private``，
+    主站本机已经升级成 ``p_stock``/``p_macro_bond``，两边窗口会挤在同一个
+    ``p_private`` 标签里。若不拆开，后面的「隐藏旧标签」逻辑会连远端窗口
+    一起藏掉（用户就会觉得远端推了但页面上没有）。拆开后再按机器过滤，
+    远端窗口仍能出现在它自己的机器分组里。
+    """
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        tab_machine = str(tab.get("machine") or tab.get("server_id") or "")
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        order: List[str] = []
+        for panel in tab.get("panels") or []:
+            meta = panel.get("meta") or {}
+            machine = str(panel.get("machine") or meta.get("machine")
+                          or tab_machine)
+            if machine not in groups:
+                groups[machine] = []
+                order.append(machine)
+            groups[machine].append(panel)
+        if len(groups) <= 1:
+            out.append(tab)
+            continue
+        for machine in order:
+            row = dict(tab)
+            if machine:
+                row["id"] = "%s@%s" % (tab.get("id") or "", machine)
+                row["machine"] = machine
+            row["panels"] = groups[machine]
+            out.append(row)
+    return out
+
+
+def _drop_stale_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """任务没产出后，它以前推上来的窗口不再显示。
+
+    新版板块标签在 ``meta.tasks`` 里声明本机当前有产出的任务键；窗口
+    ``meta.task`` 不在这个列表里的（历史上推过、现在已停用/没产出）只在
+    渲染时过滤掉。主站没有删窗口的接口，所以只能这样收口。没声明
+    ``meta.tasks`` 的标签（总览/中心/远端旧版本）保持原样。
+    """
+    def _task_of(panel: Dict[str, Any]) -> str:
+        got = str((panel.get("meta") or {}).get("task") or "")
+        if got:
+            return got
+        pid = str(panel.get("id") or "")
+        # 网页包/图片窗口的 id 形如 ``<task>__report`` / ``<task>__img1``，
+        # put_bundle 落库时不会带任务名，只能从窗口 id 反推。
+        return pid.split("__", 1)[0] if "__" in pid else ""
+
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        declared = (tab.get("meta") or {}).get("tasks")
+        if not isinstance(declared, list):
+            out.append(tab)
+            continue
+        keep = {str(x) for x in declared}
+        panels = [p for p in (tab.get("panels") or [])
+                  if _task_of(p) in keep]
+        if not panels:
+            continue            # 整个板块都没产出：连标签一起藏掉
+        row = dict(tab)
+        row["panels"] = panels
+        out.append(row)
+    return out
+
+
+def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """隐藏联调用的探针标签（``zz_`` 前缀），它们不是任务产出。"""
+    return [t for t in tabs
+            if not str(t.get("id") or "").split("@", 1)[0].startswith("zz_")]
+
+
+_CANONICAL_SECTION_TABS = {"p_realestate", "p_stock", "p_futures",
+                           "p_macro_bond", "p_misc"}
+
+
+def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """旧版「私有任务」标签在改版后隐藏（主站没有删标签的接口）。
+
+    只有同一台机器已经推了新板块标签时才隐藏它的 ``p_private``，避免远端
+    还没升级的机器因为本地过滤而整组看不到。
+    """
+    upgraded = set()
+    for tab in tabs:
+        if str(tab.get("id") or "").split("@", 1)[0] in _CANONICAL_SECTION_TABS:
+            upgraded.add(str(tab.get("machine") or tab.get("server_id") or ""))
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        base = str(tab.get("id") or "").split("@", 1)[0]
+        if base == "p_private":
+            machine = str(tab.get("machine") or tab.get("server_id") or "")
+            if machine in upgraded:
+                continue
+        out.append(tab)
+    return out
+
+
 def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
-    tabs = state.get("tabs") or []
+    tabs = _drop_stale_panels(_drop_test_tabs(_drop_retired_tabs(
+        _dedupe_panels(_split_by_machine(
+            _drop_legacy_pending(state.get("tabs") or []))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")
@@ -468,6 +715,21 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     for i, g in enumerate(groups):
         g["gid"] = "m%d" % i
     multi = len(groups) > 1
+    # 默认打开窗口最多的机器组（真正有数据的那组）；并列时优先远程数据组，
+    # 避免主站自己的「接入说明」把数据页挡在前面。
+    def _group_panels(g: Dict[str, Any]) -> int:
+        return sum(len(t.get("panels") or []) for t in g["tabs"])
+    default_gi = 0
+    if groups:
+        # 先看这组有几个标签，再看窗口数：本机任务通常分在地产/股票/宏观债券
+        # 等多个标签里，应该继续作为默认页；另一台机器只推一个「私有任务」
+        # 标签、窗口很多时也不能把用户的主页顶掉，它还在顶部机器栏里。
+        default_gi = max(
+            range(len(groups)),
+            key=lambda i: (len(groups[i]["tabs"]),
+                           _group_panels(groups[i]),
+                           1 if groups[i]["machine"] != local else 0))
+    default_gid = groups[default_gi]["gid"] if groups else ""
 
     machine_bar = ""
     if multi:
@@ -490,11 +752,11 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
             tab_src = _src_badge(tab_machine, local)
             tab_src_html = (" " + tab_src) if tab_src else ""
             label_template = ((tab.get("meta") or {}).get("template") or "")
-            # 每个机器组里第一个 tab 默认高亮；初始只有第一组的 section 可见
+            # 默认机器组的第一个 tab 高亮；初始只有这组的 section 可见
             btns.append('<button data-tab="%s" class="%s">%s<span class="count">%d</span></button>'
-                        % (esc(tid), "active" if i == 0 else "",
+                        % (esc(tid), "active" if (gi == default_gi and i == 0) else "",
                            esc(tab.get("title") or tid), len(panels)))
-            active = " active" if (gi == 0 and i == 0) else ""
+            active = " active" if (gi == default_gi and i == 0) else ""
 
             blocks: List[str] = []
             if not panels:
@@ -543,14 +805,15 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
 <header class="top">
   <div class="brand">%s</div><span class="role">%s</span>
   <div class="meta">scope=%s · rev=%s · %s</div>
+  <button class="fsbtn" id="page-fs" title="整页全屏（Esc 退出）">⛶ 全屏</button>
 </header>
 %s
 %s
 <main>%s</main>
 <footer>Async Dashboard %s · 数据只存「要显示什么」，业务数据留在各任务自己的库</footer>
-<script>%s</script>
+<script>var DEFAULT_MACHINE=%s;%s</script>
 </body></html>""" % (esc(page_title), _CSS, esc(page_title), esc(role_txt),
                      esc(scope), esc(rev), esc(gen),
                      machine_bar, "".join(tabbars),
                      "".join(sections), esc(state.get("version") or ""),
-                     _JS)
+                     json.dumps(default_gid), _JS)

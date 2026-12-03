@@ -108,7 +108,7 @@ def test_retry_packs_bundle_directory(tmp_path, monkeypatch):
     seen = {}
 
     def fake_push(tab, data, entry="", title="", panel="",
-                  retention_days=0):
+                  retention_days=0, data_time=""):
         seen.update(tab=tab, entry=entry, names=_names(data), title=title)
         return {"ok": True}
 
