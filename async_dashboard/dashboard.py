@@ -411,12 +411,14 @@ class AsyncDashboard:
         """推到期队列：bundle 重读本地 zip，image 重读本地图；忙则按服务端时间再排。
 
         ``kind`` 只处理 ``bundle`` / ``image`` 两种；数据（事实行）不吃 429，
-        不会进这个队列。
+        不会进这个队列。**同批里网页包先推、图片后推**，页面先能打开。
         """
         if not self.client:
             return {"ok": False, "skipped": "no upstream", "due": 0,
                     "done": 0, "rescheduled": 0, "dead": 0}
-        due = self.retries.due()[:max(1, int(limit))]
+        due = sorted(self.retries.due(),
+                     key=lambda d: 0 if str(d.get("kind") or "") == "bundle" else 1)
+        due = due[:max(1, int(limit))]
         out = {"ok": True, "due": len(due), "done": 0, "rescheduled": 0,
                "dead": 0, "details": []}
         for doc in due:
@@ -1033,32 +1035,51 @@ class AsyncDashboard:
         return DistributedTask(self, key, date, targets)
 
     def sync_worker(self, interval: float = 60.0, once: bool = False,
-                    date: str = "") -> Dict[str, Any]:
-        """常驻补同步：每轮先推到期重试队列，再补图片/账本。
+                    date: str = "", images: bool = True,
+                    images_after_pages: bool = True) -> Dict[str, Any]:
+        """常驻补同步：**网页和数据先上，图片最后**。
+
+        「先让人那头展示出来，图片不着急」落到顺序上就是：
+
+            1. 到期重试队列（同批里 bundle 排在 image 前面）
+            2. 网页包（zip / 单 HTML / Blob）—— 页面能打开靠它
+            3. 事实行账本（数据）
+            4. 图片 —— 默认放到最后；这一轮页面或数据还有失败就先不推图片，
+               下一轮再补（``images_after_pages=False`` 取消这个让路）
 
         失败不放弃：当天还没成功过的任务会按退避尽快重试（可能正忙、可能超时），
         成功次数用满 ``sync_policy.daily_limit`` 之后才停手。服务端回 429（正在写
         文件）时，按它给的 ``retry_after`` 退，不硬撞。
         """
         while True:
-            # 1) 到期的重试队列（服务端忙时排进来的 bundle / 图片）
+            # 1) 到期的重试队列（服务端忙时排进来的 bundle / 图片，bundle 优先）
             retries = self.process_retries()
-            # 2) 网页包/图片不走事实行账本：每轮补推本机产出（同一 sha 自动跳过）
+            # 2) 网页包先上：不打账本，每轮补推本机产出（同一 sha 自动跳过）
             bundles = self.sync_bundles_once()
-            images = self.sync_images_once()
+            # 3) 数据随后：事实行按账本补推
             got = dict(self.sync_pending(date=date, force=False))
+            # 4) 图片最后：页面/数据没推完时这一轮先不推图
+            pages_left = int(bundles.get("failed") or 0) + int(got.get("failed") or 0)
+            if not images:
+                images_got = {"ok": True, "skipped": "images_off", "pushed": 0,
+                              "failed": 0, "skipped_count": 0, "results": []}
+            elif images_after_pages and pages_left:
+                images_got = {"ok": True, "skipped": "pages_pending", "pushed": 0,
+                              "failed": 0, "skipped_count": 0, "results": []}
+            else:
+                images_got = self.sync_images_once()
             got["bundles"] = bundles
-            got["images"] = images
+            got["images"] = images_got
             got["retries"] = retries
+            got["order"] = ["retries", "bundles", "data", "images"]
             if once:
                 return got
             # 还有失败的就按退避快重试；全推成功了就按 interval 慢轮询
-            failed = (int(got.get("failed") or 0) + int(images.get("failed") or 0)
-                      + int(bundles.get("failed") or 0))
+            failed = pages_left + int(images_got.get("failed") or 0)
             wait = self.sync_policy.delay(failed) if failed else float(interval)
             wait = max(1.0, min(float(interval), wait))
-            if images.get("busy") or bundles.get("busy"):
-                wait = max(wait, float(images.get("retry_after")
+            if images_got.get("busy") or bundles.get("busy"):
+                wait = max(wait, float(images_got.get("retry_after")
                                        or bundles.get("retry_after") or 60))
             elif self.retries.stats().get("pending"):
                 soon = self.retries.next_wait()
