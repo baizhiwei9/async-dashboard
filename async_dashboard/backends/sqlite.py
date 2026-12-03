@@ -42,6 +42,20 @@ class SqliteBackend(StorageBackend):
                         PRIMARY KEY (ns, key)
                     );
                     CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+                    -- 同步状态视图：直接 SQL 查「当天是否已同步到 Server」
+                    --   SELECT date, domain, synced FROM sync_state WHERE synced = 0;
+                    CREATE VIEW IF NOT EXISTS sync_state AS
+                    SELECT json_extract(doc, '$.server')    AS server,
+                           json_extract(doc, '$.domain')    AS domain,
+                           json_extract(doc, '$.date')      AS date,
+                           json_extract(doc, '$.target')    AS target,
+                           json_extract(doc, '$.status')    AS status,
+                           json_extract(doc, '$.synced')    AS synced,
+                           json_extract(doc, '$.rows')      AS rows,
+                           json_extract(doc, '$.attempts')  AS attempts,
+                           json_extract(doc, '$.synced_at') AS synced_at,
+                           json_extract(doc, '$.last_error') AS last_error
+                    FROM docs WHERE ns = 'sync_state';
                     """
                 )
                 conn.commit()
