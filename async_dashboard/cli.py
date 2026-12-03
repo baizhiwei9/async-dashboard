@@ -104,6 +104,8 @@ def main(argv=None) -> int:
     sp.add_argument("--host", default=None)
     sp.add_argument("--port", type=int, default=None)
     sp.add_argument("--demo", action="store_true", help="先写入演示标签再起服务")
+    sp.add_argument("--sync-every", dest="sync_every", type=float, default=0,
+                    help="服务内置补同步间隔秒数（0=不启用）")
 
     sp = sub.add_parser("render", help="渲染成 HTML 文件")
     add_common(sp)
@@ -113,6 +115,17 @@ def main(argv=None) -> int:
 
     sp = sub.add_parser("sync", help="把本机数据同步到主 Server")
     add_common(sp)
+
+    sp = sub.add_parser("sync-worker", help="常驻补同步：扫 pending/failed 账本并重推")
+    add_common(sp)
+    sp.add_argument("--interval", type=float, default=60.0)
+    sp.add_argument("--once", action="store_true", help="只跑一轮就退出")
+    sp.add_argument("--date", default="", help="只补某一天（YYYY-MM-DD）")
+
+    sp = sub.add_parser("status", help="查同步账本：当天到底同步到 Server 没有")
+    add_common(sp)
+    sp.add_argument("--date", default="")
+    sp.add_argument("--domain", default="")
 
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
@@ -165,11 +178,19 @@ def main(argv=None) -> int:
         got = dash.sync_once()
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
+    if args.cmd == "sync-worker":
+        got = dash.sync_worker(interval=args.interval, once=args.once, date=args.date)
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+    if args.cmd == "status":
+        got = dash.sync_status(date=args.date, domain=args.domain)
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if (got["all_synced"] or not got["total"]) else 1
     if args.cmd == "serve":
         print("[async-dashboard] %s role=%s server=%s storage=%s → http://%s:%s"
               % (dash.title, dash.role, dash.server_id,
                  getattr(dash.storage, "name", "?"), dash.host, dash.port))
-        dash.serve()
+        dash.serve(sync_every=getattr(args, "sync_every", 0) or 0)
         return 0
     return 2
 
