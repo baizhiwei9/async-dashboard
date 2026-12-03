@@ -44,7 +44,12 @@ token、页面口令、客户端密钥都**不进仓库**（本仓库是 public�
     "password": "<看板页面口令>",
     "dashboard_url": "https://<看板页面域名>",
     "client_id": "",
-    "client_secret": ""
+    "client_secret": "",
+    "machine_tokens": {
+      "NAS": "<NAS 这台机器的密钥>",
+      "DockerMate": "<DockerMate 的密钥>",
+      "扣子": "<扣子的密钥>"
+    }
   }
 }
 ```
@@ -84,6 +89,28 @@ chmod 600 ~/.config/stock-dashboard/secrets.json
 
 > 同一份配置、同一份代码：中心只是 `role=main`，客户端只是 `role=distributed`。不要把 token 抄进代码、`dashboard.json`、启动脚本或 CI 变量以外的任何地方。
 
+### 按机器名的密钥（推 / 拉都要）
+
+中心在 `center.machine_tokens` 里给每台机器发密钥；客户端推数据和拉数据都用
+**自己那台**的密钥（`DashboardClient(..., token="<密钥>", server_id="<机器名>")`，
+token 会自动进 `X-Dashboard-Token`，机器名进 `X-Dashboard-Server`）。三种部署方式：
+
+1. **各发一把**（推荐）：服务端按密钥直接认出机器名，客户端不用额外配置；
+2. **三台共用一把**（当前 NAS / DockerMate / 扣子 就这样）：请求必须带
+   `X-Dashboard-Server` 指明是哪台，否则写接口 400；读接口仍可用（只是不知道是谁）；
+3. **不接中心**：不配 `machine_tokens`，服务器读接口保持开放、写接口只允许本机回环
+   —— 开源出去别人自己跑一份，不影响你。
+
+| 动作 | 请求头 | 说明 |
+|---|---|---|
+| 推 | `X-Dashboard-Token: <密钥>`（+ 共用时 `X-Dashboard-Server: <机器名>`） | 写入会强制绑定到该机器，冒充别台 403 |
+| 拉 | 同上，打 `GET /api/v1/state`、`/tabs`、`/bundles` … | 配了密钥后远程没密钥 401；本机回环放行 |
+| 浏览器看 | —（用 `center.password` 登录） | 机器密钥只给脚本用，不进 Cookie、不进 URL |
+
+也支持 `Authorization: Bearer <密钥>`、环境变量
+`ASYNC_DASHBOARD_MACHINE_TOKENS='{"NAS":"..."}'`。密钥值可以写成字符串，或
+`{"token": "...", "enabled": false}` 形式临时停用某台。
+
 ### 自检
 
 ```bash
@@ -91,7 +118,8 @@ python -m async_dashboard settings        # 从哪个文件读、有哪些段、
 GET /api/v1/health                        # 中心是否活着、是否需要鉴权
 ```
 
-`settings` 输出里的口令/token 一律打成 `******`，不会回显明文。
+`settings` 输出里的口令/token 一律打成 `******`，不会回显明文；配了哪些机器
+（`machine_tokens`）会只列机器名、不列密钥。
 
 ## 三、端口与反代
 

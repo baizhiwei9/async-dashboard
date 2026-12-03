@@ -68,7 +68,8 @@ class AsyncDashboard:
                  password: str = "", sync_policy=None, bundle_root: str = "",
                  image_retention_days=None, write_retry_after=None,
                  feishu_webhook=None, duplicate_notify=True,
-                 duplicate_throttle=DEFAULT_THROTTLE, notify_sink=None):
+                 duplicate_throttle=DEFAULT_THROTTLE, notify_sink=None,
+                 machine_tokens=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -98,6 +99,11 @@ class AsyncDashboard:
             targets = SyncTarget.parse(targets)
         self.sync_targets = list(targets)
         self.keys = KeyStore(self.storage)
+        # 按机器名发的密钥：推（X-Dashboard-Token）和拉（读接口）都用它。
+        # 文件里放 center.machine_tokens，CLI 启动时传进来；这个参数不改库，
+        # 换机器名/拆密钥只改仓外配置，不重新签发。
+        from .settings import normalize_machine_tokens
+        self.machine_tokens = normalize_machine_tokens(machine_tokens)
         # 服务端收到别家图片最多留一周（默认 7，可配，上限 7；0=关掉自动清理）
         if image_retention_days is None:
             image_retention_days = os.environ.get("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS")

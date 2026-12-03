@@ -272,6 +272,42 @@ python -m async_dashboard keys revoke --client-id c_xxx
 
 client 只能写/同步自己 `machine` 的数据，跨机器写直接 403。
 
+## 按机器名的密钥（推 / 拉都要）
+
+单日报开源后有两种用法：
+
+- **自己跑一份**：`role=main`，不接中心，内部自己看 —— 不配任何密钥时，读接口
+  保持开放、写接口只允许本机回环，和单机版行为一致；
+- **接中心**：把数据**推**到中心服务器，或者从中心**拉**数据。推和拉都要密钥，
+  密钥**按机器名发**，只写在仓外 `secrets.json` 的 `center.machine_tokens`：
+
+```json
+{"center": {"machine_tokens": {"NAS": "<密钥>", "DockerMate": "<密钥>", "扣子": "<密钥>"}}}
+```
+
+三台机器现在可以**共用一把**（三个值写成同一个），以后也可以**一台一把**：服务端
+按「这把密钥命中了哪几台机器」判断身份，拆分密钥不用改代码、不用重新签发。
+
+| 场景 | 请求头 | 结果 |
+|---|---|---|
+| 一台一把 | `X-Dashboard-Token: <自己的>` | 机器名自动绑定；写别的机器 403 |
+| 多台共用 | `X-Dashboard-Token: <共用>` + `X-Dashboard-Server: NAS` | 缺机器名或写了不存在的名字 → 400 |
+| 拉数据 | 同上，打 `GET /api/v1/state`、`/tabs`、`/bundles`… | 远程没密钥 401；本机回环仍放行 |
+
+`Authorization: Bearer <机器密钥>` 与 `X-Dashboard-Token` 等价。共用一把时靠
+`X-Dashboard-Server` 区分，所以现有 `DashboardClient(..., token="...", server_id="NAS")`
+直接可用（客户端本来就会发这个头）。
+
+- **写**：`/messages`、`/publish`、`/sync`、bundle / image / embed 上传都会把机器名
+  强制成密钥绑定的那台，冒充别台 403；
+- **读**：一旦配了机器密钥，远程读接口必须带密钥（没配密钥的自托管实例不受影响）；
+- **页面**：浏览器看页面仍由**页面口令**管 —— 浏览器不会带 `X-Dashboard-*` 头，
+  机器密钥是给脚本推/拉用的；
+- **admin**：admin token 不受影响，仍可管理 `/api/v1/clients` 等运维口。
+
+也可以不用文件：`ASYNC_DASHBOARD_MACHINE_TOKENS='{"NAS":"..."}'`（坏 JSON 直接报错），
+或 `serve --machine-token NAS=<密钥>`（可重复，一般只用于临时调试）。
+
 ## 机器名（分组展示，可查询）
 
 tab / panel / 事实行都带 `machine`，写入时由框架自动填（`ASYNC_DASHBOARD_MACHINE`、
@@ -312,7 +348,8 @@ POST /api/v1/sync/retry?machine=nas
 ```json
 {"center": {"url": "https://center.example", "token": "...", "password": "...",
             "dashboard_url": "https://page.example",
-            "client_id": "", "client_secret": ""},
+            "client_id": "", "client_secret": "",
+            "machine_tokens": {"NAS": "...", "DockerMate": "...", "扣子": "..."}},
  "feishu": {"webhook": "..."}}
 ```
 
@@ -342,7 +379,7 @@ dash.serve()
 | 没配口令 | 门是透明的，行为与以前完全一致 |
 | 未登录访问 `/`、`/files/*` | `401` + 登录页（表单 `POST /login`） |
 | 口令对 | `302` 回看板，种 `ad_session` Cookie（HttpOnly、7 天） |
-| 本机回环 | **也要登录**（浏览器在本机看同样受管）；脚本可用 `X-Dashboard-Token` 或客户端密钥绕过 |
+| 本机回环 | **也要登录**（浏览器在本机看同样受管）；脚本可用 `X-Dashboard-Token`（admin / 机器密钥）或客户端密钥绕过 |
 | 探活 | `GET /api/v1/health` 始终放行 |
 
 Cookie 里放的是 `hmac_sha256(password, ts)`，不存明文、不落库。

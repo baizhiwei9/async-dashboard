@@ -27,7 +27,14 @@
     {"center": {"url": "https://dash.example.com",
                 "token": "...", "password": "...",
                 "dashboard_url": "https://dash.example.com:8790",
-                "client_id": "...", "client_secret": "..."}}
+                "client_id": "...", "client_secret": "...",
+                "machine_tokens": {"NAS": "...", "DockerMate": "...",
+                                   "扣子": "..."}}}
+
+``machine_tokens`` 是**按机器名发的密钥**：推数据、拉数据都用这台机器自己的
+密钥。三台机器的密钥可以相同（先用着），也可以各发一把（推荐）；服务端按
+「密钥命中了哪几台」判断是谁，命中多台时要求请求头 ``X-Dashboard-Server``
+指明机器名 —— 所以「先共用、后拆分」不需要改服务端代码。
 
 取值优先级：环境变量 > 文件 center 段 > 调用方默认值。
 
@@ -41,6 +48,8 @@
     client_id       ASYNC_DASHBOARD_CLIENT_ID
     client_secret   ASYNC_DASHBOARD_CLIENT_SECRET
     dashboard_url   ASYNC_DASHBOARD_DASHBOARD_URL
+    machine_tokens  ASYNC_DASHBOARD_MACHINE_TOKENS（JSON 对象，如
+                    {"NAS":"...","DockerMate":"...","扣子":"..."}，坏 JSON 直接报错）
 
 命令行
 ════════════════════════════════════════════════════════════════
@@ -141,6 +150,64 @@ def feishu(path: str = "") -> Dict[str, str]:
     return out
 
 
+_MACHINE_TOKENS_ENV = "ASYNC_DASHBOARD_MACHINE_TOKENS"
+
+
+def normalize_machine_tokens(raw: Any) -> Dict[str, str]:
+    """把机器密钥归一成 ``{机器名: 密钥}``；空值 / ``enabled=False`` 丢掉。
+
+    文件里允许两种写法，省得运维纠结：
+
+        "machine_tokens": {"NAS": "tok-1", "DockerMate": {"token": "tok-2"}}
+
+    两边（服务端 dashboard、API、CLI）都用这一个函数，避免「文件能读、代码
+    不认」的漂移。
+    """
+    out: Dict[str, str] = {}
+    if not isinstance(raw, dict):
+        return out
+    for name, val in raw.items():
+        key = str(name or "").strip()
+        if not key:
+            continue
+        if isinstance(val, dict):
+            if val.get("enabled", True) is False:
+                continue
+            token = str(val.get("token") or "").strip()
+        elif isinstance(val, (str, int, float)):
+            token = str(val).strip()
+        else:
+            token = ""
+        if token:
+            out[key] = token
+    return out
+
+
+def machine_tokens(path: str = "") -> Dict[str, str]:
+    """按机器名取密钥：``center.machine_tokens``（兼容 ``center.machines``）。
+
+    环境变量 ``ASYNC_DASHBOARD_MACHINE_TOKENS`` 是 JSON 对象，同名机器覆盖
+    文件里的值；写坏了直接抛 :class:`SettingsError`，不静默当没配 —— 否则
+    你以为「所有机器都能推」，实际全被 401 挡住。
+    """
+    data = load(path)
+    raw = data.get(SECTION)
+    if isinstance(raw, dict):
+        raw = raw.get("machine_tokens", raw.get("machines"))
+    out = normalize_machine_tokens(raw)
+    env = (os.environ.get(_MACHINE_TOKENS_ENV) or "").strip()
+    if env:
+        try:
+            got = json.loads(env)
+        except ValueError as e:
+            raise SettingsError("%s 不是合法 JSON：%s" % (_MACHINE_TOKENS_ENV, e)) from None
+        if not isinstance(got, dict):
+            raise SettingsError("%s 必须是 {\"机器名\": \"密钥\"} 对象"
+                                % _MACHINE_TOKENS_ENV)
+        out.update(normalize_machine_tokens(got))
+    return out
+
+
 def get(key: str, default: str = "", path: str = "") -> str:
     return center(path).get(key, default)
 
@@ -151,9 +218,11 @@ def describe(path: str = "") -> Dict[str, Any]:
         p = config_path(path)
         data = load(path)
         sec = center(path)
+        machines = sorted(machine_tokens(path).keys())
         err = ""
     except SettingsError as e:
-        return {"path": "", "error": str(e), "keys": [], "center": {}}
+        return {"path": "", "error": str(e), "keys": [], "center": {},
+                "machine_tokens": []}
     raw_keys = sorted(data.keys()) if isinstance(data, dict) else []
     shown = {}
     for k, v in sorted(sec.items()):
@@ -161,6 +230,9 @@ def describe(path: str = "") -> Dict[str, Any]:
             shown[k] = v
         else:
             shown[k] = ("*" * 6) if v else ""
+    env = [v for names in _ENV_KEYS.values() for v in names
+           if os.environ.get(v)]
+    if os.environ.get(_MACHINE_TOKENS_ENV):
+        env.append(_MACHINE_TOKENS_ENV)
     return {"path": p, "sections": raw_keys, "center": shown,
-            "env": [v for names in _ENV_KEYS.values() for v in names
-                    if os.environ.get(v)], "error": err}
+            "machine_tokens": machines, "env": env, "error": err}
