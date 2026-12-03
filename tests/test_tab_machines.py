@@ -4,6 +4,7 @@
 import asyncio
 import io
 import os
+import re
 import shutil
 import zipfile
 
@@ -122,6 +123,33 @@ def test_render_groups_by_machine_local_first():
     assert 'data-machine="nas-m"' not in html and 'data-machine="main-m"' not in html
     assert 'data-machine="m0"' in html and 'data-machine="m1"' in html
     assert "本机" in html and "nas-m" in html          # 分组标签给人看
+
+
+# ── 渲染：来自别人的网页标 src: 机器名，本机页面不标 ──
+def test_render_marks_remote_page_with_src_machine():
+    html = render_dashboard(_state([
+        {"id": "remote1", "title": "远程页", "order": 1, "machine": "nas-m",
+         "server_id": "", "panels": []},
+        {"id": "local1", "title": "本机页", "order": 1, "machine": "main-m",
+         "server_id": "", "panels": []},
+    ]))
+    secs = dict(re.findall(
+        r'<section class="tab[^"]*" data-tab="([^"]+)"[^>]*>(.*?)</section>',
+        html, re.S))
+    assert "src: nas-m" in secs["remote1"]
+    assert "src:" not in secs["local1"]
+
+
+def test_render_marks_foreign_panel_inside_local_tab():
+    """本机 tab 里混进别的机器的窗口：窗口头单独标 src，tab 自己不标。"""
+    html = render_dashboard(_state([
+        {"id": "local1", "title": "本机页", "order": 1, "machine": "main-m",
+         "server_id": "", "panels": [
+             {"id": "p1", "title": "外来窗口", "kind": "html",
+              "content": "<b>x</b>", "machine": "nas-m"},
+         ]},
+    ]))
+    assert "src: nas-m" in html
 
 
 # ── 渲染：同一个 tab 下多个 K2 窗口 → 二级子标签 ──
