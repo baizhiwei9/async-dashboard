@@ -16,6 +16,7 @@ import html as _html
 import json
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from xml.etree import ElementTree as ET
 
@@ -65,6 +66,14 @@ padding:5px 12px;border-radius:8px;cursor:pointer;font-size:12px}
 nav.subtabs button.active{background:var(--panel);color:var(--txt);border-color:var(--accent)}
 div.subpanel{display:none}
 div.subpanel.active{display:block}
+div.datebar{display:flex;align-items:center;gap:10px;margin:0 0 14px;flex-wrap:wrap}
+div.datebar label{font-size:12px;color:var(--dim);display:flex;align-items:center;gap:8px}
+div.datebar select{background:var(--panel);color:var(--txt);border:1px solid var(--line);
+border-radius:8px;padding:6px 12px;font-size:13px;cursor:pointer}
+div.datebar select:hover{border-color:var(--accent)}
+.datehint{font-size:12px;color:var(--dim)}
+div.dategroup{display:none}
+div.dategroup.active{display:block}
 main{padding:20px 26px 60px}
 section.tab{display:none}
 section.tab.active{display:block}
@@ -181,8 +190,10 @@ _JS = """
     });
   });
   all('nav.subtabs').forEach(function(nav){
+    // 只在本日期分组内切二级标签：不同日期各有自己的窗口组，互不干扰
     var sec = nav.parentNode;
-    while (sec && sec.tagName !== 'SECTION') sec = sec.parentNode;
+    while (sec && sec.tagName !== 'SECTION' &&
+           !(sec.classList && sec.classList.contains('dategroup'))) sec = sec.parentNode;
     var btns = all('button', nav);
     btns.forEach(function(b){
       b.addEventListener('click', function(){
@@ -193,6 +204,18 @@ _JS = """
         });
       });
     });
+  });
+  all('select.datesel').forEach(function(sel){
+    var sec = sel;
+    while (sec && sec.tagName !== 'SECTION') sec = sec.parentNode;
+    var apply = function(){
+      var d = sel.value;
+      all('.dategroup', sec || document).forEach(function(g){
+        g.classList.toggle('active', g.getAttribute('data-date') === d);
+      });
+    };
+    sel.addEventListener('change', apply);
+    apply();
   });
   var fsbtn = document.getElementById('page-fs');
   if (fsbtn){
@@ -512,6 +535,31 @@ def _is_window(panel: Dict[str, Any]) -> bool:
     return bool(meta.get("embed") or meta.get("bundle") or meta.get("image"))
 
 
+def _render_panel_group(panels: List[Dict[str, Any]], *, local: str,
+                        tab_machine: str) -> List[str]:
+    """渲染同一组（同一天）窗口：多个「一格一页」窗口走二级子标签，否则纵向堆叠。"""
+    blocks: List[str] = []
+    if len(panels) >= 2 and all(_is_window(p) for p in panels):
+        subbtns, subs = [], []
+        for j, p in enumerate(panels):
+            pid = str(p.get("id") or "")
+            sactive = " active" if j == 0 else ""
+            subbtns.append('<button data-sub="%s" class="%s">%s</button>'
+                           % (esc(pid), sactive.strip(),
+                              esc(p.get("title") or pid)))
+            subs.append('<div class="subpanel%s" data-sub="%s">%s</div>'
+                        % (sactive, esc(pid),
+                           render_panel(p, src=_foreign_panel_src(
+                               p, local, tab_machine))))
+        blocks.append('<nav class="subtabs">%s</nav>%s'
+                      % ("".join(subbtns), "".join(subs)))
+    else:
+        for p in panels:
+            blocks.append(render_panel(p, src=_foreign_panel_src(
+                p, local, tab_machine)))
+    return blocks
+
+
 def _drop_legacy_pending(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """丢掉旧版遗留的 ``<task>__pending`` 占位。
 
@@ -562,13 +610,119 @@ def _panel_stem(panel: Dict[str, Any]) -> str:
     return re.sub(r"\d+", "", pid)
 
 
-def _dedupe_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """同一个标签里，同标题 + 同来源文件（日期/hash 归一后）只留最近一版。
+def _panel_base_stem(panel: Dict[str, Any]) -> str:
+    """按日窗口的 id 形如 ``<task>__report__20261203``，去掉日期后多出一截
+    ``__``；和旧的不带日期的 ``<task>__report`` 归一到同一个基名，用来判断
+    「这个窗口已经有按日版本了」。
+    """
+    return _panel_stem(panel).rstrip("_")
 
-    远端机器每天推图，文件名带日期，每推一次就多挂一个窗口；页面上同名的
-    旧窗口没有意义。用「类型 + 标题 + 去掉日期/hash 的窗口 key」做去重键，
-    保留 ``data_time``（没有就用落库时间）最新的那个。不同图（nav/stats、
-    v5/v6 信号）key 不同，不会被误合并。
+
+# 按日窗口在 id 末尾带 ``__YYYYMMDD``（如 ``structural_factor__report__20261203``）；
+# 兼容 meta.date 里写 ISO 日期、以及老窗口只带 meta.data_time 的情况。
+_DATE_ISO_RE = re.compile(r"^(20\d{2})-(\d{2})-(\d{2})")
+_DATE_ID_RE = re.compile(r"__(20\d{2})(\d{2})(\d{2})$")
+
+# 页面保留最近多少天的按日报告。用户要求「至少存一周」，展示层按 7 天窗口收口；
+# 更早的窗口即使还留在主站存储里也不再渲染（主站没有删窗口的接口）。
+DATE_WINDOW_DAYS = 7
+
+
+def _cst_today():
+    """看板的「今天」按东八区算：任务产出的 data_time 都是北京时间，主站
+    可能跑在 UTC，用 UTC 算今天会在早上 8 点前把「今天」判成昨天。
+    """
+    return (datetime.now(timezone.utc) + timedelta(hours=8)).date()
+
+
+def _norm_date(raw: Any) -> str:
+    m = _DATE_ISO_RE.match(str(raw or "").strip())
+    if not m:
+        return ""
+    return "%s-%s-%s" % m.groups()
+
+
+def _panel_date(panel: Dict[str, Any]) -> str:
+    """窗口属于哪一天的报告；只认显式的按日标记。
+
+    ``meta.date`` 优先，其次窗口 id 末尾的 ``__YYYYMMDD``。**不**从 data_time
+    猜：老的不带日期窗口一律当成「未按日归档」，同一标签里一旦出现按日版本
+    就把它们藏掉，避免新旧两份同时出现。
+    """
+    meta = panel.get("meta") or {}
+    got = _norm_date(meta.get("date"))
+    if got:
+        return got
+    m = _DATE_ID_RE.search(str(panel.get("id") or ""))
+    if m:
+        return "%s-%s-%s" % m.groups()
+    return ""
+
+
+def _date_obj(raw: str):
+    try:
+        return datetime.strptime(str(raw or ""), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _date_label(raw: str, today=None) -> str:
+    """下拉框里的日期文案：今天 / 昨天 / MM-DD。"""
+    d = _date_obj(raw)
+    if d is None:
+        return str(raw or "")
+    today = today or _cst_today()
+    if d == today:
+        return "今天 %s" % d.strftime("%m-%d")
+    if d == today - timedelta(days=1):
+        return "昨天 %s" % d.strftime("%m-%d")
+    return d.strftime("%m-%d")
+
+
+def _drop_old_dated_panels(tabs: List[Dict[str, Any]],
+                           days: int = DATE_WINDOW_DAYS
+                           ) -> List[Dict[str, Any]]:
+    """只保留最近 ``days`` 天（含今天）的按日窗口；未按日的窗口不动。"""
+    cutoff = _cst_today() - timedelta(days=max(0, int(days) - 1))
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        keep = []
+        for p in tab.get("panels") or []:
+            d = _date_obj(_panel_date(p))
+            if d is None or d >= cutoff:
+                keep.append(p)
+        row = dict(tab)
+        row["panels"] = keep
+        out.append(row)
+    return out
+
+
+def _drop_undated_when_dated(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """同一标签里已有按日版本的老窗口（不带日期）隐藏掉。
+
+    升级前推上来的 ``<task>__report`` / ``<task>__img1`` 没有日期标记，会和
+    新的 ``<task>__report__20261203`` 同时挂一页。只要同基名的按日窗口出现，
+    老窗口就不再渲染；不按日归档的窗口（雪球登录入口等）基名不同，保留。
+    """
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = list(tab.get("panels") or [])
+        dated = {_panel_base_stem(p) for p in panels if _panel_date(p)}
+        keep = [p for p in panels
+                if _panel_date(p) or _panel_base_stem(p) not in dated]
+        row = dict(tab)
+        row["panels"] = keep
+        out.append(row)
+    return out
+
+
+def _dedupe_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """同一个标签里，同标题 + 同来源文件 + 同一天只留最近一版。
+
+    远端机器每天推图，文件名带日期，每推一次就多挂一个窗口；同一天里重复
+    推的同名窗口没有意义。用「类型 + 标题 + 去掉日期/hash 的窗口 key + 日期」
+    做去重键，保留 ``data_time``（没有就用落库时间）最新的那个。**日期不同
+    不合并**：按日归档的日报要能一天一版地留着给页面上的日期下拉框切换。
     """
     out: List[Dict[str, Any]] = []
     for tab in tabs:
@@ -577,7 +731,8 @@ def _dedupe_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         for idx, panel in enumerate(panels):
             key = (str(panel.get("kind") or ""),
                    " ".join(str(panel.get("title") or "").split()),
-                   _panel_stem(panel))
+                   _panel_stem(panel),
+                   _panel_date(panel))
             cur = best.get(key)
             if cur is None or _panel_stamp(panel) >= _panel_stamp(panels[cur]):
                 best[key] = idx
@@ -690,8 +845,9 @@ def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     tabs = _drop_stale_panels(_drop_test_tabs(_drop_retired_tabs(
-        _dedupe_panels(_split_by_machine(
-            _drop_legacy_pending(state.get("tabs") or []))))))
+        _drop_undated_when_dated(_dedupe_panels(_drop_old_dated_panels(
+            _split_by_machine(
+                _drop_legacy_pending(state.get("tabs") or []))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")
@@ -762,32 +918,57 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
             if not panels:
                 blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
                               % (label_template or DEFAULT_SAMPLE))
-            # K2：同一个 tab 下多个「一页一格」的窗口 → 二级子标签
-            if len(panels) >= 2 and all(_is_window(p) for p in panels):
-                subbtns, subs = [], []
-                for j, p in enumerate(panels):
-                    pid = str(p.get("id") or "")
-                    sactive = " active" if j == 0 else ""
-                    subbtns.append('<button data-sub="%s" class="%s">%s</button>'
-                                   % (esc(pid), sactive.strip(),
-                                      esc(p.get("title") or pid)))
-                    subs.append('<div class="subpanel%s" data-sub="%s">%s</div>'
-                                % (sactive, esc(pid),
-                                   render_panel(p, src=_foreign_panel_src(
-                                       p, local, tab_machine))))
-                blocks.append('<nav class="subtabs">%s</nav>%s'
-                              % ("".join(subbtns), "".join(subs)))
-            else:
-                for p in panels:
-                    blocks.append(render_panel(p, src=_foreign_panel_src(
-                        p, local, tab_machine)))
+
+            # 按日归档的窗口（id 带 __YYYYMMDD / meta.date）在标签页里分组：
+            # 有两天以上时给出日期下拉框，默认打开最新一天；每天有几格可多可少。
+            dated: Dict[str, List[Dict[str, Any]]] = {}
+            date_order: List[str] = []
+            undated: List[Dict[str, Any]] = []
+            for p in panels:
+                ds = _panel_date(p)
+                if ds:
+                    if ds not in dated:
+                        dated[ds] = []
+                        date_order.append(ds)
+                    dated[ds].append(p)
+                else:
+                    undated.append(p)
+            date_order.sort(reverse=True)
+
+            # 不按日归档的窗口（雪球登录入口等）不随日期切换，一直显示。
+            if undated:
+                blocks.extend(_render_panel_group(undated, local=local,
+                                                  tab_machine=tab_machine))
+            if dated:
+                today = _cst_today()
+                # 哪怕目前只有一天也把日期条显示出来：用户第一次打开就能看到
+                # 「按日归档、保留最近一周」，之后每天都多一个选项。
+                opts = "".join(
+                    '<option value="%s"%s>%s（%d）</option>'
+                    % (esc(ds), " selected" if k == 0 else "",
+                       esc(_date_label(ds, today)), len(dated[ds]))
+                    for k, ds in enumerate(date_order))
+                blocks.append(
+                    '<div class="datebar"><label>报告日期 '
+                    '<select class="datesel" title="切换查看不同日期收到的报告">%s'
+                    '</select></label><span class="datehint">保留最近 %d 天</span></div>'
+                    % (opts, DATE_WINDOW_DAYS))
+                for k, ds in enumerate(date_order):
+                    inner = "".join(_render_panel_group(
+                        dated[ds], local=local, tab_machine=tab_machine))
+                    blocks.append('<div class="dategroup%s" data-date="%s">%s</div>'
+                                  % (" active" if k == 0 else "", esc(ds), inner))
+
+            note = "%d 个窗口" % len(panels)
+            if len(date_order) > 1:
+                note += " · %d 天" % len(date_order)
             sections.append("""
 <section class="tab%s" data-tab="%s" data-machine="%s">
   <h2>%s%s</h2>
-  <div class="tab-note">%d 个窗口</div>
+  <div class="tab-note">%s</div>
   %s
 </section>""" % (active, esc(tid), esc(gid), esc(tab.get("title") or tid),
-                 tab_src_html, len(panels), "".join(blocks)))
+                 tab_src_html, note, "".join(blocks)))
         tabbars.append('<nav class="tabs tabbar" data-machine="%s">%s</nav>'
                        % (esc(gid), "".join(btns)))
 
