@@ -42,7 +42,7 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
-from .bundles import BundleError
+from .bundles import IMAGE_EXT, BundleError, _sniff_kind
 from .http import Request, Response
 from .model import Label, Message, Panel, facts_from_pr237_payload
 
@@ -546,6 +546,18 @@ class DashboardAPI:
             return Response.json({"ok": True, "deleted": bool(ok)})
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
+        # 兼容只有图片接口的部署：HTML / zip / gzip 走同一个 POST 也收，
+        # 按网页包处理（解包、注册 htmlzip 窗口），不再回 400。要在进写闸门
+        # 之前分流，否则 _bundles 再进一次闸门会被当成「忙」。
+        # ``?blob=1`` 保留原来的 blob 语义（``web push`` 内联后的自包含 HTML
+        # 靠它当图片附件读回），不参与网页包分流。
+        raw_name = str(req.query.get("name") or "")
+        raw_body = req.body or b""
+        wants_blob = str(req.query.get("blob") or "").lower() in ("1", "true", "yes")
+        if (not wants_blob
+                and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT
+                and _sniff_kind(raw_body) in ("zip", "gzip", "html")):
+            return await self._bundles(req)
         if not self.dash.write_gate.try_enter("image"):
             return self._busy_response("image")
         existed = bool(self.dash.bundles.images(tab)) or self.dash.bundles.has(tab)
@@ -574,10 +586,10 @@ class DashboardAPI:
                     return Response.error("图片 %s 的 base64 解不开" % name, 400)
                 files.append((name, data))
         else:
-            name = str(req.query.get("name") or "")
+            name = raw_name
             if not name:
                 return Response.error("原始图片需要 ?name=文件名", 400)
-            files.append((name, req.body or b""))
+            files.append((name, raw_body))
         try:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
                                           title=title, panel=panel,
