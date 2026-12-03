@@ -24,12 +24,13 @@ import os
 import socket
 import threading
 import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from .auth import KeyStore
 from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
 from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleStore,
-                      normalize_retention_days)
+                      _parse_ts, normalize_retention_days)
 from .notify import DEFAULT_THROTTLE, FeishuNotifier
 from .retry import RetryQueue, read_file
 from .client import DashboardClient
@@ -46,6 +47,19 @@ def _as_dict(value: Any) -> Dict[str, Any]:
         return value
     got = load_json(value, {})
     return got if isinstance(got, dict) else {}
+
+
+def _expired(expires_at, ref=None) -> bool:
+    """``expires_at``（面板 meta 里的字符串）是否已过；空/解析不了 = 不过期。"""
+    ts = _parse_ts(expires_at)
+    if ts is None:
+        return False
+    if ts.tzinfo is None:
+        ts = ts.astimezone()
+    base = ref or datetime.now().astimezone()
+    if getattr(base, "tzinfo", None) is None:
+        base = base.astimezone()
+    return ts <= base
 
 
 class AsyncDashboard:
@@ -224,7 +238,10 @@ class AsyncDashboard:
             height=height, order=5, machine=owner,
             meta={"bundle": info["tab"], "entry": info["entry"],
                   "tab_key": info["tab"], "panel_key": pid,
-                  "size": info.get("size"), "files": info.get("files")}))
+                  "size": info.get("size"), "files": info.get("files"),
+                  # 到期时间落到面板上：清理线程还没跑时，渲染侧也能先把它滤掉
+                  "expires_at": str(info.get("expires_at") or ""),
+                  "retention_days": int(info.get("retention_days") or 0)}))
         info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page)
         return info
 
@@ -444,17 +461,18 @@ class AsyncDashboard:
 
     # ── 网页包保留期：声明了 retention_days 的到期自动删 ──
     def purge_bundles(self, now=None) -> Dict[str, Any]:
-        """清理到期网页包，并把对应的 Panel/Label 一并撤掉。
+        """清理到期网页包，撤掉对应的 **K2 窗口**；**K1 标签页保留不删**。
 
-        一次性 Blob 上传时带 ``retention_days=1``；到期后这里删包、删窗口，
-        若这个 tab 已经没有任何窗口，连标签页也删掉，避免看板留着打不开的空页。
+        一次性 Blob 上传时带 ``retention_days=1``；到期后删包、删窗口。但 tab
+        本身是长期存在的（地产页明天还会往它下面传新的 K2），删掉整页会让看板
+        少一个入口、老链接也断。所以这里只删窗口，页面最多短暂显示「没有窗口」，
+        渲染会给模板样例占位。
         """
         got = self.bundles.purge_bundles(now=now)
         for tab, key2 in got.get("removed_items") or []:
             pid = str(key2 or ("bundle__%s" % tab))
             self.storage.delete(self.NS_PANEL, self.panel_key(tab, pid))
-            if not self.bundles.has(tab) and not self.panels_of(tab):
-                self.storage.delete(self.NS_LABEL, tab)
+        got["labels_kept"] = True
         return got
 
     def bundle_purge_worker(self, interval: float = PURGE_INTERVAL,
@@ -745,13 +763,26 @@ class AsyncDashboard:
         return out
 
     def panels_of(self, tab_id: str, scope: str = "all",
-                  machine: str = "") -> List[Dict[str, Any]]:
+                  machine: str = "", include_expired: bool = False) -> List[Dict[str, Any]]:
+        """某个 tab 下的窗口；**默认不返回已过期的 K2**（页面因此看不到它）。
+
+        到期时间记在面板 meta 的 ``expires_at``（上传时写入）。真正删文件/删行的是
+        :meth:`purge_bundles`，这里只是读侧过滤：即使清理线程还没跑到，过期窗口
+        也不会再出现在页面上。``include_expired=True`` 留给管理/排查接口。
+        """
         docs = self.storage.list(self.NS_PANEL, "%s/" % tab_id)
-        out = [{**d, "id": str(d.get("id") or ""),
-                "data": _as_dict(d.get("data")),
-                "meta": _as_dict(d.get("meta"))} for d in docs
-               if self._visible(d, scope)
-               and (not machine or str(d.get("machine") or d.get("server_id") or "") == machine)]
+        ref = datetime.now().astimezone()
+        out = []
+        for d in docs:
+            if not self._visible(d, scope):
+                continue
+            if machine and str(d.get("machine") or d.get("server_id") or "") != machine:
+                continue
+            meta = _as_dict(d.get("meta"))
+            if not include_expired and _expired(meta.get("expires_at"), ref):
+                continue
+            out.append({**d, "id": str(d.get("id") or ""),
+                        "data": _as_dict(d.get("data")), "meta": meta})
         out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
         return out
 
