@@ -449,6 +449,7 @@ class DashboardAPI:
         panel_existed = self.dash.panel_exists(tab, pid_guess)
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
+        data_time = req.query.get("data_time") or ""
         retention = req.query.get("retention_days") or req.query.get("ttl_days") or 0
         source = str(req.query.get("source") or "").strip()
         data_date = str(req.query.get("data_date") or req.query.get("date") or "").strip()
@@ -458,6 +459,7 @@ class DashboardAPI:
             entry = str(payload.get("entry") or entry)
             title = str(payload.get("title") or title)
             panel = str(payload.get("panel") or payload.get("panel_key") or panel)
+            data_time = str(payload.get("data_time") or data_time)
             retention = (payload.get("retention_days") or payload.get("ttl_days")
                          or retention)
             source = str(payload.get("source") or source).strip()
@@ -474,6 +476,7 @@ class DashboardAPI:
                                            entry=entry, title=title,
                                            panel=panel, retention_days=retention,
                                            source=source, data_date=data_date,
+                                           data_time=data_time,
                                            machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)
@@ -592,10 +595,10 @@ class DashboardAPI:
                     return Response.error("图片 %s 的 base64 解不开" % name, 400)
                 files.append((name, data))
         else:
-            name = raw_name
+            name = str(req.query.get("name") or "")
             if not name:
                 return Response.error("原始图片需要 ?name=文件名", 400)
-            files.append((name, raw_body))
+            files.append((name, req.body or b""))
         try:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
                                           title=title, panel=panel,
