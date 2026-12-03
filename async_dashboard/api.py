@@ -153,7 +153,7 @@ class DashboardAPI:
                                                 "/api/v1/panels", "/api/v1/facts",
                                                 "/api/v1/messages", "/api/v1/publish",
                                                 "/api/v1/sync", "/api/v1/drain",
-                                                "/api/v1/events"]})
+                                                "/api/v1/bundles", "/api/v1/events"]})
         if path.startswith("/api/v1/clients") or path.startswith("/api/clients"):
             return await self._clients(req)
         if path.startswith("/api/v1/machines") or path.startswith("/api/machines"):
