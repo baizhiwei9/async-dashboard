@@ -24,11 +24,13 @@ from .model import Message
 
 class DashboardClient:
     def __init__(self, base_url: str, token: str = "", *, timeout: float = 5.0,
-                 server_id: str = ""):
+                 server_id: str = "", client_id: str = "", client_secret: str = ""):
         self.base = str(base_url or "").rstrip("/")
         self.token = str(token or "")
         self.timeout = float(timeout)
         self.server_id = server_id
+        self.client_id = str(client_id or "")
+        self.client_secret = str(client_secret or "")
 
     # ── 同步底座 ──
     def _headers(self) -> Dict[str, str]:
@@ -36,6 +38,10 @@ class DashboardClient:
         if self.token:
             h["X-Dashboard-Token"] = self.token
             h["X-Ingest-Token"] = self.token  # PR237 旧字段兼容
+        if self.client_id and self.client_secret:
+            h["X-Dashboard-Client"] = self.client_id
+            h["X-Dashboard-Secret"] = self.client_secret
+            h["Authorization"] = "Bearer %s:%s" % (self.client_id, self.client_secret)
         if self.server_id:
             h["X-Dashboard-Server"] = self.server_id
         return h
