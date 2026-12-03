@@ -192,7 +192,8 @@ class AsyncDashboard:
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def put_bundle(self, tab_id: str, data: bytes, *, entry: str = "index.html",
                    title: str = "", height: str = "720px",
-                   panel: str = "", machine: str = "") -> Dict[str, Any]:
+                   panel: str = "", machine: str = "",
+                   retention_days: int = 0) -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -206,7 +207,8 @@ class AsyncDashboard:
         owner = str(machine or self.machine)
         # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
         info = self.bundles.put(tab_id, data, entry=entry, machine=owner,
-                               key2=key2, server_id=self.server_id)
+                               key2=key2, server_id=self.server_id,
+                               retention_days=retention_days)
         old = self.storage.get(self.NS_LABEL, tab_id) or {}
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
@@ -408,7 +410,9 @@ class AsyncDashboard:
             if kind == "bundle":
                 got = self.client.push_bundle_sync(
                     tab, data, entry=str(doc.get("entry") or "index.html"),
-                    title=str(doc.get("title") or ""))
+                    title=str(doc.get("title") or ""),
+                    panel=str(doc.get("panel") or ""),
+                    retention_days=int(doc.get("retention_days") or 0))
             elif kind == "image":
                 got = self.client.push_image_sync(
                     tab, str(doc.get("name") or ""), data,
@@ -437,6 +441,38 @@ class AsyncDashboard:
     def purge_images(self, days=None) -> Dict[str, Any]:
         """立刻清理超过保留期的图片；``days`` 只用于临时覆盖默认值。"""
         return self.bundles.purge_images(days)
+
+    # ── 网页包保留期：声明了 retention_days 的到期自动删 ──
+    def purge_bundles(self, now=None) -> Dict[str, Any]:
+        """清理到期网页包，并把对应的 Panel/Label 一并撤掉。
+
+        一次性 Blob 上传时带 ``retention_days=1``；到期后这里删包、删窗口，
+        若这个 tab 已经没有任何窗口，连标签页也删掉，避免看板留着打不开的空页。
+        """
+        got = self.bundles.purge_bundles(now=now)
+        for tab, key2 in got.get("removed_items") or []:
+            pid = str(key2 or ("bundle__%s" % tab))
+            self.storage.delete(self.NS_PANEL, self.panel_key(tab, pid))
+            if not self.bundles.has(tab) and not self.panels_of(tab):
+                self.storage.delete(self.NS_LABEL, tab)
+        return got
+
+    def bundle_purge_worker(self, interval: float = PURGE_INTERVAL,
+                            once: bool = False) -> Dict[str, Any]:
+        """常驻清理线程：定期删到期网页包（默认只在主 Server 上开）。
+
+        和图片清理不同，网页包没有全局开关：只有上传时声明了 ``retention_days``
+        的包会过期，没声明的永远不受影响，所以这里可以一直开着。
+        """
+        last: Dict[str, Any] = {}
+        while True:
+            try:
+                last = self.purge_bundles()
+            except Exception as e:                            # noqa: BLE001
+                last = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+            if once:
+                return last
+            time.sleep(max(60.0, float(interval)))
 
     def image_purge_worker(self, interval: float = PURGE_INTERVAL,
                            once: bool = False) -> Dict[str, Any]:
@@ -532,7 +568,8 @@ class AsyncDashboard:
             title = str((self.storage.get(self.NS_LABEL, tab) or {}).get("title") or "")
             got = self.client.push_bundle_sync(
                 tab, data, entry=str(doc.get("entry") or "index.html"),
-                title=title, panel=key2)
+                title=title, panel=key2,
+                retention_days=int(doc.get("retention_days") or 0))
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_bundle_synced(tab, key2, sha)
@@ -1057,6 +1094,9 @@ class AsyncDashboard:
         if self.role == "main" and self.image_retention_days > 0:
             threading.Thread(target=self.image_purge_worker, daemon=True,
                              name="image-purge").start()
+        if self.role == "main":
+            threading.Thread(target=self.bundle_purge_worker, daemon=True,
+                             name="bundle-purge").start()
         if sync_every and float(sync_every) > 0:
             threading.Thread(target=self.sync_worker,
                              args=(float(sync_every), False, ""),
@@ -1072,10 +1112,21 @@ class AsyncDashboard:
                 pass
             await asyncio.sleep(max(60.0, float(interval)))
 
+    async def _bundle_purge_loop(self, interval: float = PURGE_INTERVAL) -> None:
+        """异步版网页包清理：到期包定时删，异常吞掉不影响服务。"""
+        while True:
+            try:
+                await asyncio.to_thread(self.purge_bundles)
+            except Exception:                                 # noqa: BLE001
+                pass
+            await asyncio.sleep(max(60.0, float(interval)))
+
     async def serve_async(self) -> None:
         from .http import AsyncHTTPServer
         self.bootstrap()
         if self.role == "main" and self.image_retention_days > 0:
             asyncio.create_task(self._image_purge_loop())
+        if self.role == "main":
+            asyncio.create_task(self._bundle_purge_loop())
         srv = AsyncHTTPServer(self.host, self.port, self.api().handle)
         await srv.serve_forever()
