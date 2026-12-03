@@ -76,3 +76,102 @@ def test_html_escaped_in_markdown():
     ]))
     assert "标题" in html and "<li>a</li>" in html
     assert "&lt;script&gt;" in html
+
+# ── 按日归档 / 日期切换 ──
+
+def _d(today, delta):
+    from datetime import timedelta
+    return today + timedelta(days=delta)
+
+
+def _day(today, delta):
+    from datetime import timedelta
+    return (today + timedelta(days=delta)).strftime("%Y%m%d")
+
+
+def _htmlzip(pid, title, data_time):
+    return {"id": pid, "title": title, "kind": "htmlzip",
+            "source": "/files/bundles/p_stock/%s/index.html" % pid,
+            "order": 5, "server_id": "coze",
+            "meta": {"data_time": data_time}}
+
+
+def test_dedupe_keeps_one_per_day():
+    from async_dashboard.render import _cst_today
+    today = _cst_today()
+    days = [_day(today, 0), _day(today, -1)]
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("structural_factor__report__%s" % d, "结构因子",
+                 "%s-%s-%s 16:00" % (d[:4], d[4:6], d[6:]))
+        for d in days
+    ]}]
+    html = render_dashboard(_state(tabs))
+    # 两天各留一版，不被去重合并
+    for d in days:
+        assert "structural_factor__report__%s" % d in html
+    assert 'class="datesel"' in html
+    assert "保留最近" in html
+    assert 'data-date="%s-%s-%s"' % (days[0][:4], days[0][4:6], days[0][6:]) in html
+    assert "今天" in html and "昨天" in html
+
+
+def test_dedupe_within_same_day_keeps_latest():
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("t__report__%s" % d, "报告", "2026-01-01 00:00"),
+        _htmlzip("t__report__%s" % d, "报告", "2026-01-02 00:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert html.count('id="panel-t__report__%s"' % d) == 1
+
+
+def test_undated_hidden_when_dated_exists():
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("vol_surface_vix__report", "波动率", iso + " 08:00"),
+        _htmlzip("vol_surface_vix__report__%s" % d, "波动率", iso + " 16:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-vol_surface_vix__report"' not in html
+    assert 'id="panel-vol_surface_vix__report__%s"' % d in html
+
+
+def test_undated_login_panel_survives_dated():
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("xq_watch__report__%s" % d, "雪球", iso + " 16:00"),
+        {"id": "xq_watch__login", "title": "雪球扫码登录", "kind": "html",
+         "content": "<div>扫码</div>", "order": 1, "server_id": "coze",
+         "meta": {"task": "xq_watch", "artifact": "login"}},
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-xq_watch__login"' in html
+
+
+def test_old_dated_panels_dropped():
+    from async_dashboard.render import _cst_today
+    old = _day(_cst_today(), -10)
+    new = _day(_cst_today(), 0)
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("t__report__%s" % old, "报告", "2026-01-01 00:00"),
+        _htmlzip("t__report__%s" % new, "报告", "2026-01-02 00:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert "__%s" % old not in html
+    assert "__%s" % new in html
+
+
+def test_date_meta_preferred_over_id():
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    p = _htmlzip("t__report__20200101", "报告", iso + " 16:00")
+    p["meta"]["date"] = iso
+    html = render_dashboard(_state([{"id": "p_stock", "title": "股票",
+                                     "server_id": "coze", "panels": [p]}]))
+    assert 'data-date="%s"' % iso in html
