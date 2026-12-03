@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""异步读写客户端。
+
+分布式节点用它：
+    read   → ``state()`` / ``tabs()`` / ``wait_events()``
+    write  → ``publish()`` / ``push_message()`` / ``sync_bundle()``
+
+同步方法（``*_sync``）给「任务落库之后顺手推一把」这种场景用，永不抛异常：
+超时/连接失败只记日志并返回 ``{"ok": False, ...}``，不能把任务本身拖失败。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+from .model import Message
+
+
+class DashboardClient:
+    def __init__(self, base_url: str, token: str = "", *, timeout: float = 5.0,
+                 server_id: str = ""):
+        self.base = str(base_url or "").rstrip("/")
+        self.token = str(token or "")
+        self.timeout = float(timeout)
+        self.server_id = server_id
+
+    # ── 同步底座 ──
+    def _headers(self) -> Dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        if self.token:
+            h["X-Dashboard-Token"] = self.token
+            h["X-Ingest-Token"] = self.token  # PR237 旧字段兼容
+        if self.server_id:
+            h["X-Dashboard-Server"] = self.server_id
+        return h
+
+    def _request(self, method: str, path: str,
+                 params: Optional[Dict[str, Any]] = None,
+                 body: Any = None) -> Dict[str, Any]:
+        url = self.base + path
+        if params:
+            url += "?" + urllib.parse.urlencode({k: v for k, v in params.items()
+                                                 if v is not None})
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                raw = r.read().decode("utf-8", "replace")
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return {"ok": True, "raw": raw[:500]}
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")
+            except Exception:                                     # noqa: BLE001
+                pass
+            return {"ok": False, "error": "HTTP %s" % e.code, "detail": detail[:300]}
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+    # ── 异步接口 ──
+    async def get(self, path: str, **params) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._request, "GET", path, params, None)
+
+    async def post(self, path: str, payload: Any) -> Dict[str, Any]:
+        return await asyncio.to_thread(self._request, "POST", path, None, payload)
+
+    async def state(self, scope: str = "") -> Dict[str, Any]:
+        return await self.get("/api/v1/state", scope=scope or None)
+
+    async def tabs(self, scope: str = "") -> Dict[str, Any]:
+        return await self.get("/api/v1/tabs", scope=scope or None)
+
+    async def facts(self, domain: str = "", since: str = "", limit: int = 500) -> Dict[str, Any]:
+        return await self.get("/api/v1/facts", domain=domain or None,
+                              since=since or None, limit=limit)
+
+    async def wait_events(self, since: int = 0, timeout: float = 25.0) -> Dict[str, Any]:
+        return await self.get("/api/v1/events", since=int(since), timeout=timeout)
+
+    async def publish(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return await self.post("/api/v1/publish", payload)
+
+    async def push_message(self, message: Message) -> Dict[str, Any]:
+        return await self.post("/api/v1/messages", {
+            "tab": {"id": message.tab_id, "title": message.tab_title,
+                    "order": message.order, "visibility": message.visibility,
+                    "template": message.template},
+            "panels": [p.to_row() if hasattr(p, "to_row") else p for p in message.panels],
+            "mode": message.mode,
+            "server": message.server_id,
+            "meta": message.meta,
+        })
+
+    async def sync_bundle(self, bundle: Dict[str, Any]) -> Dict[str, Any]:
+        return await self.post("/api/v1/sync", bundle)
+
+    async def register_server(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        return await self.post("/api/v1/servers", info)
+
+    # ── 同步包装（任务侧用，永不抛） ──
+    def publish_sync(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """落库成功后顺手转发；失败/超时只返回错误，不影响调用方。"""
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        got = self._request("POST", "/api/v1/publish", None, payload)
+        got.setdefault("at", time.strftime("%Y-%m-%d %H:%M:%S"))
+        return got
+
+    def push_message_sync(self, message: Message) -> Dict[str, Any]:
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        return self._request("POST", "/api/v1/messages", None, {
+            "tab": {"id": message.tab_id, "title": message.tab_title,
+                    "order": message.order, "visibility": message.visibility,
+                    "template": message.template},
+            "panels": [p.to_row() if hasattr(p, "to_row") else p for p in message.panels],
+            "mode": message.mode, "server": message.server_id, "meta": message.meta,
+        })
+
+    def sync_bundle_sync(self, bundle: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        return self._request("POST", "/api/v1/sync", None, bundle)
+
+    def state_sync(self) -> Dict[str, Any]:
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        return self._request("GET", "/api/v1/state", None, None)
