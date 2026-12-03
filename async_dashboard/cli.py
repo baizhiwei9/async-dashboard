@@ -28,7 +28,7 @@ from .model import Label, Message, Panel
 from .storage import backend_from_spec
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
-               "title", "sync_timeout")
+               "title", "sync_timeout", "machine", "client_id", "client_secret")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -98,6 +98,9 @@ def main(argv=None) -> int:
         sp.add_argument("--upstream", default=None)
         sp.add_argument("--token", default=None)
         sp.add_argument("--title", default=None)
+        sp.add_argument("--machine", default=None)
+        sp.add_argument("--client-id", dest="client_id", default=None)
+        sp.add_argument("--client-secret", dest="client_secret", default=None)
 
     sp = sub.add_parser("serve", help="起 API + 看板")
     add_common(sp)
@@ -126,6 +129,18 @@ def main(argv=None) -> int:
     add_common(sp)
     sp.add_argument("--date", default="")
     sp.add_argument("--domain", default="")
+    sp.add_argument("--machine", default="")
+
+    sp = sub.add_parser("machines", help="列出机器名（只管理，不渲染）")
+    add_common(sp)
+    sp.add_argument("--date", default="")
+
+    sp = sub.add_parser("keys", help="客户端密钥：create/list/revoke")
+    add_common(sp)
+    sp.add_argument("action", choices=["create", "list", "revoke"])
+    sp.add_argument("--name", default="")
+    sp.add_argument("--machine", dest="key_machine", default="")
+    sp.add_argument("--client-id", dest="new_client_id", default="")
 
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
@@ -183,9 +198,31 @@ def main(argv=None) -> int:
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
     if args.cmd == "status":
-        got = dash.sync_status(date=args.date, domain=args.domain)
+        got = dash.sync_status(date=args.date, domain=args.domain,
+                               machine=getattr(args, "machine", "") or "")
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if (got["all_synced"] or not got["total"]) else 1
+    if args.cmd == "machines":
+        got = dash.machines(getattr(args, "date", "") or "")
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "keys":
+        if args.action == "create":
+            got = dash.keys.create(name=args.name, machine=args.key_machine,
+                                   client_id=args.new_client_id)
+            print(json.dumps(got, ensure_ascii=False, indent=2))
+            print("[async-dashboard] secret 只显示这一次，妥善保存", file=sys.stderr)
+            return 0
+        if args.action == "list":
+            print(json.dumps({"clients": dash.keys.list()}, ensure_ascii=False, indent=2))
+            return 0
+        if args.action == "revoke":
+            target = args.new_client_id or args.name
+            if not target:
+                print("revoke 需要 --client-id", file=sys.stderr)
+                return 2
+            print(json.dumps({"revoked": dash.keys.revoke(target)}, ensure_ascii=False))
+            return 0
     if args.cmd == "serve":
         print("[async-dashboard] %s role=%s server=%s storage=%s → http://%s:%s"
               % (dash.title, dash.role, dash.server_id,
