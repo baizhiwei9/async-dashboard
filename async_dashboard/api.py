@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import mimetypes
 import os
@@ -77,25 +78,35 @@ class DashboardAPI:
         self.server_id = dashboard.server_id
         self.started = time.time()
 
-    # ── 鉴权 ──
-    def _token_ok(self, req: Request) -> bool:
+    # ── 鉴权：admin token 或每客户端独立密钥 ──
+    def _admin_ok(self, req: Request) -> bool:
         if not self.token:
-            return True
-        got = req.header("x-dashboard-token") or req.header("x-ingest-token")
-        if got and got == self.token:
-            return True
-        return False
+            return req.loopback
+        got = (req.header("x-dashboard-token") or req.header("x-ingest-token")
+               or req.header("authorization").removeprefix("Bearer ").strip())
+        return bool(got) and hmac.compare_digest(got, self.token)
+
+    def _client_of(self, req: Request) -> Optional[dict]:
+        cid = req.header("x-dashboard-client")
+        secret = req.header("x-dashboard-secret")
+        auth = req.header("authorization")
+        if auth.lower().startswith("bearer "):
+            val = auth[7:].strip()
+            if ":" in val and not (cid and secret):
+                cid, secret = val.split(":", 1)
+            elif not secret:
+                secret = val
+        if not cid or not secret:
+            return None
+        return self.dash.keys.verify(cid, secret)
 
     def _write_ok(self, req: Request) -> bool:
-        if self.token:
-            return self._token_ok(req)
-        # 没配 token：只允许本机，避免裸奔在公网上
-        return req.loopback
+        return self._admin_ok(req) or bool(self._client_of(req))
 
     def _read_ok(self, req: Request) -> bool:
         if not self.token or req.loopback:
             return True
-        return self._token_ok(req)
+        return self._admin_ok(req) or bool(self._client_of(req))
 
     def _scope(self, req: Request) -> str:
         want = (req.query.get("scope") or req.query.get("server") or "").strip()
@@ -123,8 +134,12 @@ class DashboardAPI:
                                                 "/api/v1/messages", "/api/v1/publish",
                                                 "/api/v1/sync", "/api/v1/drain",
                                                 "/api/v1/events"]})
+        if path.startswith("/api/v1/clients") or path.startswith("/api/clients"):
+            return await self._clients(req)
+        if path.startswith("/api/v1/machines") or path.startswith("/api/machines"):
+            return await self._machines(req)
         if not self._read_ok(req):
-            return Response.error("token 不对", 401)
+            return Response.error("密钥/token 不对", 401)
 
         resource, extra = _match(path)
         try:
@@ -182,12 +197,14 @@ class DashboardAPI:
 
     async def _state(self, req: Request) -> Response:
         scope = self._scope(req)
-        state = await asyncio.to_thread(self.dash.state, scope)
+        machine = req.query.get("machine") or ""
+        state = await asyncio.to_thread(self.dash.state, scope, machine)
         return Response.json(state)
 
     async def _tabs(self, req: Request) -> Response:
         scope = self._scope(req)
-        tabs = await asyncio.to_thread(self.dash.tabs, scope)
+        machine = req.query.get("machine") or ""
+        tabs = await asyncio.to_thread(self.dash.tabs, scope, machine)
         return Response.json({"tabs": tabs, "scope": scope,
                               "revision": await asyncio.to_thread(self.store.revision)})
 
@@ -274,7 +291,7 @@ class DashboardAPI:
         if self.role != "main" and server != self.server_id:
             return Response.error("只有主服务器能 drain 其他节点", 403)
         if not self._read_ok(req):
-            return Response.error("token 不对", 401)
+            return Response.error("密钥/token 不对", 401)
         since = req.query.get("since") or ""
         try:
             limit = int(req.query.get("limit") or 500)
@@ -306,13 +323,61 @@ class DashboardAPI:
                                       date=date, domain=domain, force=True)
         return Response.json({"ok": True, **got})
 
+    async def _machines(self, req: Request) -> Response:
+        if not self._read_ok(req):
+            return Response.error("密钥/token 不对", 401)
+        rest = _split(req.path)
+        mid = ""
+        if len(rest) >= 3 and rest[-2] in ("machines",):
+            mid = rest[-1]
+        got = await asyncio.to_thread(self.dash.machines, req.query.get("date") or "")
+        if mid:
+            got = {"total": 1, "machines": [m for m in got["machines"]
+                                            if m["machine"] == mid]}
+            if not got["machines"]:
+                return Response.error("没有这个机器：%s" % mid, 404)
+        return Response.json({"ok": True, **got})
+
+    async def _clients(self, req: Request) -> Response:
+        if not self._admin_ok(req):
+            return Response.error("只有 admin token 能管理 client 密钥", 401)
+        parts = _split(req.path)
+        cid = parts[3] if len(parts) >= 4 else ""
+        if req.method == "GET":
+            if cid:
+                got = self.dash.keys.get(cid)
+                return Response.json({"ok": True, "client": got}) if got else \
+                    Response.error("没有这个 client", 404)
+            return Response.json({"ok": True, "clients": self.dash.keys.list()})
+        if req.method == "DELETE":
+            if not cid:
+                return Response.error("缺少 client id", 400)
+            return Response.json({"ok": True, "revoked": self.dash.keys.revoke(cid)})
+        payload = req.json() if isinstance(req.json(), dict) else {}
+        try:
+            got = self.dash.keys.create(
+                name=str(payload.get("name") or ""),
+                machine=str(payload.get("machine") or ""),
+                client_id=str(payload.get("client_id") or ""))
+        except ValueError as e:
+            return Response.error(str(e), 409)
+        return Response.json({"ok": True, **got, "note": "secret 只显示这一次"},
+                             201)
+
     # ── 写 ──
     async def _write_message(self, payload: Any, req: Request) -> Response:
         msg = Message.from_dict(payload if isinstance(payload, dict) else {})
         if not msg.tab_id:
             return Response.error("缺少 tab_id / tab.id", 400)
+        client = self._client_of(req)
+        if client:
+            machine = str(client.get("machine") or client.get("id"))
+            msg.server_id = machine
+            msg.machine = machine
         if not msg.server_id:
             msg.server_id = req.header("x-dashboard-server") or self.server_id
+        if not msg.machine:
+            msg.machine = self.server_id
         got = await asyncio.to_thread(self.dash.write_message, msg)
         return Response.json({"ok": True, **got}, 201)
 
@@ -329,7 +394,16 @@ class DashboardAPI:
 
     async def _publish(self, payload: Any, req: Request) -> Response:
         payload = payload if isinstance(payload, dict) else {}
-        payload.setdefault("server", req.header("x-dashboard-server") or self.server_id)
+        client = self._client_of(req)
+        if client:
+            machine = str(client.get("machine") or client.get("id"))
+            given = str(payload.get("server") or payload.get("machine") or "")
+            if given and given != machine:
+                return Response.error("client 只能写自己的机器：%s" % machine, 403)
+            payload["server"] = machine
+            payload["machine"] = machine
+        else:
+            payload.setdefault("server", req.header("x-dashboard-server") or self.server_id)
         got = await asyncio.to_thread(self.dash.publish_payload, payload)
         return Response.json({"ok": True, **got}, 201)
 
@@ -341,6 +415,12 @@ class DashboardAPI:
                   if isinstance(payload.get("server"), dict)
                   else payload.get("server"))
         server = server or req.header("x-dashboard-server") or "distributed"
+        client = self._client_of(req)
+        if client:
+            machine = str(client.get("machine") or client.get("id"))
+            if server and server != machine:
+                return Response.error("client 只能同步自己的机器：%s" % machine, 403)
+            server = machine
         got = await asyncio.to_thread(self.dash.ingest_sync, payload, server)
         return Response.json({"ok": True, "server": server, **got}, 201)
 
