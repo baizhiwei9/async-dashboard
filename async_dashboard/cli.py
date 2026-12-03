@@ -38,7 +38,7 @@ from .storage import backend_from_spec
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
-               "password", "image_retention_days")
+               "password", "image_retention_days", "write_retry_after")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -67,7 +67,8 @@ def build_dashboard(args) -> AsyncDashboard:
         sec = {}
     for k, sk in (("upstream", "url"), ("token", "token"), ("password", "password"),
                   ("client_id", "client_id"), ("client_secret", "client_secret"),
-                  ("image_retention_days", "image_retention_days")):
+                  ("image_retention_days", "image_retention_days"),
+                  ("write_retry_after", "write_retry_after")):
         if not cfg.get(k) and sec.get(sk):
             cfg[k] = sec[sk]
     storage = cfg.pop("storage", "memory")
@@ -127,6 +128,9 @@ def main(argv=None) -> int:
         sp.add_argument("--image-retention-days", dest="image_retention_days",
                         type=int, default=None,
                         help="服务端图片保留天数（默认 7，上限 7；0=关掉自动清理）")
+        sp.add_argument("--write-retry-after", dest="write_retry_after",
+                        type=int, default=None,
+                        help="写文件忙时让客户端等多少秒再来（默认 300）")
 
     sp = sub.add_parser("serve", help="起 API + 看板")
     add_common(sp)
@@ -202,6 +206,11 @@ def main(argv=None) -> int:
 
     sub.add_parser("settings", help="看配置从哪读、有哪些键（值打码）")
 
+    sp = sub.add_parser("retry", help="客户端重试队列：list/run/clear")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="list",
+                    choices=["list", "run", "clear"])
+
     args = p.parse_args(argv)
     if not args.cmd:
         p.print_help()
@@ -210,6 +219,23 @@ def main(argv=None) -> int:
     if args.cmd == "settings":
         print(json.dumps(settings.describe(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "retry":
+        dash = build_dashboard(args)
+        act = args.action or "list"
+        if act == "list":
+            print(json.dumps({"pending": dash.retries.list("pending"),
+                              "dead": dash.retries.list("dead"),
+                              "stats": dash.retries.stats()},
+                             ensure_ascii=False, indent=2))
+            return 0
+        if act == "clear":
+            print(json.dumps({"removed": dash.retries.clear()},
+                             ensure_ascii=False))
+            return 0
+        got = dash.process_retries()
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
 
     if args.cmd == "image":
         # 与 bundle 同一套取参顺序：命令行 > center 段
@@ -236,6 +262,17 @@ def main(argv=None) -> int:
                     data = f.read()
                 files.append((args.name or os.path.basename(full), data))
             got = client.push_images_sync(args.tab, files, title=args.image_title)
+            if got.get("busy"):
+                dash = build_dashboard(args)
+                got["retry_ids"] = [
+                    dash.enqueue_retry("image", tab=args.tab,
+                                       name=args.name or os.path.basename(path),
+                                       file=os.path.expanduser(path),
+                                       title=args.image_title,
+                                       delay=got.get("retry_after")).get("id")
+                    for path in args.file]
+                print("服务端正在写文件，已排重试：%s" % ", ".join(
+                    x for x in got["retry_ids"] if x), file=sys.stderr)
         elif act == "purge":
             got = client._request("POST", "/api/v1/images/purge", None, None)
         elif act == "list":
@@ -273,6 +310,16 @@ def main(argv=None) -> int:
                 got = client.push_bundle_sync(args.tab, f.read(),
                                               entry=args.entry,
                                               title=args.bundle_title)
+            if got.get("busy"):
+                dash = build_dashboard(args)
+                rid = dash.enqueue_retry("bundle", tab=args.tab,
+                                         file=os.path.expanduser(args.file),
+                                         entry=args.entry or "index.html",
+                                         title=args.bundle_title,
+                                         delay=got.get("retry_after")).get("id")
+                got["retry_id"] = rid
+                print("服务端正在写文件，已排重试：%s" % (rid or ""),
+                      file=sys.stderr)
         elif act == "list":
             got = client._request("GET", "/api/v1/bundles", None, None)
         elif act == "info":

@@ -37,6 +37,7 @@
     token           ASYNC_DASHBOARD_TOKEN / ASYNC_DASHBOARD_CENTER_TOKEN / DASH_INGEST_TOKEN
     password        ASYNC_DASHBOARD_PASSWORD
     image_retention_days  ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS（服务端图片保留天数，默认 7、上限 7）
+    write_retry_after     ASYNC_DASHBOARD_WRITE_RETRY_AFTER（写文件忙时让客户端等多少秒，默认 300）
     client_id       ASYNC_DASHBOARD_CLIENT_ID
     client_secret   ASYNC_DASHBOARD_CLIENT_SECRET
     dashboard_url   ASYNC_DASHBOARD_DASHBOARD_URL
@@ -66,6 +67,7 @@ _ENV_KEYS = {
     "client_secret": ("ASYNC_DASHBOARD_CLIENT_SECRET",),
     "dashboard_url": ("ASYNC_DASHBOARD_DASHBOARD_URL",),
     "image_retention_days": ("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS",),
+    "write_retry_after": ("ASYNC_DASHBOARD_WRITE_RETRY_AFTER",),
 }
 
 
