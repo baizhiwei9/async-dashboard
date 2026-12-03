@@ -436,9 +436,10 @@ class DashboardAPI:
         if not tab:
             return Response.error("缺少 tab", 400)
         if req.method == "DELETE":
-            ok = await asyncio.to_thread(self.dash.bundles.delete, tab, key2)
-            return Response.json({"ok": True, "deleted": ok, "key": tab,
-                                  "key2": key2})
+            key2 = key2 or str(req.query.get("panel") or "")
+            got = await asyncio.to_thread(self.dash.delete_bundle, tab, key2)
+            got.update(key=tab, key2=key2)
+            return Response.json(got)
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
         if not self.dash.write_gate.try_enter("bundle"):

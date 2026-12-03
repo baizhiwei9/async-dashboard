@@ -309,6 +309,37 @@ class AsyncDashboard:
         return bool(self.storage.delete(self.NS_PANEL,
                                         self.panel_key(tab_id, key2)))
 
+    def delete_bundle(self, tab_id: str, key2: str = "") -> Dict[str, Any]:
+        """删网页包窗口（K2）或整页（K1），**顺手把剩下空的标签页撤掉**。
+
+        为什么不能只调 ``bundles.delete``：tab 是 ``labels`` 里的一行、窗口是
+        ``panels`` 里的一行，只删内容会留下一个点开是空白、但 ``/api/v1/tabs``
+        仍然列出来的空 tab（删了等于没删）。所以这里删三样：内容、窗口行、
+        以及「这个 tab 下已经没有窗口也没有图片」时的标签行。
+
+        返回 ``{ok, deleted, label_removed, panels_left, images_left}``：
+        ``deleted`` 是内容有没有真删到，``label_removed`` 是标签有没有一起撤掉。
+        """
+        tab_id = str(tab_id or "").strip()
+        key2 = str(key2 or "").strip()
+        if not tab_id:
+            return {"ok": False, "deleted": False, "label_removed": False,
+                    "panels_left": 0, "images_left": 0}
+        deleted = bool(self.bundles.delete(tab_id, key2))
+        if key2:
+            self.storage.delete(self.NS_PANEL, self.panel_key(tab_id, key2))
+        else:
+            for doc in self.storage.list(self.NS_PANEL, "%s/" % tab_id):
+                self.storage.delete(self.NS_PANEL,
+                                    self.panel_key(tab_id, str(doc.get("id") or "")))
+        left_panels = len(self.panels_of(tab_id, include_expired=True))
+        left_images = len(self.bundles.images(tab_id))
+        label_removed = False
+        if not left_panels and not left_images:
+            label_removed = bool(self.storage.delete(self.NS_LABEL, tab_id))
+        return {"ok": True, "deleted": deleted, "label_removed": label_removed,
+                "panels_left": left_panels, "images_left": left_images}
+
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
