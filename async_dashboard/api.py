@@ -77,18 +77,33 @@ class DashboardAPI:
         self.dash = dashboard
         self.store = dashboard.storage
         self.token = str(token or "")
+        from .settings import normalize_machine_tokens
+        self.machine_tokens = normalize_machine_tokens(
+            getattr(dashboard, "machine_tokens", None))
         from .gate import PageGate
         self.gate = PageGate(password)
         self.role = dashboard.role
         self.server_id = dashboard.server_id
         self.started = time.time()
 
-    # ── 鉴权：admin token 或每客户端独立密钥 ──
+    # ── 鉴权：admin token / 按机器名的密钥 / 每客户端独立密钥 ──
+    def _token_given(self, req: Request) -> str:
+        """请求带来的 token；``cid:secret`` 形态属于客户端密钥，不在这里认。"""
+        tok = (req.header("x-dashboard-token")
+               or req.header("x-ingest-token") or "").strip()
+        if tok:
+            return tok
+        auth = req.header("authorization")
+        if auth.lower().startswith("bearer "):
+            val = auth[7:].strip()
+            if val and ":" not in val:
+                return val
+        return ""
+
     def _admin_ok(self, req: Request) -> bool:
         if not self.token:
             return req.loopback
-        got = (req.header("x-dashboard-token") or req.header("x-ingest-token")
-               or req.header("authorization").removeprefix("Bearer ").strip())
+        got = self._token_given(req)
         return bool(got) and hmac.compare_digest(got, self.token)
 
     def _client_of(self, req: Request) -> Optional[dict]:
@@ -105,16 +120,50 @@ class DashboardAPI:
             return None
         return self.dash.keys.verify(cid, secret)
 
+    def _machine_hits(self, req: Request) -> list:
+        """这把 token 命中了哪几台机器（常数时间逐把比）。
+
+        命中多台 = 多台机器共用一把密钥（当前 NAS/DockerMate/扣子 就是这种）。
+        全量遍历而不是「查到就返回」，避免时序上泄露「前面还有几台同名」。
+        """
+        tok = self._token_given(req)
+        if not tok or not self.machine_tokens:
+            return []
+        hits = []
+        for name, secret in self.machine_tokens.items():
+            if secret and hmac.compare_digest(tok, secret):
+                hits.append(name)
+        return sorted(hits)
+
+    def _machine_of(self, req: Request):
+        """返回 ``(机器名, 错误说明)``；共用密钥时用 X-Dashboard-Server 选机器。"""
+        hits = self._machine_hits(req)
+        if not hits:
+            return "", ""
+        if len(hits) == 1:
+            return hits[0], ""
+        claim = str(req.header("x-dashboard-server") or "").strip()
+        if claim in hits:
+            return claim, ""
+        return "", ("这把密钥被 %d 台机器共用（%s），请用 X-Dashboard-Server "
+                    "指明机器名" % (len(hits), "、".join(hits)))
+
     def _write_ok(self, req: Request) -> bool:
-        return self._admin_ok(req) or bool(self._client_of(req))
+        return (self._admin_ok(req) or bool(self._client_of(req))
+                or bool(self._machine_of(req)[0]))
 
     def _read_ok(self, req: Request) -> bool:
-        if not self.token or req.loopback:
+        # 本机回环永远可信（页面渲染、本机脚本）；完全没配密钥时自托管内部
+        # 用也保持开放。一旦配了 admin token 或机器密钥，远程拉数据就必须带。
+        if req.loopback:
             return True
-        return self._admin_ok(req) or bool(self._client_of(req))
+        if not self.token and not self.machine_tokens:
+            return True
+        return (self._admin_ok(req) or bool(self._client_of(req))
+                or bool(self._machine_of(req)[0]))
 
     def _writer_name(self, req: Request) -> str:
-        """谁在写：客户端密钥对应的机器名 > X-Dashboard-Server > 本机/远端 IP。
+        """谁在写：客户端密钥 > 机器密钥 > X-Dashboard-Server > 本机/远端 IP。
 
         本机回环且没带机器头时用 dashboard 自己的机器名，否则本机上传的
         tab 会分到一个 "127.0.0.1" 组，和「本机」对不上。
@@ -122,6 +171,9 @@ class DashboardAPI:
         client = self._client_of(req)
         if client:
             return str(client.get("machine") or client.get("id") or "")
+        machine, _ = self._machine_of(req)
+        if machine:
+            return machine
         given = str(req.header("x-dashboard-server") or "")
         if given:
             return given
@@ -157,17 +209,24 @@ class DashboardAPI:
             return await self._login(req)
         if path.rstrip("/") in ("/api/v1/health", "/api/health"):
             return await self._health()
-        # 口令门：只挡「看」；本机回环也要登录（脚本可用 token / 客户端密钥绕过）
+        # 口令门：只挡「看」；本机回环也要登录（脚本可用 token / 机器密钥 / 客户端密钥绕过）
         if self.gate.enabled and not self.gate.check(req):
-            tok = req.header("x-dashboard-token") or req.header("x-ingest-token")
-            authed = (bool(tok) and bool(self.token)
-                      and hmac.compare_digest(tok, self.token)) or bool(self._client_of(req))
+            authed = ((bool(self.token) and self._admin_ok(req))
+                      or bool(self._machine_hits(req))
+                      or bool(self._client_of(req)))
             if not authed:
                 if req.method == "GET" and (path in ("/", "/dashboard", "/index.html")
                                             or path.startswith("/files/")
                                             or path.startswith("/assets/private/")):
                     return Response.html(self.gate.login_page(), 401)
                 return Response.error("需要口令：先 POST /login 拿 Cookie", 401)
+        # 写操作必须能落到唯一的机器名下：多台机器共用一把密钥时，
+        # 用 X-Dashboard-Server 指明是哪台，否则写入会分错组/冒充别台。
+        if (req.method not in ("GET", "HEAD", "OPTIONS")
+                and not (bool(self.token) and self._admin_ok(req))):
+            _, problem = self._machine_of(req)
+            if problem:
+                return Response.error(problem, 400)
         if path in ("/", "/dashboard", "/index.html"):
             return await self._render(req)
         if path.startswith("/assets/private/"):
@@ -869,10 +928,12 @@ class DashboardAPI:
         if not msg.tab_id:
             return Response.error("缺少 tab_id / tab.id", 400)
         client = self._client_of(req)
-        if client:
-            machine = str(client.get("machine") or client.get("id"))
-            msg.server_id = machine
-            msg.machine = machine
+        bound = str(client.get("machine") or client.get("id")) if client else ""
+        if not bound:
+            bound = self._machine_of(req)[0]          # 共用密钥时已由 handle 校验
+        if bound:
+            msg.server_id = bound                     # 密钥绑机器：不能写别台
+            msg.machine = bound
         if not msg.server_id:
             msg.server_id = req.header("x-dashboard-server") or self.server_id
         if not msg.machine:
@@ -894,7 +955,13 @@ class DashboardAPI:
             payload = payload["label"]
         label = Label(**{k: payload[k] for k in payload
                          if k in Label.__dataclass_fields__}).clean()
-        if not label.server_id:
+        client = self._client_of(req)
+        bound = str(client.get("machine") or client.get("id")) if client else ""
+        if not bound:
+            bound = self._machine_of(req)[0]
+        if bound:
+            label.server_id = bound                   # 密钥绑机器：不能写别台
+        elif not label.server_id:
             label.server_id = req.header("x-dashboard-server") or self.server_id
         await asyncio.to_thread(self.dash.register_label, label)
         return Response.json({"ok": True, "label": label.id}, 201)
@@ -910,7 +977,16 @@ class DashboardAPI:
             payload["server"] = machine
             payload["machine"] = machine
         else:
-            payload.setdefault("server", req.header("x-dashboard-server") or self.server_id)
+            bound = self._machine_of(req)[0]
+            if bound:
+                given = str(payload.get("server") or payload.get("machine") or "")
+                if given and given != bound:
+                    return Response.error("这把密钥只能写自己的机器：%s" % bound, 403)
+                payload["server"] = bound
+                payload["machine"] = bound
+            else:
+                payload.setdefault("server", req.header("x-dashboard-server")
+                                   or self.server_id)
         got = await asyncio.to_thread(self.dash.publish_payload, payload)
         return Response.json({"ok": True, **got}, 201)
 
@@ -928,6 +1004,12 @@ class DashboardAPI:
             if server and server != machine:
                 return Response.error("client 只能同步自己的机器：%s" % machine, 403)
             server = machine
+        else:
+            bound = self._machine_of(req)[0]
+            if bound:
+                if server and server != bound:
+                    return Response.error("这把密钥只能同步自己的机器：%s" % bound, 403)
+                server = bound
         got = await asyncio.to_thread(self.dash.ingest_sync, payload, server)
         return Response.json({"ok": True, "server": server, **got}, 201)
 

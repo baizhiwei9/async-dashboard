@@ -114,8 +114,10 @@ POST /api/v1/servers
 GET  /api/v1/drain?server=&since=
 ```
 
-鉴权：`X-Dashboard-Token`（旧字段 `X-Ingest-Token` 仍兼容）。
-**未配置 token 时只允许本机回环地址写入**，避免裸奔在公网。
+鉴权：`X-Dashboard-Token`（旧字段 `X-Ingest-Token` 仍兼容），也可以是
+`center.machine_tokens` 里按机器名配的密钥（见第十节）。
+**未配置任何 token / 机器密钥时只允许本机回环地址写入**，避免裸奔在公网；
+配了机器密钥后，远程读接口也要带密钥。
 
 ## 五、主 Server 与分布式 Server
 
@@ -238,6 +240,18 @@ with lock.write(): ...
 - 请求头 `X-Dashboard-Client` + `X-Dashboard-Secret`（或 `Authorization: Bearer id:secret`）；
 - client 只能写/同步自己 `machine` 的数据，跨机器 403；
 - admin token（`X-Dashboard-Token`）用于 `keys` 管理与兜底。
+
+### 按机器名的密钥（推 / 拉）
+
+- 配置：`center.machine_tokens = {"NAS": "...", "DockerMate": "...", "扣子": "..."}`
+  （值可以是字符串或 `{"token": ..., "enabled": false}`）；
+- 请求头：`X-Dashboard-Token: <密钥>`，或 `Authorization: Bearer <密钥>`；
+- 一台一把 → 机器名由密钥直接绑定，写别台 403；
+- 多台共用一把 → 必须带 `X-Dashboard-Server: <机器名>`，缺了/不匹配 400（写）；
+- 写 `messages/publish/sync/...` 都强制落到绑定机器；
+- 配了机器密钥后，**远程读接口**（`state/tabs/panels/facts/bundles/images`…）
+  必须带密钥，否则 401；本机回环放行；
+- 浏览器页面仍由页面口令（`password`）管，机器密钥只给脚本用。
 
 ### 机器名
 
