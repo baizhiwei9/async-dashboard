@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "async-dashboard"
+version = "1.0.0"
+description = "异步看板框架：消息 = tab 页 + 子窗口，读写 API，主/分布式，可插拔存储"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "baizhiwei9"}]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+]
+
+[tool.setuptools.packages.find]
+include = ["async_dashboard*"]
+
+[project.scripts]
+async-dashboard = "async_dashboard.cli:main"
