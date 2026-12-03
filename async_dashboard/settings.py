@@ -127,6 +127,20 @@ def center(path: str = "") -> Dict[str, str]:
     return out
 
 
+def feishu(path: str = "") -> Dict[str, str]:
+    """``feishu`` 段（和 center 同一份文件）；用于重复写入提醒等运维通知。"""
+    data = load(path)
+    raw = data.get("feishu")
+    out: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        out = {k: str(v).strip() for k, v in raw.items()
+               if isinstance(v, (str, int, float)) and str(v).strip()}
+    webhook = (os.environ.get("ASYNC_DASHBOARD_FEISHU_WEBHOOK") or "").strip()
+    if webhook:
+        out["webhook"] = webhook
+    return out
+
+
 def get(key: str, default: str = "", path: str = "") -> str:
     return center(path).get(key, default)
 
