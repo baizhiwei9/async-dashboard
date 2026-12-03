@@ -366,9 +366,9 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
         sections.append("""
 <section class="tab%s" data-tab="%s">
   <h2>%s</h2>
-  <div class="tab-note">server=%s · %d 个窗口</div>
+  <div class="tab-note">%d 个窗口</div>
   %s
-</section>""" % (active, esc(tid), esc(tab.get("title") or tid), esc(tab.get("server_id") or "全局"),
+</section>""" % (active, esc(tid), esc(tab.get("title") or tid),
                  len(panels), "".join(blocks)))
 
     if not tabs:
@@ -384,13 +384,13 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
 <body>
 <header class="top">
   <div class="brand">%s</div><span class="role">%s</span>
-  <div class="meta">server=%s · scope=%s · rev=%s · %s</div>
+  <div class="meta">scope=%s · rev=%s · %s</div>
 </header>
 <nav class="tabs">%s</nav>
 <main>%s</main>
 <footer>Async Dashboard %s · 数据只存「要显示什么」，业务数据留在各任务自己的库</footer>
 <script>%s</script>
 </body></html>""" % (esc(page_title), _CSS, esc(page_title), esc(role_txt),
-                     esc(server), esc(scope), esc(rev), esc(gen),
+                     esc(scope), esc(rev), esc(gen),
                      "".join(navs), "".join(sections), esc(state.get("version") or ""),
                      _JS)
