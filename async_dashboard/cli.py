@@ -175,6 +175,10 @@ def main(argv=None) -> int:
     sp.add_argument("--interval", type=float, default=60.0)
     sp.add_argument("--once", action="store_true", help="只跑一轮就退出")
     sp.add_argument("--date", default="", help="只补某一天（YYYY-MM-DD）")
+    sp.add_argument("--no-images", dest="no_images", action="store_true",
+                    help="这一轮只上网页和数据，图片先不推（页面优先）")
+    sp.add_argument("--images-now", dest="images_now", action="store_true",
+                    help="不按「页面先上」让路，页面有失败也照推图片")
 
     sp = sub.add_parser("status", help="查同步账本：当天到底同步到 Server 没有")
     add_common(sp)
@@ -526,7 +530,9 @@ def main(argv=None) -> int:
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
     if args.cmd == "sync-worker":
-        got = dash.sync_worker(interval=args.interval, once=args.once, date=args.date)
+        got = dash.sync_worker(interval=args.interval, once=args.once, date=args.date,
+                               images=not getattr(args, "no_images", False),
+                               images_after_pages=not getattr(args, "images_now", False))
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
     if args.cmd == "status":
