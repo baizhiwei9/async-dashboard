@@ -111,8 +111,11 @@ def test_machines_api_and_not_rendered():
         try:
             c = DashboardClient(_url(srv), client_id=key["id"],
                                 client_secret=key["secret"], server_id="nas-m")
+            # 推一个真正有内容的窗口：空标签现在按「打不开」隐藏，不会渲染
             await c.push_message(__import__("async_dashboard").Message(
-                tab_id="t", panels=[]))
+                tab_id="t", panels=[__import__("async_dashboard.model", fromlist=["Panel"]).Panel(
+                    id="p", label_id="t", title="远端数据", kind="markdown",
+                    content="来自 nas 的数据")]))
             await c.publish({"domain": "task_m", "rows": [
                 {"date": "2026-12-03", "metric": "m", "value_num": 1}]})
             admin = DashboardClient(_url(srv), "admin-token")

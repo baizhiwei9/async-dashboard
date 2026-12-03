@@ -32,7 +32,7 @@ from .auth import KeyStore
 from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
 from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleError,
                       BundleStore,
-                      _parse_ts, normalize_retention_days)
+                      _parse_ts, html_entry_has_content, normalize_retention_days)
 from .notify import DEFAULT_THROTTLE, FeishuNotifier
 from .retry import RetryQueue, read_file
 from .webpage import pack_webpage
@@ -216,7 +216,8 @@ class AsyncDashboard:
     def put_bundle(self, tab_id: str, data: bytes, *, entry: str = "index.html",
                    title: str = "", height: str = "720px",
                    panel: str = "", machine: str = "",
-                   retention_days: int = 0) -> Dict[str, Any]:
+                   retention_days: int = 0,
+                   data_time: str = "") -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -239,6 +240,9 @@ class AsyncDashboard:
         pid = key2 or ("bundle__%s" % info["tab"])
         page = "/files/bundles/%s/%s" % (info["tab"], info["entry"]) if not key2 \
             else "/files/bundles/%s/%s/%s" % (info["tab"], key2, info["entry"])
+        # 数据产生时间由推送端带上；老客户端没带时退回包接收时间，至少不空着。
+        given_time = str(data_time or "").strip()
+        shown_time = given_time or str(info.get("updated_at") or "")
         self.register_panel(Panel(
             id=pid, label_id=info["tab"],
             title=title or old.get("title") or info["tab"],
@@ -247,6 +251,8 @@ class AsyncDashboard:
             height=height, order=5, machine=owner,
             meta={"bundle": info["tab"], "entry": info["entry"],
                   "tab_key": info["tab"], "panel_key": pid,
+                  "data_time": shown_time,
+                  "data_time_fallback": not bool(given_time),
                   "size": info.get("size"), "files": info.get("files"),
                   # 到期时间落到面板上：清理线程还没跑时，渲染侧也能先把它滤掉
                   "expires_at": str(info.get("expires_at") or ""),
@@ -443,11 +449,15 @@ class AsyncDashboard:
                                                "status": "dead",
                                                "error": "missing file"})
                         continue
+                panel_id = str(doc.get("panel") or ("bundle__%s" % tab))
+                panel_doc = self.storage.get(self.NS_PANEL,
+                                             self.panel_key(tab, panel_id)) or {}
                 got = self.client.push_bundle_sync(
                     tab, data, entry=meta["entry"],
                     title=str(doc.get("title") or ""),
                     panel=str(doc.get("panel") or ""),
-                    retention_days=int(doc.get("retention_days") or 0))
+                    retention_days=int(doc.get("retention_days") or 0),
+                    data_time=str((panel_doc.get("meta") or {}).get("data_time") or ""))
             elif kind == "image":
                 data = read_file(path)
                 if not data:
@@ -610,10 +620,13 @@ class AsyncDashboard:
                                 "error": "local bundle missing"})
                 continue
             title = str((self.storage.get(self.NS_LABEL, tab) or {}).get("title") or "")
+            panel_doc = self.storage.get(self.NS_PANEL,
+                                         self.panel_key(tab, key2 or ("bundle__%s" % tab))) or {}
             got = self.client.push_bundle_sync(
                 tab, data, entry=str(doc.get("entry") or "index.html"),
                 title=title, panel=key2,
-                retention_days=int(doc.get("retention_days") or 0))
+                retention_days=int(doc.get("retention_days") or 0),
+                data_time=str((panel_doc.get("meta") or {}).get("data_time") or ""))
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_bundle_synced(tab, key2, sha)
@@ -1226,9 +1239,93 @@ class AsyncDashboard:
         return counts
 
     # ── 渲染与服务 ──
+    def _locate_panel_file(self, panel: Dict[str, Any]) -> Tuple[str, str]:
+        """窗口背后的落盘文件；定位不到返回 ``("", 原因)``。
+
+        ``source`` 统一是 ``/files/bundles/<tab>/[<K2>/]<path>``。老数据可能
+        没带 ``meta.panel_key``，所以先按 meta 猜，再按已登记的 K2 逐个试。
+        """
+        meta = panel.get("meta") or {}
+        kind = str(panel.get("kind") or "")
+        if kind == "image":
+            tab = str(meta.get("image_tab") or meta.get("tab_key") or "")
+            name = str(meta.get("image") or "")
+            if tab and name:
+                full, err = self.bundle_file(tab, name)
+                if not err and full:
+                    return full, ""
+        src = str(panel.get("source") or "")
+        prefix = "/files/bundles/"
+        if not src.startswith(prefix):
+            return "", "没有可定位的站内文件"
+        tab, _, tail = src[len(prefix):].partition("/")
+        if not tab or not tail:
+            return "", "路径不合法"
+        keys: List[str] = []
+        pk = str(meta.get("panel_key") or "")
+        if pk:
+            keys.append(pk)
+        for k2 in self.bundles.keys_of(tab):
+            if k2 not in keys:
+                keys.append(k2)
+        if "" not in keys:
+            keys.append("")
+        for k2 in keys:
+            if k2 and not tail.startswith(k2 + "/"):
+                continue
+            rel = tail[len(k2) + 1:] if k2 else tail
+            full, err = self.bundle_file(tab, rel, k2)
+            if not err and full:
+                return full, ""
+        return "", "文件不存在（可能已过期清理）"
+
+    def panel_displayable(self, panel: Dict[str, Any]) -> bool:
+        """这个窗口现在能不能打开；打不开的就不上页面。
+
+        - ``htmlzip``：入口文件必须在，且不是空壳/JSON 错误页；
+        - ``image``：图片必须在磁盘上有非空文件；
+        - ``html`` / ``markdown``：正文不能是空白；
+        - ``iframe``：得有地址；其它类型交给渲染器。
+        """
+        kind = str(panel.get("kind") or "html")
+        content = str(panel.get("content") or "")
+        source = str(panel.get("source") or "")
+        if kind in ("htmlzip", "image"):
+            full, _err = self._locate_panel_file(panel)
+            if not full:
+                return False
+            if kind == "htmlzip":
+                ok, _why = html_entry_has_content(full)
+                return ok
+            try:
+                return os.path.getsize(full) > 0
+            except OSError:
+                return False
+        if kind in ("html", "markdown"):
+            return bool(content.strip())
+        if kind == "iframe":
+            return bool(source.strip())
+        return True
+
+    def displayable_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """去掉打不开的窗口；一个标签里全打不开就整条隐藏。"""
+        tabs: List[Dict[str, Any]] = []
+        for tab in state.get("tabs") or []:
+            panels = [p for p in (tab.get("panels") or [])
+                      if self.panel_displayable(p)]
+            if not panels:
+                continue
+            row = dict(tab)
+            row["panels"] = panels
+            tabs.append(row)
+        row = dict(state)
+        row["tabs"] = tabs
+        return row
+
     def render(self, scope: str = "all") -> str:
         from .render import render_dashboard
-        return render_dashboard(self.state(scope), title=self.title)
+        return render_dashboard(self.displayable_state(self.state(scope)),
+                                title=self.title)
 
     def api(self):
         from .api import DashboardAPI

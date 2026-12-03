@@ -176,7 +176,7 @@ class _FakeClient:
         self.calls = []
 
     def push_bundle_sync(self, tab, data, *, entry="index.html", title="",
-                         panel="", retention_days=0):
+                         panel="", retention_days=0, data_time=""):
         self.calls.append({"tab": tab, "key2": panel, "size": len(data),
                            "retention": retention_days})
         return {"ok": True}

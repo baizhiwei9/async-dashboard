@@ -258,7 +258,8 @@ class DashboardClient:
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def push_bundle_sync(self, tab: str, data: bytes, *, entry: str = "index.html",
                          title: str = "", panel: str = "",
-                         retention_days: int = 0) -> Dict[str, Any]:
+                         retention_days: int = 0,
+                         data_time: str = "") -> Dict[str, Any]:
         """推一个网页包；``panel`` 是嵌在标签页里的窗口 key（K2）。
 
         ``retention_days`` 原样带给主站，保证一次性 Blob 在主站也按同样天数过期。
@@ -270,6 +271,7 @@ class DashboardClient:
         query = urllib.parse.urlencode({"entry": entry or "index.html",
                                         "title": title or "",
                                         "panel": panel or "",
+                                        "data_time": data_time or "",
                                         "retention_days": int(retention_days or 0)})
         path = "/api/v1/bundles/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                           query)
@@ -281,10 +283,12 @@ class DashboardClient:
 
     async def push_bundle(self, tab: str, data: bytes, *, entry: str = "index.html",
                           title: str = "", panel: str = "",
-                          retention_days: int = 0) -> Dict[str, Any]:
+                          retention_days: int = 0,
+                          data_time: str = "") -> Dict[str, Any]:
         return await asyncio.to_thread(self.push_bundle_sync, tab, data,
                                        entry=entry, title=title, panel=panel,
-                                       retention_days=retention_days)
+                                       retention_days=retention_days,
+                                       data_time=data_time)
 
     # ── 嵌入式标签：K2 窗口（iframe / 内联 HTML / 图片 URL）──
     def push_embed_sync(self, tab: str, key2: str, *, kind: str = "iframe",
