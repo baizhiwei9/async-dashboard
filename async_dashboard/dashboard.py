@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AsyncDashboard 基类：消息 → 标签 → 窗口。
+
+子类只需要做两件事：
+
+1. 选一个存储后端（默认内存，什么都不用做；要持久化就注入 ``FileBackend``/``SqliteBackend``）；
+2. 覆盖 ``collect()``，把「本机有哪些标签、每个标签下有哪些窗口」注册进来。
+
+其余（读写 API、主/分布式角色、同步、渲染、锁）都由基类提供。
+
+    class MyDashboard(AsyncDashboard):
+        def collect(self):
+            for sec in load_sections():
+                self.register_label(Label(id=sec["key"], title=sec["title"]))
+                self.add_panel(sec["key"], id="report", kind="iframe",
+                               source="/reports/%s.html" % sec["key"])
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import socket
+import time
+from typing import Any, Dict, List, Optional
+
+from .client import DashboardClient
+from .http import run_server
+from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
+                    load_json, now_iso)
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    """后端里 meta/data 可能是 dict，也可能（旧数据）是 JSON 字符串。"""
+    if isinstance(value, dict):
+        return value
+    got = load_json(value, {})
+    return got if isinstance(got, dict) else {}
+
+
+class AsyncDashboard:
+    name = "async-dashboard"
+    version = "1.0.0"
+
+    # 存储命名空间
+    NS_LABEL = "labels"
+    NS_PANEL = "panels"
+    NS_FACT = "facts"
+    NS_SERVER = "servers"
+
+    def __init__(self, storage=None, *, role: str = "main", server_id: str = "",
+                 upstream: str = "", token: str = "", title: str = "Async Dashboard",
+                 host: str = "127.0.0.1", port: int = 8790,
+                 sync_timeout: float = 5.0, files_roots=None):
+        from .storage import MemoryBackend, backend_from_spec
+        self.storage = storage if storage is not None and not isinstance(storage, str) \
+            else backend_from_spec(storage)
+        if not hasattr(self.storage, "put"):
+            self.storage = MemoryBackend()
+        self.role = role if role in ("main", "distributed") else "main"
+        default_id = "main" if self.role == "main" else socket.gethostname()
+        self.server_id = as_id(server_id or default_id, fallback="server")
+        self.upstream = str(upstream or "").rstrip("/")
+        self.token = str(token or "")
+        self.title = title or "Async Dashboard"
+        self.host = host
+        self.port = int(port)
+        self.sync_timeout = float(sync_timeout)
+        self.files_roots = [os.path.abspath(os.path.expanduser(p))
+                            for p in (files_roots or [])]
+        self.client = (DashboardClient(self.upstream, self.token,
+                                       timeout=self.sync_timeout,
+                                       server_id=self.server_id)
+                       if self.upstream else None)
+        self._booted = False
+
+    # ── 生命周期 ──
+    def bootstrap(self) -> "AsyncDashboard":
+        if not self._booted:
+            self._booted = True
+            try:
+                self.collect()
+            except Exception:                                     # noqa: BLE001
+                # 子类取数失败不应该让服务起不来；日志交给子类
+                pass
+            self.touch_server({"id": self.server_id, "role": self.role,
+                               "title": self.title, "url": self.upstream})
+        return self
+
+    def collect(self) -> None:
+        """子类钩子：注册本机标签与窗口。"""
+        return None
+
+    # ── key ──
+    def panel_key(self, tab_id: str, panel_id: str) -> str:
+        return "%s/%s" % (tab_id, panel_id)
+
+    def fact_key(self, f: Fact) -> str:
+        return "/".join((f.date, f.domain, f.entity, f.metric))
+
+    # ── 注册 ──
+    def register_label(self, label: Any) -> Label:
+        if isinstance(label, dict):
+            label = Label(**{k: label[k] for k in label
+                             if k in Label.__dataclass_fields__})
+        if not isinstance(label, Label):
+            raise TypeError("register_label 需要 Label 或 dict")
+        label = label.clean()
+        # server_id 留空 = 全局标签（所有服务器都展示）；子类显式给了才按机器隔离
+        self.storage.put(self.NS_LABEL, label.id, label.to_row())
+        return label
+
+    def register_panel(self, panel: Any) -> Panel:
+        if isinstance(panel, dict):
+            panel = Panel(**{k: panel[k] for k in panel
+                             if k in Panel.__dataclass_fields__})
+        if not isinstance(panel, Panel):
+            raise TypeError("register_panel 需要 Panel 或 dict")
+        panel = panel.clean()
+        if not panel.server_id:
+            panel.server_id = self.server_id
+        self.storage.put(self.NS_PANEL, self.panel_key(panel.label_id, panel.id),
+                         panel.to_row())
+        return panel
+
+    def add_panel(self, tab_id: str, *, id: str, kind: str = "html", **kw) -> Panel:
+        kw.setdefault("server_id", self.server_id)
+        return self.register_panel(Panel(id=id, label_id=tab_id, kind=kind, **kw))
+
+    # ── 写消息 ──
+    def write_message(self, message: Message) -> Dict[str, Any]:
+        msg = message.clean() if isinstance(message, Message) else \
+            Message.from_dict(message or {})
+        if not msg.server_id:
+            msg.server_id = self.server_id
+        old = self.storage.get(self.NS_LABEL, msg.tab_id) or {}
+        label = Label(
+            id=msg.tab_id,
+            title=msg.tab_title or old.get("title") or msg.tab_id,
+            order=msg.order if msg.order != 100 or not old else old.get("order", 100),
+            server_id=msg.server_id or old.get("server_id", ""),
+            visibility=msg.visibility if msg.visibility != "public" or not old
+            else old.get("visibility", "public"),
+            meta={**_as_dict(old.get("meta")), **msg.meta,
+                  **({"template": msg.template} if msg.template else {})},
+        ).clean()
+        if msg.template:
+            label.meta["template"] = msg.template
+        self.register_label(label)
+
+        existing = {p["id"]: p for p in self.panels_of(msg.tab_id)}
+        if msg.mode == "replace":
+            for pid in existing:
+                self.storage.delete(self.NS_PANEL, self.panel_key(msg.tab_id, pid))
+            existing = {}
+
+        added = updated = 0
+        next_order = max([int(p.get("order") or 100) for p in existing.values()] + [0]) + 1
+        for p in msg.panels:
+            if p.server_id == "":
+                p.server_id = msg.server_id
+            if not p.title:
+                p.title = p.id
+            if p.id in existing:
+                updated += 1
+                base = existing[p.id]
+                if p.kind == "html" and not p.content and not p.source:
+                    p.content, p.source = base.get("content", ""), base.get("source", "")
+                p.order = base.get("order", p.order)
+            else:
+                added += 1
+                if p.order == 100:
+                    p.order = next_order
+                    next_order += 1
+            self.register_panel(p)
+
+        total = len(self.panels_of(msg.tab_id)) if msg.mode != "replace" else len(msg.panels)
+        if msg.mode == "replace":
+            total = len(msg.panels)
+        return {"tab": msg.tab_id, "title": label.title, "added": added,
+                "updated": updated, "total": total,
+                "revision": self.storage.revision()}
+
+    def publish_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """写事实行：兼容 PR237 的 ``{domain, source, rows}`` 与 ``{facts:[...]}``。"""
+        payload = dict(payload or {})
+        server = payload.get("server") or payload.get("server_id") or self.server_id
+        facts: List[Fact] = []
+        if isinstance(payload.get("facts"), list):
+            for raw in payload["facts"]:
+                if not isinstance(raw, dict):
+                    continue
+                f = Fact(
+                    date=raw.get("date") or raw.get("obs_date") or "",
+                    domain=raw.get("domain") or raw.get("task") or "task",
+                    metric=raw.get("metric") or raw.get("metric_key") or "",
+                    entity=raw.get("entity") or raw.get("security_id") or "_",
+                    value_num=raw.get("value_num"), value_text=raw.get("value_text") or "",
+                    quality=raw.get("quality") or "ok",
+                    source=raw.get("source") or payload.get("source") or "",
+                    server_id=raw.get("server_id") or server,
+                ).clean()
+                if f is not None:
+                    facts.append(f)
+        else:
+            facts = facts_from_pr237_payload(payload, default_server=server)
+
+        written = 0
+        for f in facts:
+            if not f.server_id:
+                f.server_id = self.server_id
+            self.storage.put(self.NS_FACT, self.fact_key(f), f.to_row())
+            written += 1
+
+        self.touch_server({"id": server, "role": "distributed" if server != self.server_id
+                           else self.role})
+        result = {"written": written, "server": server,
+                  "revision": self.storage.revision()}
+        # 分布式节点：本地已经落好，顺手往主服务器推一份；失败不影响本地
+        if self.client and self.role != "main":
+            result["forward"] = self.client.publish_sync(payload)
+        return result
+
+    def touch_server(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        info = dict(info or {})
+        sid = as_id(info.get("id") or info.get("server_id") or self.server_id,
+                    fallback="server")
+        old = self.storage.get(self.NS_SERVER, sid) or {}
+        doc = {**old, **{k: v for k, v in info.items() if v not in (None, "")},
+               "id": sid, "last_seen": now_iso()}
+        doc.setdefault("role", "main" if sid == self.server_id else "distributed")
+        self.storage.put(self.NS_SERVER, sid, doc)
+        return {"server": sid, "last_seen": doc["last_seen"]}
+
+    # ── 读 ──
+    def _visible(self, doc: Dict[str, Any], scope: str) -> bool:
+        if scope in ("", "all", "*"):
+            return True
+        sid = str(doc.get("server_id") or "")
+        return sid in ("", scope)
+
+    def tabs(self, scope: str = "all") -> List[Dict[str, Any]]:
+        self.bootstrap()
+        out = []
+        for doc in self.storage.list(self.NS_LABEL):
+            if not self._visible(doc, scope):
+                continue
+            out.append({k: doc.get(k) for k in
+                        ("id", "title", "order", "server_id", "visibility",
+                         "updated_at")} | {"meta": _as_dict(doc.get("meta"))})
+        out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
+        return out
+
+    def panels_of(self, tab_id: str, scope: str = "all") -> List[Dict[str, Any]]:
+        docs = self.storage.list(self.NS_PANEL, "%s/" % tab_id)
+        out = [{**d, "id": str(d.get("id") or ""),
+                "data": _as_dict(d.get("data")),
+                "meta": _as_dict(d.get("meta"))} for d in docs
+               if self._visible(d, scope)]
+        out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
+        return out
+
+    def tab(self, tab_id: str, scope: str = "all") -> Optional[Dict[str, Any]]:
+        self.bootstrap()
+        doc = self.storage.get(self.NS_LABEL, tab_id)
+        if not doc or not self._visible(doc, scope):
+            return None
+        doc = dict(doc)
+        doc["meta"] = _as_dict(doc.get("meta"))
+        doc["panels"] = self.panels_of(tab_id, scope)
+        return doc
+
+    def state(self, scope: str = "all") -> Dict[str, Any]:
+        self.bootstrap()
+        tabs = []
+        for t in self.tabs(scope):
+            t = dict(t)
+            t["panels"] = self.panels_of(t["id"], scope)
+            tabs.append(t)
+        return {
+            "name": self.name,
+            "title": self.title,
+            "role": self.role,
+            "server_id": self.server_id,
+            "scope": scope,
+            "upstream": self.upstream,
+            "revision": self.storage.revision(),
+            "generated_at": now_iso(),
+            "tabs": tabs,
+        }
+
+    def facts(self, domain: str = "", since: str = "", limit: int = 500,
+              server: str = "") -> List[Dict[str, Any]]:
+        rows = []
+        for doc in self.storage.list(self.NS_FACT):
+            if domain and doc.get("domain") != domain:
+                continue
+            if server and doc.get("server_id") not in ("", server):
+                continue
+            if since and str(doc.get("updated_at") or "") < since:
+                continue
+            rows.append(doc)
+        rows.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("metric") or "")))
+        return rows[-int(limit):] if limit else rows
+
+    # ── 同步 ──
+    def sync_bundle(self) -> Dict[str, Any]:
+        labels = [d for d in self.storage.list(self.NS_LABEL)
+                  if str(d.get("server_id") or "") == self.server_id]
+        panels = [d for d in self.storage.list(self.NS_PANEL)
+                  if str(d.get("server_id") or "") == self.server_id]
+        facts = [d for d in self.storage.list(self.NS_FACT)
+                 if str(d.get("server_id") or "") == self.server_id]
+        return {
+            "server": {"id": self.server_id, "role": self.role, "title": self.title,
+                       "url": self.upstream},
+            "labels": labels,
+            "panels": panels,
+            "facts": facts[-5000:],
+            "sent_at": now_iso(),
+        }
+
+    def sync_once(self) -> Dict[str, Any]:
+        if not self.client:
+            return {"ok": False, "skipped": "no upstream"}
+        try:
+            got = self.client.sync_bundle_sync(self.sync_bundle())
+            return {"ok": bool(got.get("ok")), "resp": got}
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+    def ingest_sync(self, payload: Dict[str, Any], server: str) -> Dict[str, Any]:
+        """主服务器侧：接收一个分布式节点的整包并落库。"""
+        payload = dict(payload or {})
+        server = as_id(server, fallback="distributed")
+        counts = {"labels": 0, "panels": 0, "facts": 0, "messages": 0}
+        self.touch_server(payload.get("server") if isinstance(payload.get("server"), dict)
+                          else {"id": server})
+
+        for raw in payload.get("labels") or []:
+            if not isinstance(raw, dict):
+                continue
+            lab = Label(**{k: raw[k] for k in raw if k in Label.__dataclass_fields__})
+            lab.server_id = lab.server_id or server
+            self.register_label(lab)
+            counts["labels"] += 1
+        for raw in payload.get("panels") or []:
+            if not isinstance(raw, dict):
+                continue
+            p = Panel(**{k: raw[k] for k in raw if k in Panel.__dataclass_fields__})
+            p.server_id = p.server_id or server
+            self.register_panel(p)
+            counts["panels"] += 1
+        for raw in payload.get("messages") or []:
+            msg = Message.from_dict(raw)
+            if msg.tab_id:
+                msg.server_id = msg.server_id or server
+                self.write_message(msg)
+                counts["messages"] += 1
+        for raw in payload.get("facts") or []:
+            if not isinstance(raw, dict):
+                continue
+            f = Fact(**{k: raw[k] for k in raw if k in Fact.__dataclass_fields__}).clean()
+            if f is None:
+                continue
+            f.server_id = f.server_id or server
+            self.storage.put(self.NS_FACT, self.fact_key(f), f.to_row())
+            counts["facts"] += 1
+        return counts
+
+    # ── 渲染与服务 ──
+    def render(self, scope: str = "all") -> str:
+        from .render import render_dashboard
+        return render_dashboard(self.state(scope), title=self.title)
+
+    def api(self):
+        from .api import DashboardAPI
+        return DashboardAPI(self, token=self.token)
+
+    def serve(self) -> None:
+        self.bootstrap()
+        run_server(self.host, self.port, self.api().handle)
+
+    async def serve_async(self) -> None:
+        from .http import AsyncHTTPServer
+        self.bootstrap()
+        srv = AsyncHTTPServer(self.host, self.port, self.api().handle)
+        await srv.serve_forever()
