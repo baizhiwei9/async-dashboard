@@ -228,6 +228,10 @@ def main(argv=None) -> int:
                     help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
     sp.add_argument("--retention-days", dest="retention_days", type=int, default=0,
                     help="保留天数：一次性 Blob 传 1（最多 7），到期自动清理；0 = 永久")
+    sp.add_argument("--source", default="",
+                    help="数据源：写进页面顶部那行「数据源：…」，并记进面板 meta")
+    sp.add_argument("--data-date", dest="data_date", default="",
+                    help="数据日期：写进页面顶部那行「数据日期：…」（如 2026-12-03）")
 
     sp = sub.add_parser("embed", help="嵌入式标签：K2 窗口（iframe / 内联 HTML）")
     add_common(sp)
@@ -383,7 +387,9 @@ def main(argv=None) -> int:
                                           entry=meta["entry"],
                                           title=args.bundle_title,
                                           panel=args.panel,
-                                          retention_days=args.retention_days)
+                                          retention_days=args.retention_days,
+                                          source=args.source,
+                                          data_date=args.data_date)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 rid = dash.enqueue_retry("bundle", tab=args.tab,

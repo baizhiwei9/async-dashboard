@@ -60,6 +60,49 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+META_MARK = 'class="ad-data-meta"'
+
+
+def _esc(text) -> str:
+    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def inject_data_meta(data: bytes, source: str = "", data_date: str = "") -> bytes:
+    """在页面顶部写一行「数据源 ｜ 数据日期」。
+
+    为什么在服务端注入而不是要求每个任务自己写：任务产出的报告 HTML 五花八门，
+    有的只有图、有的只有表，靠各任务自觉加日期迟早会漏。上传入口统一注入一次，
+    页面上就一定有这一行；已经有了（``ad-data-meta``）就不重复写。
+
+    ``source``（数据源）/ ``data_date``（数据日期）都为空时原样返回。
+    """
+    source, data_date = str(source or "").strip(), str(data_date or "").strip()
+    if not source and not data_date:
+        return data
+    if not data:
+        return data
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    if META_MARK in text:
+        return data
+    bar = ('<div %s style="font:13px/1.6 -apple-system,BlinkMacSystemFont,'
+           '\'Segoe UI\',sans-serif;color:#555;background:#f5f7fa;border-left:3px '
+           'solid #4a7bd0;padding:6px 10px;margin:0 0 8px">%s%s</div>'
+           % (META_MARK,
+              ("数据源：%s" % _esc(source)) if source else "",
+              ("　｜　数据日期：%s" % _esc(data_date)) if data_date else ""))
+    lower = text.lower()
+    idx = lower.find("<body")
+    if idx >= 0:
+        end = text.find(">", idx)
+        if end >= 0:
+            return (text[:end + 1] + bar + text[end + 1:]).encode("utf-8")
+    return (bar + text).encode("utf-8")
+
+
 def _parse_ts(value) -> Optional["datetime"]:
     """把 ``_now()`` 写出的时间戳解析回 datetime；解析不了返回 None。"""
     raw = str(value or "").strip()
@@ -364,12 +407,18 @@ class BundleStore:
     # ── 写 ──
     def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
             machine: str = "", key2: str = "", server_id: str = "",
-            retention_days: int = 0) -> Dict[str, Any]:
+            retention_days: int = 0, source: str = "",
+            data_date: str = "") -> Dict[str, Any]:
         """收 HTML 内容：**zip 字节 / gzip / base64（转义）/ 单个 HTML** 自动识别。
 
         value 不该把裸 HTML 直接塞进 JSON，所以这里几种形态都收：
         真 zip 最省事；gzip 包一层也行；base64 适合走 JSON；单个 HTML 原文
         （含被转义过的）也行。认不出来的二进制会直接报错，不会误当 zip 解。
+
+        ``source`` / ``data_date``：**数据源**与**数据日期**。给了就在页面顶部
+        注入一行「数据源：… ｜ 数据日期：…」（``inject_data_meta``），并记进
+        面板 meta，页面上因此一定看得到这期数据是哪天、从哪来。zip 包只在
+        meta 里记账，不动包里的页面。
 
         ``key2`` 是嵌在 tab 页里的那个窗口（K2），分目录存，互不覆盖。
         内容本体（zip_b64）也写进存储（SQLite/文件快照）：容器重启、临时目录
@@ -389,6 +438,9 @@ class BundleStore:
             raise BundleError("空内容")
         if len(data) > self.max_zip:
             raise BundleError("内容太大：%d > %d 字节" % (len(data), self.max_zip))
+        if kind != "zip":
+            # 单 HTML：注入「数据源 ｜ 数据日期」，inject 后的字节才是落盘/入库的那份
+            data = inject_data_meta(data, source, data_date)
         with self._lock_for(tab, key2):
             if kind != "zip":
                 entry, files = self._write_html_entry(tab, key2, data, entry,
@@ -398,7 +450,8 @@ class BundleStore:
                                                  replace=True)
         return self._save(tab, data, entry, files, machine, kind, key2=key2,
                           server_id=server_id,
-                          retention_days=normalize_bundle_retention(retention_days))
+                          retention_days=normalize_bundle_retention(retention_days),
+                          source=source, data_date=data_date)
 
     def _extract_zip(self, tab: str, key2: str, data: bytes, entry: str,
                      *, replace: bool = True) -> Tuple[str, int]:
@@ -509,7 +562,8 @@ class BundleStore:
 
     def _save(self, tab: str, data: bytes, entry: str, files: int,
               machine: str, kind: str, key2: str = "",
-              server_id: str = "", retention_days: int = 0) -> Dict[str, Any]:
+              server_id: str = "", retention_days: int = 0,
+              source: str = "", data_date: str = "") -> Dict[str, Any]:
         key2 = str(key2 or "").strip()
         uploaded_at = _now()
         doc = {"tab": tab, "key2": key2, "entry": entry, "size": len(data),
@@ -518,7 +572,9 @@ class BundleStore:
                "zip_b64": base64.b64encode(data).decode("ascii"),
                "machine": str(machine or ""),
                "server_id": str(server_id or ""),
-               "synced_sha": "", "uploaded_at": uploaded_at}
+               "synced_sha": "", "uploaded_at": uploaded_at,
+               "source": str(source or "").strip(),
+               "data_date": str(data_date or "").strip()}
         if retention_days > 0:
             doc["retention_days"] = int(retention_days)
             doc["expires_at"] = (datetime.now().astimezone()
