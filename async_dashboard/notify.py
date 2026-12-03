@@ -90,14 +90,20 @@ class FeishuNotifier:
 
     def notify_write(self, *, machine: str, key: str, kind: str,
                      title: str = "", exists: bool = True,
-                     action: str = "") -> Dict[str, Any]:
-        """告诉用户：某台机器在往这边写一个已经存在的 tab key。"""
+                     action: str = "", key2: str = "") -> Dict[str, Any]:
+        """告诉用户：某台机器在往这边写一个已经存在的 key。
+
+        ``key`` 是 tab 页 key（K1），``key2`` 是嵌在里面的窗口 key（K2，可空）。
+        """
         if not exists:
             return {"ok": False, "skipped": "not duplicate"}
         label = KIND_LABEL.get(str(kind or ""), str(kind or "内容"))
         text = ("【看板重复写入】机器 %s 向主站写 tab key=%s（%s，本地已有%s）"
                 % (machine or "未知机器", key or "?", label,
                    ("：" + action) if action else ""))
+        if key2:
+            text += "｜窗口 key=%s" % key2
         if title:
             text += "｜标题：%s" % str(title)[:80]
-        return self.send(text, dedupe_key="%s|%s|%s" % (machine, key, kind))
+        return self.send(text, dedupe_key="%s|%s|%s|%s"
+                         % (machine, key, key2, kind))

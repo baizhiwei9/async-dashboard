@@ -393,6 +393,38 @@ python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
 
 扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
 
+### 两级 key：K1 是 tab 页，K2 是里面的窗口
+
+上传不止一个 key。**K1** 是标签页（tab），**K2** 是嵌在标签页里的那个窗口：
+
+```
+股票（K1=stock）
+├── 沪深300 波动率曲面（K2=hs300_vol）
+└── 沪深300 持仓分布（K2=hs300_pos）
+```
+
+同名的 tab 可以有很多（不同机器、不同算法算同一只股票），所以判重只认 key：
+**K1 相同、K2 不同 → 两个独立窗口，可以一直往下加；K1、K2 都相同 → 只覆盖那一个窗口。**
+
+```bash
+# 同一个 tab 下放两个窗口
+python -m async_dashboard image push --url $BASE --token $TOKEN --tab stock     --panel hs300_vol --file vol_surface.png --image-title 沪深300 波动率曲面
+python -m async_dashboard image push --url $BASE --token $TOKEN --tab stock     --panel hs300_pos --file pos.png --image-title 沪深300 持仓分布
+
+python -m async_dashboard bundle push --url $BASE --token $TOKEN --tab stock     --panel hs300_report --file report.zip --entry index.html
+```
+
+HTTP 上就是多一个 query 参数 `panel=`（JSON 里叫 `panel` / `panel_key`）：
+
+```
+POST /api/v1/images/<tab>?name=a.png&panel=hs300_vol
+POST /api/v1/bundles/<tab>?entry=index.html&panel=hs300_report
+```
+
+响应回显两级 key：`{"key": "stock", "key2": "hs300_vol", "exists": true, "panel_exists": true}`。
+不传 `panel` 时沿用老行为（网页包固定 `bundle__<tab>`，图片按文件名生成窗口 key）。
+一次上传多张图不能共用一个 K2（一个窗口一个 key），请逐张推或让框架自动生成。
+
 ### tab key 已存在：回告「本地已有」+ 飞书提醒
 
 写 bundle / 图片 / 标签时，服务端只看 **tab key**（不看标题）判断是否已有：

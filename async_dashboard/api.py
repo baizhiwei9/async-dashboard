@@ -349,6 +349,9 @@ class DashboardAPI:
         if not self.dash.write_gate.try_enter("bundle"):
             return self._busy_response("bundle")
         existed = bool(self.dash.bundles.info(tab))     # 只看 tab key，不看标题
+        panel = str(req.query.get("panel") or req.query.get("panel_key") or "")
+        pid_guess = panel or ("bundle__%s" % tab)
+        panel_existed = self.dash.panel_exists(tab, pid_guess)
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
         raw = req.body or b""
@@ -356,6 +359,7 @@ class DashboardAPI:
             payload = req.json() if isinstance(req.json(), dict) else {}
             entry = str(payload.get("entry") or entry)
             title = str(payload.get("title") or title)
+            panel = str(payload.get("panel") or payload.get("panel_key") or panel)
             # value 不一定是压缩包：zip 的 base64、HTML 的 base64、HTML 原文/转义都收，
             # 具体解码交给 BundleStore（zip 魔数 / base64 / html.unescape 自动识别）
             for key in ("zip_b64", "content_b64", "html_b64", "html", "content", "value"):
@@ -364,19 +368,31 @@ class DashboardAPI:
                     break
         try:
             info = await asyncio.to_thread(self.dash.put_bundle, tab, raw,
-                                           entry=entry, title=title)
+                                           entry=entry, title=title,
+                                           panel=panel)
         except BundleError as e:
             return Response.error(str(e), 400)
         finally:
             self.dash.write_gate.leave()
+        key2 = str(info.get("key2") or "")
         body = {"ok": True, "bundle": info,
+                "key": tab, "key2": key2,
                 "page": "/files/bundles/%s/%s" % (info["tab"], info["entry"])}
-        if existed:
+        if panel_existed:
+            body.update(exists=True, panel_exists=True,
+                        message="本地已有该 tab key=%s / 窗口 key=%s（网页包），已覆盖"
+                                % (tab, key2))
+        elif existed and panel:
+            body.update(exists=True, panel_exists=False,
+                        message="该 tab key=%s 已有内容；窗口 key=%s 是新增"
+                                % (tab, key2))
+        elif existed:
             body.update(exists=True,
                         message="本地已有该 tab key=%s（网页包），已覆盖" % tab)
+        if existed and (panel_existed or not panel):
             body["notify"] = await asyncio.to_thread(
                 self.dash.note_duplicate_write, self._writer_name(req), tab,
-                "bundle", True, str((info or {}).get("entry") or ""))
+                "bundle", True, str((info or {}).get("entry") or ""), key2)
         return Response.json(body)
 
     async def _images(self, req: Request) -> Response:
@@ -433,11 +449,14 @@ class DashboardAPI:
         if not self.dash.write_gate.try_enter("image"):
             return self._busy_response("image")
         existed = bool(self.dash.bundles.images(tab)) or bool(self.dash.bundles.info(tab))
+        panel = str(req.query.get("panel") or req.query.get("panel_key") or "")
+        panel_existed = self.dash.panel_exists(tab, panel) if panel else False
         title = str(req.query.get("title") or "")
         files = []
         if "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
             title = str(payload.get("title") or title)
+            panel = str(payload.get("panel") or payload.get("panel_key") or panel)
             raw_items = payload.get("images")
             if raw_items is None and payload.get("name"):
                 raw_items = [payload]
@@ -461,19 +480,32 @@ class DashboardAPI:
             files.append((name, req.body or b""))
         try:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
-                                          title=title)
+                                          title=title, panel=panel)
         except BundleError as e:
+            return Response.error(str(e), 400)
+        except ValueError as e:                    # 多图共用 K2 等参数问题
             return Response.error(str(e), 400)
         finally:
             self.dash.write_gate.leave()
-        body = {"ok": True, "tab": got["tab"], "count": got["count"],
+        key2 = panel or (got["panels"][0].get("id") if got.get("panels") else "")
+        body = {"ok": True, "tab": got["tab"], "key": tab, "key2": key2,
+                "count": got["count"],
                 "images": got["images"], "panels": got["panels"]}
-        if existed:
+        if panel_existed:
+            body.update(exists=True, panel_exists=True,
+                        message="本地已有该 tab key=%s / 窗口 key=%s（图片），已覆盖"
+                                % (tab, key2))
+        elif existed and panel:
+            body.update(exists=True, panel_exists=False,
+                        message="该 tab key=%s 已有内容；窗口 key=%s 是新增"
+                                % (tab, key2))
+        elif existed:
             body.update(exists=True,
                         message="本地已有该 tab key=%s（图片），已覆盖/追加" % tab)
+        if existed and (panel_existed or not panel):
             body["notify"] = await asyncio.to_thread(
                 self.dash.note_duplicate_write, self._writer_name(req), tab,
-                "image", True, title)
+                "image", True, title, key2)
         return Response.json(body)
 
     async def _bundle_file(self, req: Request) -> Response:

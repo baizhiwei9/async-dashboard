@@ -196,6 +196,27 @@ python -m async_dashboard retry clear       # 清空队列
 **判重只看 key，不按标题判同**：同一只股票在不同机器、不同算法下算出来的结果，标题
 一样是正常的，它们各自是独立 key，允许往下加、不合并、不退回。
 
+## 八、两级 key：K1 tab 页，K2 内嵌窗口
+
+一个标签页底下可以有多个窗口，各自有 key：
+
+| key | 是什么 | 例子 |
+|---|---|---|
+| K1 | tab 页 key | `stock` |
+| K2 | 嵌在 tab 里的窗口 key（可选） | `hs300_vol`、`hs300_pos` |
+
+- K1 相同、K2 不同：两个独立窗口，允许一直往下加（同名 tab 不合并）；
+- K1、K2 都相同：只覆盖那一个窗口，别的窗口不动；
+- 不传 K2：沿用老行为（网页包 `bundle__<tab>`，图片按文件名生成）；
+- 一次上传多张图不能共用一个 K2，会被拒（400）。
+
+```
+POST /api/v1/images/<tab>?name=a.png&panel=<K2>
+POST /api/v1/bundles/<tab>?entry=index.html&panel=<K2>
+```
+
+响应带 `key` / `key2` / `exists` / `panel_exists`，飞书提醒里也会带窗口 key。
+
 通知出口：`feishu.webhook`（仓外 secrets，和 center 同一份文件）或
 `ASYNC_DASHBOARD_FEISHU_WEBHOOK`；同一个 (机器, key, 类型) 默认 **10 分钟**只提醒
 一次（`duplicate_throttle`），避免客户端重试把飞书刷爆。关掉提醒：
