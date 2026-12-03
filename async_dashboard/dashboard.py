@@ -192,7 +192,7 @@ class AsyncDashboard:
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def put_bundle(self, tab_id: str, data: bytes, *, entry: str = "index.html",
                    title: str = "", height: str = "720px",
-                   panel: str = "") -> Dict[str, Any]:
+                   panel: str = "", machine: str = "") -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -203,13 +203,14 @@ class AsyncDashboard:
         同一个 tab 反复上传就是**覆盖**（报告每天更新，只留最新一版）。
         """
         key2 = str(panel or "").strip()
+        owner = str(machine or self.machine)
         # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
-        info = self.bundles.put(tab_id, data, entry=entry, machine=self.machine,
-                               key2=key2)
+        info = self.bundles.put(tab_id, data, entry=entry, machine=owner,
+                               key2=key2, server_id=self.server_id)
         old = self.storage.get(self.NS_LABEL, tab_id) or {}
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
-                                      server_id=""))   # 全局标签：各机器都能看到
+                                      server_id="", machine=owner))   # 全局标签：各机器都能看到
         pid = key2 or ("bundle__%s" % info["tab"])
         page = "/files/bundles/%s/%s" % (info["tab"], info["entry"]) if not key2 \
             else "/files/bundles/%s/%s/%s" % (info["tab"], key2, info["entry"])
@@ -218,7 +219,7 @@ class AsyncDashboard:
             title=title or old.get("title") or info["tab"],
             kind="htmlzip",
             source=page,
-            height=height, order=5,
+            height=height, order=5, machine=owner,
             meta={"bundle": info["tab"], "entry": info["entry"],
                   "tab_key": info["tab"], "panel_key": pid,
                   "size": info.get("size"), "files": info.get("files")}))
@@ -232,7 +233,8 @@ class AsyncDashboard:
     # ── 嵌入式标签：K2 = 页里的窗口，内容是一门 iframe / 内联 HTML ──
     def put_embed(self, tab_id: str, key2: str, *, kind: str = "iframe",
                   url: str = "", html: str = "", title: str = "",
-                  height: str = "", width: str = "") -> Dict[str, Any]:
+                  height: str = "", width: str = "",
+                  machine: str = "") -> Dict[str, Any]:
         """写一个嵌入窗口：``kind=iframe`` 收 URL，``kind=html`` 收片段。
 
         这是「上传」的第二种：第一种是 K1（整页，bundle/图片），这一种是
@@ -252,15 +254,17 @@ class AsyncDashboard:
                 raise ValueError("url 只允许 http(s):// 或站内路径：%s" % url[:80])
         if kind in ("html", "markdown") and not str(html or "").strip():
             raise ValueError("%s 需要 html 内容" % kind)
+        owner = str(machine or self.machine)
         label = self.storage.get(self.NS_LABEL, tab_id) or {}
         if not label:
-            self.register_label(Label(id=tab_id, title=title or tab_id, server_id=""))
+            self.register_label(Label(id=tab_id, title=title or tab_id, server_id="",
+                                      machine=owner))
         panel = self.register_panel(Panel(
             id=key2, label_id=tab_id,
             title=title or key2, kind=kind,
             source=url if kind in ("iframe", "image") else "",
             content=str(html or "") if kind in ("html", "markdown") else "",
-            height=height, width=width, order=100,
+            height=height, width=width, order=100, machine=owner,
             meta={"tab_key": tab_id, "panel_key": key2, "embed": True}))
         return {"tab": tab_id, "key": tab_id, "key2": key2, "panel": panel.to_row()}
 
@@ -271,7 +275,8 @@ class AsyncDashboard:
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
-                   height: str = "", panel: str = "") -> Dict[str, Any]:
+                   height: str = "", panel: str = "",
+                   machine: str = "") -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
@@ -287,12 +292,13 @@ class AsyncDashboard:
         if panel and len(items) > 1:
             raise ValueError("一次上传多张图不能共用一个 panel key（K2）："
                              "请逐张推，或去掉 panel 让框架生成")
+        owner = str(machine or self.machine)
         info = self.bundles.put_images(tab_id, items, title=title,
-                                       machine=self.machine,
+                                       machine=owner,
                                        server_id=self.server_id)
         if not (self.storage.get(self.NS_LABEL, tab_id) or {}):
             self.register_label(Label(id=tab_id, title=title or tab_id,
-                                      server_id=""))
+                                      server_id="", machine=owner))
         panels = []
         if register:
             for n, item in enumerate(info["images"]):
@@ -306,7 +312,7 @@ class AsyncDashboard:
                     title=item.get("title") or item["name"],
                     kind="image",
                     source="/files/bundles/%s/%s" % (tab_id, item["name"]),
-                    height=height, order=order + n,
+                    height=height, order=order + n, machine=owner,
                     meta={"image_tab": tab_id, "image": item["name"],
                           "tab_key": tab_id, "panel_key": pid,
                           "size": item.get("size"),
@@ -493,6 +499,57 @@ class AsyncDashboard:
                 "skipped_count": unchanged, "results": results,
                 "busy": busy, "retry_after": retry_after}
 
+    def sync_bundles_once(self) -> Dict[str, Any]:
+        """把本机产出的网页包推到主 Server；同一 sha 不重复推。
+
+        没有这一步，分布式节点虽然把 panel 同步到主站，主站却拿不到 zip，
+        非本机的 tab 页打开就是「文件不存在」。只推本机登记的包，主站收下
+        的别家包不会再被回传。
+        """
+        if not self.client:
+            return {"ok": False, "skipped": "no upstream", "pushed": 0,
+                    "failed": 0, "skipped_count": 0, "results": []}
+        pushed = failed = unchanged = 0
+        results = []
+        busy, retry_after = False, 0
+        for doc in self.bundles.browse():
+            sid = str(doc.get("server_id") or "")
+            if sid and sid != self.server_id:
+                continue
+            if not sid and str(doc.get("machine") or "") != self.machine:
+                continue
+            tab, key2 = str(doc.get("tab") or ""), str(doc.get("key2") or "")
+            sha = str(doc.get("sha256") or "")
+            if sha and sha == str(doc.get("synced_sha") or ""):
+                unchanged += 1
+                continue
+            data = self.bundles.data(tab, key2)
+            if not data:
+                failed += 1
+                results.append({"tab": tab, "key2": key2, "ok": False,
+                                "error": "local bundle missing"})
+                continue
+            title = str((self.storage.get(self.NS_LABEL, tab) or {}).get("title") or "")
+            got = self.client.push_bundle_sync(
+                tab, data, entry=str(doc.get("entry") or "index.html"),
+                title=title, panel=key2)
+            ok = bool(got.get("ok"))
+            if ok:
+                self.bundles.mark_bundle_synced(tab, key2, sha)
+                pushed += 1
+            else:
+                failed += 1
+                if got.get("busy"):
+                    busy = True
+                    retry_after = max(int(retry_after or 0),
+                                      int(got.get("retry_after") or 0))
+            results.append({"tab": tab, "key2": key2, "ok": ok,
+                            "error": "" if ok else str(got.get("error")
+                                                       or got.get("detail") or "")[:200]})
+        return {"ok": failed == 0, "pushed": pushed, "failed": failed,
+                "skipped_count": unchanged, "results": results,
+                "busy": busy, "retry_after": retry_after}
+
     # ── 写消息 ──
     def write_message(self, message: Message) -> Dict[str, Any]:
         msg = message.clean() if isinstance(message, Message) else \
@@ -644,8 +701,9 @@ class AsyncDashboard:
             if machine and str(doc.get("machine") or doc.get("server_id") or "") != machine:
                 continue
             out.append({k: doc.get(k) for k in
-                        ("id", "title", "order", "server_id", "visibility",
-                         "updated_at")} | {"meta": _as_dict(doc.get("meta"))})
+                        ("id", "title", "order", "server_id", "machine",
+                         "visibility", "updated_at")}
+                       | {"meta": _as_dict(doc.get("meta"))})
         out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
         return out
 
@@ -682,6 +740,7 @@ class AsyncDashboard:
             "title": self.title,
             "role": self.role,
             "server_id": self.server_id,
+            "machine": self.machine,
             "scope": scope,
             "upstream": self.upstream,
             "revision": self.storage.revision(),
@@ -728,11 +787,14 @@ class AsyncDashboard:
         if not self.client:
             return {"ok": False, "skipped": "no upstream"}
         try:
-            # 先把图片推上去，再推 panels：主 Server 收到 panel 时 /files/bundles/... 已经能取到
+            # 先把网页包/图片推上去，再推 panels：主 Server 收到 panel 时
+            # /files/bundles/... 已经能取到，非本机的 tab 页不会裂
+            bundles = self.sync_bundles_once()
             images = self.sync_images_once()
             got = self.client.sync_bundle_sync(self.sync_bundle())
-            return {"ok": bool(got.get("ok")) and bool(images.get("ok")),
-                    "images": images, "resp": got}
+            return {"ok": bool(got.get("ok")) and bool(images.get("ok"))
+                    and bool(bundles.get("ok")),
+                    "bundles": bundles, "images": images, "resp": got}
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
@@ -907,19 +969,23 @@ class AsyncDashboard:
         while True:
             # 1) 到期的重试队列（服务端忙时排进来的 bundle / 图片）
             retries = self.process_retries()
-            # 2) 图片不走事实行账本：每轮补推本机产出的图片（同一 sha 自动跳过）
+            # 2) 网页包/图片不走事实行账本：每轮补推本机产出（同一 sha 自动跳过）
+            bundles = self.sync_bundles_once()
             images = self.sync_images_once()
             got = dict(self.sync_pending(date=date, force=False))
+            got["bundles"] = bundles
             got["images"] = images
             got["retries"] = retries
             if once:
                 return got
             # 还有失败的就按退避快重试；全推成功了就按 interval 慢轮询
-            failed = int(got.get("failed") or 0) + int(images.get("failed") or 0)
+            failed = (int(got.get("failed") or 0) + int(images.get("failed") or 0)
+                      + int(bundles.get("failed") or 0))
             wait = self.sync_policy.delay(failed) if failed else float(interval)
             wait = max(1.0, min(float(interval), wait))
-            if images.get("busy"):
-                wait = max(wait, float(images.get("retry_after") or 60))
+            if images.get("busy") or bundles.get("busy"):
+                wait = max(wait, float(images.get("retry_after")
+                                       or bundles.get("retry_after") or 60))
             elif self.retries.stats().get("pending"):
                 soon = self.retries.next_wait()
                 wait = min(wait, soon) if soon else wait

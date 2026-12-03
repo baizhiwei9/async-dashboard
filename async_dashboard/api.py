@@ -113,11 +113,20 @@ class DashboardAPI:
         return self._admin_ok(req) or bool(self._client_of(req))
 
     def _writer_name(self, req: Request) -> str:
-        """谁在写：客户端密钥对应的机器名 > X-Dashboard-Server > 远端 IP。"""
+        """谁在写：客户端密钥对应的机器名 > X-Dashboard-Server > 本机/远端 IP。
+
+        本机回环且没带机器头时用 dashboard 自己的机器名，否则本机上传的
+        tab 会分到一个 "127.0.0.1" 组，和「本机」对不上。
+        """
         client = self._client_of(req)
         if client:
             return str(client.get("machine") or client.get("id") or "")
-        return str(req.header("x-dashboard-server") or req.remote or "")
+        given = str(req.header("x-dashboard-server") or "")
+        if given:
+            return given
+        if req.loopback:
+            return str(self.dash.machine or self.dash.server_id)
+        return str(req.remote or "")
 
     def _busy_response(self, kind: str = "") -> Response:
         """写文件忙：429 + Retry-After，让客户端排重试而不是硬等。"""
@@ -154,11 +163,14 @@ class DashboardAPI:
                       and hmac.compare_digest(tok, self.token)) or bool(self._client_of(req))
             if not authed:
                 if req.method == "GET" and (path in ("/", "/dashboard", "/index.html")
-                                            or path.startswith("/files/")):
+                                            or path.startswith("/files/")
+                                            or path.startswith("/assets/private/")):
                     return Response.html(self.gate.login_page(), 401)
                 return Response.error("需要口令：先 POST /login 拿 Cookie", 401)
         if path in ("/", "/dashboard", "/index.html"):
             return await self._render(req)
+        if path.startswith("/assets/private/"):
+            return await self._assets_private(req)
         if path.startswith("/files/bundles/"):
             return await self._bundle_file(req)
         if path.startswith("/files/"):
@@ -171,9 +183,12 @@ class DashboardAPI:
                                                 "/api/v1/panels", "/api/v1/facts",
                                                 "/api/v1/messages", "/api/v1/publish",
                                                 "/api/v1/sync", "/api/v1/drain",
-                                                "/api/v1/bundles", "/api/v1/images",
+                                                "/api/v1/bundles", "/api/v1/embeds",
+                                                "/api/v1/images",
                                                 "/api/v1/write-status",
-                                                "/api/v1/events"]})
+                                                "/api/v1/events",
+                                                "/files/bundles/<tab>/<path>",
+                                                "/assets/private/<tab>/<path>"]})
         if path.startswith("/api/v1/clients") or path.startswith("/api/clients"):
             return await self._clients(req)
         if path.startswith("/api/v1/machines") or path.startswith("/api/machines"):
@@ -376,7 +391,8 @@ class DashboardAPI:
         try:
             info = await asyncio.to_thread(self.dash.put_bundle, tab, raw,
                                            entry=entry, title=title,
-                                           panel=panel)
+                                           panel=panel,
+                                           machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)
         finally:
@@ -488,7 +504,8 @@ class DashboardAPI:
             files.append((name, req.body or b""))
         try:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
-                                          title=title, panel=panel)
+                                          title=title, panel=panel,
+                                          machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)
         except ValueError as e:                    # 多图共用 K2 等参数问题
@@ -583,7 +600,8 @@ class DashboardAPI:
         try:
             got = await asyncio.to_thread(
                 self.dash.put_embed, tab, key2, kind=kind, url=url, html=html,
-                title=title, height=height, width=width)
+                title=title, height=height, width=width,
+                machine=self._writer_name(req))
         except ValueError as e:
             return Response.error(str(e), 400)
         body = {"ok": True, **got,
@@ -597,11 +615,87 @@ class DashboardAPI:
                 "embed", True, title or key2, key2)
         return Response.json(body)
 
+    STATIC_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
+                  ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
+                  ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
+
+    async def _serve_static(self, full: str) -> Response:
+        """把一个解包出来的文件读成 200 响应（白名单/大小/Content-Type 统一在这）。"""
+        ext = os.path.splitext(full)[1].lower()
+        if ext not in self.STATIC_EXT:
+            return Response.error("不支持的文件类型", 403)
+        try:
+            if os.path.getsize(full) > 50 * 1024 * 1024:
+                return Response.error("文件太大", 413)
+            with open(full, "rb") as f:
+                body = f.read()
+        except OSError:
+            return Response.error("读不了文件", 500)
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        return Response(status=200, body=body,
+                        headers={"Content-Type": ctype, "Cache-Control": "no-cache"})
+
+    @staticmethod
+    def _private_target(rel: str) -> Optional[tuple]:
+        """``…/assets/private/<task_key>/<file>`` → (task_key, file)；不是就 None。"""
+        norm = str(rel or "").replace("\\", "/").lstrip("/")
+        idx = norm.find("assets/private/")
+        if idx < 0:
+            return None
+        rest = norm[idx + len("assets/private/"):]
+        if "/" not in rest:
+            return None
+        task_key, file_rel = rest.split("/", 1)
+        if not task_key or not file_rel:
+            return None
+        return task_key, file_rel
+
+    async def _private_file(self, task_key: str, file_rel: str) -> Response:
+        """按 ``assets/private/<task_key>/<file>`` 在解包目录里找图。
+
+        页面里这个路径有两种写法，都要能找到：
+        - 文件就在包根目录：``<tab>/<file>``；
+        - 压缩包原样保留了旧目录：``<tab>/assets/private/<task_key>/<file>``。
+        先找 tab 根目录那一版，再找各 K2 子窗口目录；都找不到才 404。
+        """
+        keys = await asyncio.to_thread(self.dash.bundles.keys_of, task_key)
+        tried = keys or [""]
+        candidates = [file_rel]
+        nested = "assets/private/%s/%s" % (task_key, file_rel)
+        if nested not in candidates:
+            candidates.append(nested)
+        last_err = "文件不存在"
+        for k2 in tried:
+            for cand in candidates:
+                full, err = await asyncio.to_thread(
+                    self.dash.bundle_file, task_key, cand, k2)
+                if not err:
+                    return await self._serve_static(full)
+                last_err = err
+        return Response.error(last_err, 404 if "不存在" in last_err else 400)
+
+    async def _assets_private(self, req: Request) -> Response:
+        """老页面引图路径兼容：``/assets/private/<task_key>/<文件>``。
+
+        业务页（如 ``house_watch_chart``）在旧服务器上把图放在
+        ``assets/private/<task_key>/<文件名>``；搬到本看板后目录结构不变，
+        这里按 task_key 找到对应已解包的 bundle 图片直接返回。
+        """
+        rel = req.path[len("/assets/private/"):].lstrip("/")
+        if "/" not in rel:
+            return Response.error("需要 /assets/private/<task_key>/<文件>", 400)
+        task_key, file_rel = rel.split("/", 1)
+        return await self._private_file(task_key, file_rel)
+
     async def _bundle_file(self, req: Request) -> Response:
         """解包后的静态文件：``/files/bundles/<tab>/[<K2>/]<path>``。
 
         带 K2 时路径多一段：先按「第二段是不是已登记的 K2」判断，是就走
         ``<tab>/<key2>/<文件>``，否则仍按老路径 ``<tab>/<文件>`` 解析。
+
+        页面里写相对路径 ``assets/private/<task_key>/<文件>`` 时，浏览器会拼成
+        ``<tab>/assets/private/<task_key>/<文件>``；正常解析不到就回落到那个
+        task_key 的目录里找，老页面不用改路径。
         """
         rel = req.path[len("/files/bundles/"):].lstrip("/")
         if "/" not in rel:
@@ -615,23 +709,11 @@ class DashboardAPI:
                 key2, sub = head, tail
         full, err = await asyncio.to_thread(self.dash.bundle_file, tab, sub, key2)
         if err:
+            target = self._private_target(sub)
+            if target:
+                return await self._private_file(*target)
             return Response.error(err, 404 if "不存在" in err else 400)
-        ext = os.path.splitext(full)[1].lower()
-        allow = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
-                 ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
-                 ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
-        if ext not in allow:
-            return Response.error("不支持的文件类型", 403)
-        try:
-            if os.path.getsize(full) > 50 * 1024 * 1024:
-                return Response.error("文件太大", 413)
-            with open(full, "rb") as f:
-                body = f.read()
-        except OSError:
-            return Response.error("读不了文件", 500)
-        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-        return Response(status=200, body=body,
-                        headers={"Content-Type": ctype, "Cache-Control": "no-cache"})
+        return await self._serve_static(full)
 
     async def _file(self, req: Request) -> Response:
         """只读静态产物：限于子类配置的 files_roots，防止读到仓库里的密钥。"""

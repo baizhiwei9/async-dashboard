@@ -49,11 +49,22 @@ border-bottom:1px solid var(--line);flex-wrap:wrap}
 .role{font-size:12px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;
 color:var(--dim)}
 .meta{margin-left:auto;color:var(--dim);font-size:12px}
+nav.machines{display:flex;gap:10px;padding:10px 26px;border-bottom:1px solid var(--line);
+flex-wrap:wrap}
+nav.machines button{background:transparent;border:1px solid var(--line);color:var(--dim);
+padding:5px 12px;border-radius:999px;cursor:pointer;font-size:12px}
+nav.machines button.active{background:var(--panel);color:var(--txt);border-color:var(--accent)}
 nav.tabs{display:flex;gap:8px;padding:12px 26px 0;overflow-x:auto;border-bottom:1px solid var(--line)}
 nav.tabs button{background:transparent;border:1px solid transparent;border-bottom:none;
 color:var(--dim);padding:9px 14px;border-radius:8px 8px 0 0;cursor:pointer;font-size:13px}
 nav.tabs button.active{background:var(--panel);border-color:var(--line);color:var(--txt)}
 nav.tabs .count{display:inline-block;margin-left:6px;font-size:11px;color:var(--dim)}
+nav.subtabs{display:flex;gap:6px;margin:0 0 14px;flex-wrap:wrap}
+nav.subtabs button{background:transparent;border:1px solid var(--line);color:var(--dim);
+padding:5px 12px;border-radius:8px;cursor:pointer;font-size:12px}
+nav.subtabs button.active{background:var(--panel);color:var(--txt);border-color:var(--accent)}
+div.subpanel{display:none}
+div.subpanel.active{display:block}
 main{padding:20px 26px 60px}
 section.tab{display:none}
 section.tab.active{display:block}
@@ -100,19 +111,71 @@ footer{padding:18px 26px;border-top:1px solid var(--line);color:var(--dim);font-
 
 _JS = """
 (function(){
-  var btns = document.querySelectorAll('nav.tabs button');
-  btns.forEach(function(b){
-    b.addEventListener('click', function(){
-      btns.forEach(function(x){x.classList.remove('active')});
-      b.classList.add('active');
-      document.querySelectorAll('section.tab').forEach(function(s){
-        s.classList.toggle('active', s.getAttribute('data-tab') === b.getAttribute('data-tab'));
+  function all(sel, root){return Array.prototype.slice.call((root||document).querySelectorAll(sel));}
+  var groups = all('nav.tabbar');
+  var machineBtns = all('nav.machines button');
+  var multi = groups.length > 1;
+
+  function groupOf(machine){
+    for (var i=0;i<groups.length;i++){
+      if (groups[i].getAttribute('data-machine') === machine) return groups[i];
+    }
+    return null;
+  }
+  function showTab(group, tabId){
+    var machine = group.getAttribute('data-machine');
+    all('button', group).forEach(function(b){
+      b.classList.toggle('active', b.getAttribute('data-tab') === tabId);
+    });
+    all('section.tab').forEach(function(s){
+      s.classList.toggle('active',
+        s.getAttribute('data-machine') === machine &&
+        s.getAttribute('data-tab') === tabId);
+    });
+  }
+  function activateMachine(machine, tabId){
+    groups.forEach(function(g){
+      g.style.display = (!multi || g.getAttribute('data-machine') === machine) ? '' : 'none';
+    });
+    machineBtns.forEach(function(b){
+      b.classList.toggle('active', b.getAttribute('data-machine') === machine);
+    });
+    var g = groupOf(machine) || groups[0];
+    if (!g) return;
+    var picked = tabId;
+    if (!picked){
+      var act = all('button.active', g)[0] || all('button', g)[0];
+      picked = act ? act.getAttribute('data-tab') : "";
+    }
+    showTab(g, picked);
+  }
+  groups.forEach(function(g){
+    all('button', g).forEach(function(b){
+      b.addEventListener('click', function(){
+        activateMachine(g.getAttribute('data-machine'), b.getAttribute('data-tab'));
       });
     });
   });
-  if (btns.length && !document.querySelector('nav.tabs button.active')) {
-    btns[0].classList.add('active');
-  }
+  machineBtns.forEach(function(b){
+    b.addEventListener('click', function(){
+      activateMachine(b.getAttribute('data-machine'));
+    });
+  });
+  all('nav.subtabs').forEach(function(nav){
+    var sec = nav.parentNode;
+    while (sec && sec.tagName !== 'SECTION') sec = sec.parentNode;
+    var btns = all('button', nav);
+    btns.forEach(function(b){
+      b.addEventListener('click', function(){
+        btns.forEach(function(x){x.classList.remove('active')});
+        b.classList.add('active');
+        all('.subpanel', sec || document).forEach(function(p){
+          p.classList.toggle('active', p.getAttribute('data-sub') === b.getAttribute('data-sub'));
+        });
+      });
+    });
+  });
+  if (groups.length) activateMachine(groups[0].getAttribute('data-machine'));
 })();
 """
 
@@ -341,6 +404,19 @@ def render_panel(panel: Dict[str, Any]) -> str:
                  esc(kind), sample_html, body)
 
 
+def _is_window(panel: Dict[str, Any]) -> bool:
+    """这个窗口是不是独立子页（K2）：网页包 / iframe / 图片 / 嵌入窗口。
+
+    只有这种「一格一页」的窗口多到两个以上，才在 tab 里再分二级子标签；
+    内联 content（html/markdown/legend/xml）仍按原来的纵向堆叠显示。
+    """
+    kind = str(panel.get("kind") or "")
+    meta = panel.get("meta") or {}
+    if kind in ("htmlzip", "iframe", "image"):
+        return True
+    return bool(meta.get("embed") or meta.get("bundle") or meta.get("image"))
+
+
 def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     tabs = state.get("tabs") or []
     role = state.get("role") or "main"
@@ -349,28 +425,77 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     gen = state.get("generated_at") or time.strftime("%Y-%m-%d %H:%M:%S")
     scope = state.get("scope") or "all"
     page_title = title or state.get("title") or "Async Dashboard"
+    local = str(state.get("machine") or server or "本机")
 
-    navs, sections = [], []
-    for i, tab in enumerate(tabs):
-        tid = tab.get("id") or ""
-        panels = tab.get("panels") or []
-        label_template = ((tab.get("meta") or {}).get("template") or "")
-        active = " active" if i == 0 else ""
-        navs.append('<button data-tab="%s" class="%s">%s<span class="count">%d</span></button>'
-                    % (esc(tid), active.strip(), esc(tab.get("title") or tid), len(panels)))
-        blocks = []
-        if not panels:
-            blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
-                          % (label_template or DEFAULT_SAMPLE))
-        for p in panels:
-            blocks.append(render_panel(p))
-        sections.append("""
-<section class="tab%s" data-tab="%s">
+    # 按机器分组：本机在前，其它机器按名字排。data-machine 用不透明分组号，
+    # 不把机器名写进 DOM（机器名只在分组标签里给人看，仍按「本机 / 远程」区分）。
+    groups: List[Dict[str, Any]] = []
+    index: Dict[str, int] = {}
+    for tab in tabs:
+        machine = str(tab.get("machine") or tab.get("server_id") or local)
+        if machine not in index:
+            index[machine] = len(groups)
+            groups.append({"machine": machine, "gid": "", "tabs": []})
+        groups[index[machine]]["tabs"].append(tab)
+    groups.sort(key=lambda g: (0 if g["machine"] == local else 1,
+                               str(g["machine"])))
+    for i, g in enumerate(groups):
+        g["gid"] = "m%d" % i
+    multi = len(groups) > 1
+
+    machine_bar = ""
+    if multi:
+        bits = []
+        for g in groups:
+            label = "本机" if g["machine"] == local else g["machine"]
+            bits.append('<button data-machine="%s">%s<span class="count">%d</span></button>'
+                        % (esc(g["gid"]), esc(label), len(g["tabs"])))
+        machine_bar = '<nav class="machines">%s</nav>' % "".join(bits)
+
+    tabbars, sections = [], []
+    for gi, group in enumerate(groups):
+        gid = group["gid"]
+        items = group["tabs"]
+        btns = []
+        for i, tab in enumerate(items):
+            tid = tab.get("id") or ""
+            panels = tab.get("panels") or []
+            label_template = ((tab.get("meta") or {}).get("template") or "")
+            # 每个机器组里第一个 tab 默认高亮；初始只有第一组的 section 可见
+            btns.append('<button data-tab="%s" class="%s">%s<span class="count">%d</span></button>'
+                        % (esc(tid), "active" if i == 0 else "",
+                           esc(tab.get("title") or tid), len(panels)))
+            active = " active" if (gi == 0 and i == 0) else ""
+
+            blocks: List[str] = []
+            if not panels:
+                blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
+                              % (label_template or DEFAULT_SAMPLE))
+            # K2：同一个 tab 下多个「一页一格」的窗口 → 二级子标签
+            if len(panels) >= 2 and all(_is_window(p) for p in panels):
+                subbtns, subs = [], []
+                for j, p in enumerate(panels):
+                    pid = str(p.get("id") or "")
+                    sactive = " active" if j == 0 else ""
+                    subbtns.append('<button data-sub="%s" class="%s">%s</button>'
+                                   % (esc(pid), sactive.strip(),
+                                      esc(p.get("title") or pid)))
+                    subs.append('<div class="subpanel%s" data-sub="%s">%s</div>'
+                                % (sactive, esc(pid), render_panel(p)))
+                blocks.append('<nav class="subtabs">%s</nav>%s'
+                              % ("".join(subbtns), "".join(subs)))
+            else:
+                for p in panels:
+                    blocks.append(render_panel(p))
+            sections.append("""
+<section class="tab%s" data-tab="%s" data-machine="%s">
   <h2>%s</h2>
   <div class="tab-note">%d 个窗口</div>
   %s
-</section>""" % (active, esc(tid), esc(tab.get("title") or tid),
+</section>""" % (active, esc(tid), esc(gid), esc(tab.get("title") or tid),
                  len(panels), "".join(blocks)))
+        tabbars.append('<nav class="tabs tabbar" data-machine="%s">%s</nav>'
+                       % (esc(gid), "".join(btns)))
 
     if not tabs:
         sections.append('<section class="tab active"><h2>还没有标签</h2>'
@@ -387,11 +512,13 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
   <div class="brand">%s</div><span class="role">%s</span>
   <div class="meta">scope=%s · rev=%s · %s</div>
 </header>
-<nav class="tabs">%s</nav>
+%s
+%s
 <main>%s</main>
 <footer>Async Dashboard %s · 数据只存「要显示什么」，业务数据留在各任务自己的库</footer>
 <script>%s</script>
 </body></html>""" % (esc(page_title), _CSS, esc(page_title), esc(role_txt),
                      esc(scope), esc(rev), esc(gen),
-                     "".join(navs), "".join(sections), esc(state.get("version") or ""),
+                     machine_bar, "".join(tabbars),
+                     "".join(sections), esc(state.get("version") or ""),
                      _JS)
