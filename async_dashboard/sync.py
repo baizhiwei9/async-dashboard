@@ -82,8 +82,9 @@ class SyncTarget:
 @dataclass
 class LedgerEntry:
     server: str
-    domain: str
-    date: str
+    machine: str = ""
+    domain: str = ""
+    date: str = ""
     target: str = "main"
     status: str = "pending"
     synced: bool = False
@@ -96,11 +97,13 @@ class LedgerEntry:
 
     @property
     def key(self) -> str:
-        return "%s|%s|%s|%s" % (self.server, self.domain, self.date, self.target)
+        return "%s|%s|%s|%s|%s" % (self.server, self.machine, self.domain,
+                                   self.date, self.target)
 
     def to_doc(self) -> Dict[str, Any]:
         return {
-            "server": self.server, "domain": self.domain, "date": self.date,
+            "server": self.server, "machine": self.machine,
+            "domain": self.domain, "date": self.date,
             "target": self.target, "status": self.status, "synced": self.synced,
             "rows": self.rows, "attempts": self.attempts,
             "synced_at": self.synced_at, "last_error": self.last_error,
@@ -115,6 +118,7 @@ class LedgerEntry:
 
     def normalized(self) -> "LedgerEntry":
         self.server = str(self.server or "main")
+        self.machine = str(self.machine or self.server)
         self.domain = str(self.domain or "task")
         self.date = str(self.date or "")[:10]
         self.target = str(self.target or "main")
@@ -132,16 +136,18 @@ class LedgerEntry:
 
 
 class SyncLedger:
-    def __init__(self, storage, server_id: str = "main"):
+    def __init__(self, storage, server_id: str = "main", machine: str = ""):
         self.storage = storage
         self.server_id = server_id
+        self.machine = machine or server_id
 
     # ── 写 ──
     def mark_pending(self, domain: str, date: str, rows: int = 0,
                      target: str = "main", detail: str = "",
-                     server: str = "") -> LedgerEntry:
+                     server: str = "", machine: str = "") -> LedgerEntry:
         server = server or self.server_id
-        e = LedgerEntry(server=server, domain=domain, date=date,
+        e = LedgerEntry(server=server, machine=machine or self.machine,
+                        domain=domain, date=date,
                         target=target, status="pending", synced=False,
                         rows=rows, detail=detail).normalized()
         old = self.storage.get(NS_SYNC, e.key)
@@ -154,24 +160,26 @@ class SyncLedger:
 
     def mark_synced(self, domain: str, date: str, target: str = "main",
                     detail: str = "", rows: Optional[int] = None,
-                    server: str = "") -> LedgerEntry:
+                    server: str = "", machine: str = "") -> LedgerEntry:
         return self._update(domain, date, target, "synced", True, "", detail, rows,
-                            server=server)
+                            server=server, machine=machine)
 
     def mark_failed(self, domain: str, date: str, target: str = "main",
                     error: str = "", rows: Optional[int] = None,
-                    server: str = "") -> LedgerEntry:
+                    server: str = "", machine: str = "") -> LedgerEntry:
         return self._update(domain, date, target, "failed", False, error, "", rows,
-                            server=server)
+                            server=server, machine=machine)
 
     def _update(self, domain: str, date: str, target: str, status: str,
                 synced: bool, error: str, detail: str,
-                rows: Optional[int], server: str = "") -> LedgerEntry:
+                rows: Optional[int], server: str = "",
+                machine: str = "") -> LedgerEntry:
         server = server or self.server_id
-        key = "%s|%s|%s|%s" % (server, domain, date, target)
+        machine = machine or self.machine
+        key = "%s|%s|%s|%s|%s" % (server, machine, domain, date, target)
         old = self.storage.get(NS_SYNC, key)
         e = LedgerEntry.from_doc(old) if old else LedgerEntry(
-            server=server, domain=domain, date=date, target=target)
+            server=server, machine=machine, domain=domain, date=date, target=target)
         e.status, e.synced = status, synced
         if status in ("failed", "synced"):
             e.attempts += 1
@@ -190,11 +198,14 @@ class SyncLedger:
 
     # ── 读 ──
     def entries(self, *, server: str = "", domain: str = "", date: str = "",
-                status: str = "", target: str = "") -> List[LedgerEntry]:
+                status: str = "", target: str = "",
+                machine: str = "") -> List[LedgerEntry]:
         out = []
         for doc in self.storage.list(NS_SYNC):
             e = LedgerEntry.from_doc(doc)
             if server and e.server != server:
+                continue
+            if machine and e.machine != machine:
                 continue
             if domain and e.domain != domain:
                 continue
@@ -209,14 +220,17 @@ class SyncLedger:
         return out
 
     def pending(self, *, server: str = "", limit: int = 100,
-                max_attempts: int = 5) -> List[LedgerEntry]:
-        got = [e for e in self.entries(server=server or self.server_id)
+                max_attempts: int = 5, machine: str = "") -> List[LedgerEntry]:
+        got = [e for e in self.entries(server=server or self.server_id,
+                                       machine=machine)
                if e.status in ("pending", "failed") and e.attempts < max_attempts]
         got.sort(key=lambda x: (x.status != "pending", x.date, x.domain))
         return got[:max(1, limit)]
 
-    def summary(self, *, server: str = "", date: str = "") -> Dict[str, Any]:
-        got = self.entries(server=server or self.server_id, date=date)
+    def summary(self, *, server: str = "", date: str = "",
+                machine: str = "") -> Dict[str, Any]:
+        got = self.entries(server=server or self.server_id, date=date,
+                           machine=machine)
         counts = {s: 0 for s in STATUSES}
         for e in got:
             counts[e.status] = counts.get(e.status, 0) + 1
