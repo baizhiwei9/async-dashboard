@@ -233,3 +233,32 @@ async_dashboard/
 ├── render.py        渲染器
 └── cli.py           serve / render / sync / push / demo
 ```
+## 客户端密钥（多 client → 一 server）
+
+每个同步方（client）一把**自己的**密钥，不共用 token：
+
+```bash
+python -m async_dashboard keys create --name nas --machine nas
+# 输出 {"id":"c_xxx","secret":"..."}，secret 只显示这一次
+python -m async_dashboard keys list
+python -m async_dashboard keys revoke --client-id c_xxx
+```
+
+库里只存 `sha256(salt+secret)`，校验用 `hmac.compare_digest`；吊销保留审计。
+请求头：`X-Dashboard-Client` + `X-Dashboard-Secret`，或
+`Authorization: Bearer <client_id>:<secret>`。admin token 仍可管理密钥。
+
+client 只能写/同步自己 `machine` 的数据，跨机器写直接 403。
+
+## 机器名（只管理，不渲染）
+
+tab / panel / 事实行都带 `machine`，写入时由框架自动填（`ASYNC_DASHBOARD_MACHINE`
+或主机名）。**页面 HTML 不输出机器名**，但可以查：
+
+```bash
+python -m async_dashboard machines            # 有多少台、每台多少 tab/panel/同步状态
+GET /api/v1/machines
+GET /api/v1/machines/<name>
+GET /api/v1/tabs?machine=nas
+POST /api/v1/sync/retry?machine=nas
+```
