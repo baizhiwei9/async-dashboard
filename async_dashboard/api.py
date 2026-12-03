@@ -450,6 +450,8 @@ class DashboardAPI:
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
         retention = req.query.get("retention_days") or req.query.get("ttl_days") or 0
+        source = str(req.query.get("source") or "").strip()
+        data_date = str(req.query.get("data_date") or req.query.get("date") or "").strip()
         raw = req.body or b""
         if "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
@@ -458,6 +460,9 @@ class DashboardAPI:
             panel = str(payload.get("panel") or payload.get("panel_key") or panel)
             retention = (payload.get("retention_days") or payload.get("ttl_days")
                          or retention)
+            source = str(payload.get("source") or source).strip()
+            data_date = str(payload.get("data_date") or payload.get("date")
+                            or data_date).strip()
             # value 不一定是压缩包：zip 的 base64、HTML 的 base64、HTML 原文/转义都收，
             # 具体解码交给 BundleStore（zip 魔数 / base64 / html.unescape 自动识别）
             for key in ("zip_b64", "content_b64", "html_b64", "html", "content", "value"):
@@ -468,6 +473,7 @@ class DashboardAPI:
             info = await asyncio.to_thread(self.dash.put_bundle, tab, raw,
                                            entry=entry, title=title,
                                            panel=panel, retention_days=retention,
+                                           source=source, data_date=data_date,
                                            machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)

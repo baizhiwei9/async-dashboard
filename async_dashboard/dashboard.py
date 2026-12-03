@@ -216,7 +216,8 @@ class AsyncDashboard:
     def put_bundle(self, tab_id: str, data: bytes, *, entry: str = "index.html",
                    title: str = "", height: str = "720px",
                    panel: str = "", machine: str = "",
-                   retention_days: int = 0) -> Dict[str, Any]:
+                   retention_days: int = 0, source: str = "",
+                   data_date: str = "") -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -225,13 +226,18 @@ class AsyncDashboard:
 
         不传 ``panel`` 时沿用老行为：一个 tab 只有一个 ``bundle__<tab>`` 窗口。
         同一个 tab 反复上传就是**覆盖**（报告每天更新，只留最新一版）。
+
+        ``source`` / ``data_date``：数据源与数据日期。单 HTML 会在页面顶部注入
+        一行「数据源 ｜ 数据日期」，并记进面板 meta；页面上不再出现"这张图是哪
+        天的、从哪来"说不清的情况。
         """
         key2 = str(panel or "").strip()
         owner = str(machine or self.machine)
         # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
         info = self.bundles.put(tab_id, data, entry=entry, machine=owner,
                                key2=key2, server_id=self.server_id,
-                               retention_days=retention_days)
+                               retention_days=retention_days,
+                               source=source, data_date=data_date)
         old = self.storage.get(self.NS_LABEL, tab_id) or {}
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
@@ -248,6 +254,9 @@ class AsyncDashboard:
             meta={"bundle": info["tab"], "entry": info["entry"],
                   "tab_key": info["tab"], "panel_key": pid,
                   "size": info.get("size"), "files": info.get("files"),
+                  # 数据源/数据日期落到面板上：页面顶上有一行，面板上也留一份
+                  "source": str(info.get("source") or ""),
+                  "data_date": str(info.get("data_date") or ""),
                   # 到期时间落到面板上：清理线程还没跑时，渲染侧也能先把它滤掉
                   "expires_at": str(info.get("expires_at") or ""),
                   "retention_days": int(info.get("retention_days") or 0)}))
