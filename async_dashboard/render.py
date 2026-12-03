@@ -941,17 +941,18 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
                                                   tab_machine=tab_machine))
             if dated:
                 today = _cst_today()
-                if len(date_order) > 1:
-                    opts = "".join(
-                        '<option value="%s"%s>%s（%d）</option>'
-                        % (esc(ds), " selected" if k == 0 else "",
-                           esc(_date_label(ds, today)), len(dated[ds]))
-                        for k, ds in enumerate(date_order))
-                    blocks.append(
-                        '<div class="datebar"><label>报告日期 '
-                        '<select class="datesel" title="切换查看不同日期收到的报告">%s'
-                        '</select></label><span class="datehint">保留最近 %d 天</span></div>'
-                        % (opts, DATE_WINDOW_DAYS))
+                # 哪怕目前只有一天也把日期条显示出来：用户第一次打开就能看到
+                # 「按日归档、保留最近一周」，之后每天都多一个选项。
+                opts = "".join(
+                    '<option value="%s"%s>%s（%d）</option>'
+                    % (esc(ds), " selected" if k == 0 else "",
+                       esc(_date_label(ds, today)), len(dated[ds]))
+                    for k, ds in enumerate(date_order))
+                blocks.append(
+                    '<div class="datebar"><label>报告日期 '
+                    '<select class="datesel" title="切换查看不同日期收到的报告">%s'
+                    '</select></label><span class="datehint">保留最近 %d 天</span></div>'
+                    % (opts, DATE_WINDOW_DAYS))
                 for k, ds in enumerate(date_order):
                     inner = "".join(_render_panel_group(
                         dated[ds], local=local, tab_machine=tab_machine))

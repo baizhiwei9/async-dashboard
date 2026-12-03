@@ -175,3 +175,16 @@ def test_date_meta_preferred_over_id():
     html = render_dashboard(_state([{"id": "p_stock", "title": "股票",
                                      "server_id": "coze", "panels": [p]}]))
     assert 'data-date="%s"' % iso in html
+
+
+def test_single_day_still_shows_datebar():
+    """只有一天时也显示日期条：让用户知道在看哪天的报告、会保留一周。"""
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("t__report__%s" % d, "报告", iso + " 16:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'class="datesel"' in html and 'data-date="%s"' % iso in html
+    assert "保留最近" in html
