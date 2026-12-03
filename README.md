@@ -1,0 +1,187 @@
+# Async Dashboard
+
+**异步看板框架**：别人往这儿推一条消息（tab 页 + 子窗口），看板就多一页。
+
+单日报（stock-dashboard）和 Precious（precious-task）都继承它：各自动 `collect()`
+把本机标签、窗口注册进来，剩下的读写 API、主/分布式角色、同步、渲染、锁都由框架提供。
+
+```
+任务 / 脚本 ──POST /api/v1/messages──▶ 分布式 Server ──sync──▶ 主 Server
+                                          │                      │
+                                   只展示本机页面          全量展示 + 落自己的库
+```
+
+## 它是什么 / 不是什么
+
+**是**：
+
+- 消息模型：一条消息 = 一个 tab + 若干窗口（iframe / 图片 / 图例 / HTML / Markdown / 模板样例 / XML）；
+- 读写 API：分布式读、写两套接口；主 Server 全量、分布式只看本机；
+- 多进程读写锁：读并发、写互斥（`fcntl.flock`）；
+- 可插拔存储协议：`put / get / list / delete`；默认内存实现；
+- 渲染器：标签页 + 窗口 + **范本样**（没有数据时顶部展示样例）。
+
+**不是**：
+
+- 不是数据库。框架**不内置数据库**，业务数据留在各任务自己的库；它只存「要显示什么」。
+  要持久化就注入 `FileBackend` 或可选的 `SqliteBackend`，选择权在子类。
+- 不做取数、不做业务计算、不替任务判断指标。
+
+## 30 秒跑起来
+
+```bash
+python -m async_dashboard demo -o demo.html         # 一页演示，覆盖所有窗口类型
+python -m async_dashboard serve --port 8790         # 空看板 + API
+python -m async_dashboard render --storage file:/tmp/dash.json -o index.html
+```
+
+作为库使用：
+
+```python
+from async_dashboard import AsyncDashboard, Label, Message, Panel
+
+class MyDashboard(AsyncDashboard):
+    def collect(self):
+        self.register_label(Label(id="overview", title="总览", order=10))
+        # 窗口可以后补，也可以在这儿注册
+
+dash = MyDashboard(role="distributed", server_id="nas",
+                   upstream="http://main:8790", token="***")
+dash.write_message(Message(tab_id="overview", mode="upsert", panels=[
+    Panel(id="trend", label_id="overview", kind="iframe", source="/reports/trend.html"),
+    Panel(id="legend", label_id="overview", kind="legend",
+          content='[{"label":"风险","color":"#e05a5a","value":7}]'),
+]))
+dash.serve()
+```
+
+## 消息格式
+
+`POST /api/v1/messages`
+
+```json
+{
+  "tab": {"id": "overview", "title": "总览", "order": 10, "visibility": "public",
+          "template": "<div>范本样：{{signal}}</div>"},
+  "mode": "upsert",
+  "panels": [
+    {"id": "trend", "title": "趋势", "kind": "iframe", "source": "https://.../x.html",
+     "height": "420px", "order": 1},
+    {"id": "chart", "title": "净值", "kind": "image", "source": "/files/equity.png"},
+    {"id": "legend", "title": "图例", "kind": "legend",
+     "content": "[{\"label\":\"机会\",\"color\":\"#37b26c\",\"value\":12}]"},
+    {"id": "note", "title": "说明", "kind": "html", "content": "<b>任意 HTML</b>"},
+    {"id": "tpl", "title": "模板", "kind": "template",
+     "content": "今日信号 {{signal}}，置信度 {{score}}",
+     "sample": "今日信号 <b>BUY</b>，置信度 0.83（样例）",
+     "data": {"signal": "HOLD", "score": 0.51}},
+    {"id": "xml", "title": "XML 窗口", "kind": "xml",
+     "content": "<panel><embed type=\"iframe\" src=\"https://a/b.html\"/></panel>"}
+  ]
+}
+```
+
+`mode`：
+
+| 值 | 行为 |
+|---|---|
+| `replace` | tab 下的窗口以本条为准，旧窗口全部清掉 |
+| `append` | 往 tab 底下继续堆（同 id 覆盖） |
+| `upsert`（默认） | 按窗口 id 合并，没提到的保留 |
+
+## API
+
+读：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/health` | 角色/服务器/存储版本 |
+| GET | `/api/v1/state?scope=all\|<server>` | 全量状态（标签 + 窗口） |
+| GET | `/api/v1/tabs` | 标签列表 |
+| GET | `/api/v1/tabs/<id>` | 单标签 + 窗口 |
+| GET | `/api/v1/facts?domain=&since=&limit=` | 事实行 |
+| GET | `/api/v1/events?since=<rev>&timeout=25` | 长轮询等版本变化 |
+| GET | `/` | 渲染 HTML 看板 |
+
+写（需要 token；未配 token 时只允许本机回环）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/messages` | 一条消息（tab + 窗口） |
+| POST | `/api/v1/tabs` | upsert 标签 |
+| POST | `/api/v1/panels` | upsert 窗口 |
+| POST | `/api/v1/publish` | 事实行，兼容 PR237 的 `{domain, rows}` |
+| POST | `/api/v1/sync` | 分布式 → 主 Server 整包同步 |
+| GET | `/api/v1/drain?server=&since=` | 按游标拉某节点的事实行 |
+
+鉴权：`X-Dashboard-Token`（兼容旧的 `X-Ingest-Token`）。
+
+## 主 Server / 分布式 Server
+
+| | 主 Server | 分布式 Server |
+|---|---|---|
+| 角色 | `role="main"` | `role="distributed"` |
+| 展示 | 全部节点的标签 | 只本机（`scope` 强制为本机） |
+| 写 | 接收 `publish` / `sync` | 本地落库，顺手转发 upstream |
+| 读 | 全量 | 本机；可用 `DashboardClient(upstream)` 读主 |
+
+同步：分布式 `sync_once()` 把本机标签、窗口、事实打包 `POST /api/v1/sync`，
+主 Server 落库后 `state()` 自动多出这个节点的标签。转发失败只返回错误，
+**不影响本地任务**（和 PR237 的语义一致）。
+
+## 多进程读写锁
+
+```python
+from async_dashboard import RWLock
+lock = RWLock("/var/lib/dash/state.lock")
+with lock.read():   # 多进程可同时读
+    ...
+with lock.write():  # 写写互斥、读写互斥
+    ...
+```
+
+`fcntl.flock` + 进程内 RLock；读里升级写会直接报错，避免死锁。
+
+## 存储后端
+
+| 后端 | 用途 |
+|---|---|
+| `MemoryBackend` | 默认，进程内，零依赖，重启清空 |
+| `FileBackend` | 单 JSON 快照 + 跨进程锁，重启不丢，数据量小 |
+| `backends.sqlite.SqliteBackend` | 可选，给需要真正落库的子类 |
+
+选择权在子类：`AsyncDashboard(storage=FileBackend("/var/lib/dash/dash.json"))`。
+框架本身不创建任何数据库文件。
+
+## 范本样
+
+- 标签一个窗口都没有 → 顶部展示范本样（`meta.template` 优先，否则内置样例）；
+- `template` 型窗口没拿到数据 → 顶部展示 `sample`；
+- `iframe` 缺 `src`、图片缺地址、图例为空 → 同样展示样例并说明原因。
+
+这样新接入的任务先看到「应该长什么样」，而不是空白页。
+
+## 测试
+
+```bash
+python -m pytest tests -q
+```
+
+覆盖：跨进程读写锁、三种存储后端、消息三种模式、scope 过滤、PR237 payload 兼容、
+API 端到端（含鉴权 / 长轮询 / drain / 分布式同步）、渲染（iframe / 图片 / 图例 / XML / 模板样例）。
+
+## 目录
+
+```
+async_dashboard/
+├── dashboard.py     AsyncDashboard 基类
+├── model.py         Label / Panel / Fact / Message
+├── storage.py       StorageBackend + Memory + File
+├── backends/sqlite.py  可选 SQLite
+├── lock.py          多进程读写锁
+├── http.py          标准库 asyncio HTTP 服务
+├── api.py           读 / 写接口
+├── client.py        异步 + 同步客户端
+├── render.py        渲染器
+└── cli.py           serve / render / sync / push / demo
+```
