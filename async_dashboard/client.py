@@ -341,6 +341,7 @@ class DashboardClient:
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         results, pushed, failed, busy, retry_after = [], 0, 0, False, 0
+        hint = ""
         for name, data in items:
             got = self.push_image_sync(tab, name, data, title=title, panel=panel)
             ok = bool(got.get("ok"))
@@ -349,12 +350,22 @@ class DashboardClient:
             if got.get("busy"):
                 busy = True
                 retry_after = max(retry_after, int(got.get("retry_after") or 0))
-            results.append({"name": name, "ok": ok,
-                            "busy": bool(got.get("busy")),
-                            "error": "" if ok else str(got.get("error")
-                                                       or got.get("detail") or "")[:200]})
-        return {"ok": failed == 0, "pushed": pushed, "failed": failed,
+            row = {"name": name, "ok": ok,
+                   "busy": bool(got.get("busy")),
+                   "error": "" if ok else str(got.get("error")
+                                              or got.get("detail") or "")[:200]}
+            # 逐张保留可判定的原因，别让汇总把「文件名非法 / token 不对」吞成 HTTP 400
+            for key in ("bad_filename", "auth_failed", "unsupported", "http_status"):
+                if got.get(key):
+                    row[key] = got[key]
+            if not ok and got.get("hint") and not hint:
+                hint = str(got["hint"])
+            results.append(row)
+        body = {"ok": failed == 0, "pushed": pushed, "failed": failed,
                 "busy": busy, "retry_after": retry_after, "results": results}
+        if hint:
+            body["hint"] = hint
+        return body
 
     async def push_image(self, tab: str, name: str, data: bytes, *,
                          title: str = "") -> Dict[str, Any]:

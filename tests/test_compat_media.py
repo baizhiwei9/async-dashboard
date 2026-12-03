@@ -113,6 +113,16 @@ def test_chinese_filename_marked_bad_filename(media):
     assert "ASCII" in (got.get("hint") or "")
 
 
+def test_batch_keeps_reason_and_hint(media):
+    """多张推送时，汇总不能把「文件名非法」吞成一句 HTTP 400。"""
+    c = DashboardClient(media, TOKEN)
+    got = c.push_images_sync("t", [("ok.png", b"1"), ("中文名.png", b"2")])
+    assert got["ok"] is False and got["pushed"] == 1 and got["failed"] == 1
+    bad = [r for r in got["results"] if not r["ok"]][0]
+    assert bad["bad_filename"] is True and bad["http_status"] == 400
+    assert "ASCII" in got["hint"]
+
+
 def test_bundle_is_unsupported_with_message(media):
     c = DashboardClient(media, TOKEN)
     got = c.push_bundle_sync("t", b"PK\x03\x04whatever")
