@@ -112,6 +112,17 @@ class DashboardAPI:
             return True
         return self._admin_ok(req) or bool(self._client_of(req))
 
+    def _busy_response(self, kind: str = "") -> Response:
+        """写文件忙：429 + Retry-After，让客户端排重试而不是硬等。"""
+        st = self.dash.write_busy()
+        wait = int(st.get("retry_after") or 300)
+        body = {"ok": False, "busy": True, "reason": "file_write_in_progress",
+                "kind": st.get("kind") or kind, "retry_after": wait,
+                "message": "服务端正在写文件，%d 秒后再试" % wait}
+        resp = Response.json(body, status=429)
+        resp.headers["Retry-After"] = str(wait)
+        return resp
+
     def _scope(self, req: Request) -> str:
         want = (req.query.get("scope") or req.query.get("server") or "").strip()
         if self.role != "main":
@@ -154,11 +165,16 @@ class DashboardAPI:
                                                 "/api/v1/messages", "/api/v1/publish",
                                                 "/api/v1/sync", "/api/v1/drain",
                                                 "/api/v1/bundles", "/api/v1/images",
+                                                "/api/v1/write-status",
                                                 "/api/v1/events"]})
         if path.startswith("/api/v1/clients") or path.startswith("/api/clients"):
             return await self._clients(req)
         if path.startswith("/api/v1/machines") or path.startswith("/api/machines"):
             return await self._machines(req)
+        if path.rstrip("/") in ("/api/v1/write-status", "/api/write-status"):
+            if not self._read_ok(req):
+                return Response.error("密钥/token 不对", 401)
+            return Response.json({"ok": True, **self.dash.write_busy()})
         if path.startswith("/api/v1/images") or path.startswith("/api/images"):
             return await self._images(req)
         if path.startswith("/api/v1/bundles") or path.startswith("/api/bundles"):
@@ -323,6 +339,8 @@ class DashboardAPI:
             return Response.json({"ok": True, "deleted": ok})
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
+        if not self.dash.write_gate.try_enter("bundle"):
+            return self._busy_response("bundle")
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
         raw = req.body or b""
@@ -341,6 +359,8 @@ class DashboardAPI:
                                            entry=entry, title=title)
         except BundleError as e:
             return Response.error(str(e), 400)
+        finally:
+            self.dash.write_gate.leave()
         return Response.json({"ok": True, "bundle": info,
                               "page": "/files/bundles/%s/%s" % (info["tab"],
                                                                 info["entry"])})
@@ -396,6 +416,8 @@ class DashboardAPI:
             return Response.json({"ok": True, "deleted": bool(ok)})
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
+        if not self.dash.write_gate.try_enter("image"):
+            return self._busy_response("image")
         title = str(req.query.get("title") or "")
         files = []
         if "json" in (req.header("content-type") or "").lower():
@@ -427,6 +449,8 @@ class DashboardAPI:
                                           title=title)
         except BundleError as e:
             return Response.error(str(e), 400)
+        finally:
+            self.dash.write_gate.leave()
         return Response.json({"ok": True, "tab": got["tab"], "count": got["count"],
                               "images": got["images"], "panels": got["panels"]})
 

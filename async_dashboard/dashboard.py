@@ -27,8 +27,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .auth import KeyStore
+from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
 from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleStore,
                       normalize_retention_days)
+from .retry import RetryQueue, read_file
 from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
@@ -63,7 +65,7 @@ class AsyncDashboard:
                  sync_targets=None, max_sync_attempts: int = 5,
                  machine: str = "", client_id: str = "", client_secret: str = "",
                  password: str = "", sync_policy=None, bundle_root: str = "",
-                 image_retention_days=None):
+                 image_retention_days=None, write_retry_after=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -99,6 +101,12 @@ class AsyncDashboard:
         self.image_retention_days = normalize_retention_days(image_retention_days)
         self.bundles = BundleStore(self.storage, bundle_root,
                                    image_retention_days=self.image_retention_days)
+        # 写文件闸门 + 客户端重试队列：忙就回 429，客户端排进队列稍后再推
+        if write_retry_after is None:
+            write_retry_after = os.environ.get("ASYNC_DASHBOARD_WRITE_RETRY_AFTER")
+        self.write_retry_after = normalize_retry_after(write_retry_after)
+        self.write_gate = WriteGate(self.write_retry_after)
+        self.retries = RetryQueue(self.storage)
         self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
@@ -237,6 +245,68 @@ class AsyncDashboard:
     def delete_image(self, tab_id: str, name: str) -> bool:
         return self.bundles.delete_image(tab_id, name)
 
+    # ── 写文件忙/重试 ──
+    def write_busy(self) -> Dict[str, Any]:
+        """服务端此刻在写文件吗？返回的状态直接给客户端/运维看。"""
+        got = self.write_gate.status()
+        got["retry_after"] = self.write_retry_after
+        return got
+
+    def enqueue_retry(self, kind: str, **fields) -> Dict[str, Any]:
+        """把一次「服务端忙」的推送排进本机重试队列。"""
+        return self.retries.add(kind, **fields)
+
+    def process_retries(self, limit: int = 10) -> Dict[str, Any]:
+        """推到期队列：bundle 重读本地 zip，image 重读本地图；忙则按服务端时间再排。
+
+        ``kind`` 只处理 ``bundle`` / ``image`` 两种；数据（事实行）不吃 429，
+        不会进这个队列。
+        """
+        if not self.client:
+            return {"ok": False, "skipped": "no upstream", "due": 0,
+                    "done": 0, "rescheduled": 0, "dead": 0}
+        due = self.retries.due()[:max(1, int(limit))]
+        out = {"ok": True, "due": len(due), "done": 0, "rescheduled": 0,
+               "dead": 0, "details": []}
+        for doc in due:
+            rid, kind = doc.get("id"), str(doc.get("kind") or "")
+            tab = str(doc.get("tab") or "")
+            path = str(doc.get("file") or "")
+            data = read_file(path)
+            if not data:
+                self.retries.give_up(rid, "本地文件不存在：%s" % path)
+                out["dead"] += 1
+                out["details"].append({"id": rid, "kind": kind,
+                                       "status": "dead", "error": "missing file"})
+                continue
+            if kind == "bundle":
+                got = self.client.push_bundle_sync(
+                    tab, data, entry=str(doc.get("entry") or "index.html"),
+                    title=str(doc.get("title") or ""))
+            elif kind == "image":
+                got = self.client.push_image_sync(
+                    tab, str(doc.get("name") or ""), data,
+                    title=str(doc.get("title") or ""))
+            else:
+                self.retries.give_up(rid, "未知类型：%s" % kind)
+                out["dead"] += 1
+                continue
+            if got.get("ok"):
+                self.retries.done(rid)
+                out["done"] += 1
+                out["details"].append({"id": rid, "kind": kind, "status": "done"})
+            else:
+                wait = got.get("retry_after") if got.get("busy") else None
+                self.retries.reschedule(rid, wait,
+                                        str(got.get("error") or "upload failed"))
+                out["rescheduled"] += 1
+                out["details"].append({"id": rid, "kind": kind,
+                                       "status": "pending",
+                                       "busy": bool(got.get("busy"))})
+        out["ok"] = out["dead"] == 0
+        out["stats"] = self.retries.stats()
+        return out
+
     # ── 图片保留期：服务端到期自动删 ──
     def purge_images(self, days=None) -> Dict[str, Any]:
         """立刻清理超过保留期的图片；``days`` 只用于临时覆盖默认值。"""
@@ -271,6 +341,7 @@ class AsyncDashboard:
                     "failed": 0, "skipped_count": 0}
         pushed = failed = unchanged = 0
         results = []
+        busy, retry_after = False, 0
         for doc in self.bundles.images(server_id=self.server_id):
             tab, name = doc.get("tab"), doc.get("name")
             sha = str(doc.get("sha256") or "")
@@ -291,11 +362,16 @@ class AsyncDashboard:
                 pushed += 1
             else:
                 failed += 1
+                if got.get("busy"):            # 服务端在写别的文件：等它给的时间
+                    busy = True
+                    retry_after = max(int(retry_after or 0),
+                                      int(got.get("retry_after") or 0))
             results.append({"tab": tab, "name": name, "ok": ok,
                             "error": "" if ok else str(got.get("error")
                                                        or got.get("detail") or "")[:200]})
         return {"ok": failed == 0, "pushed": pushed, "failed": failed,
-                "skipped_count": unchanged, "results": results}
+                "skipped_count": unchanged, "results": results,
+                "busy": busy, "retry_after": retry_after}
 
     # ── 写消息 ──
     def write_message(self, message: Message) -> Dict[str, Any]:
@@ -702,23 +778,33 @@ class AsyncDashboard:
 
     def sync_worker(self, interval: float = 60.0, once: bool = False,
                     date: str = "") -> Dict[str, Any]:
-        """常驻补同步：一轮一轮扫 pending/failed，直到都 synced。
+        """常驻补同步：每轮先推到期重试队列，再补图片/账本。
 
         失败不放弃：当天还没成功过的任务会按退避尽快重试（可能正忙、可能超时），
-        成功次数用满 ``sync_policy.daily_limit`` 之后才停手。
+        成功次数用满 ``sync_policy.daily_limit`` 之后才停手。服务端回 429（正在写
+        文件）时，按它给的 ``retry_after`` 退，不硬撞。
         """
         while True:
-            # 图片不走事实行账本：每轮先补推本机产出的图片（同一 sha 自动跳过）
+            # 1) 到期的重试队列（服务端忙时排进来的 bundle / 图片）
+            retries = self.process_retries()
+            # 2) 图片不走事实行账本：每轮补推本机产出的图片（同一 sha 自动跳过）
             images = self.sync_images_once()
             got = dict(self.sync_pending(date=date, force=False))
             got["images"] = images
+            got["retries"] = retries
             if once:
                 return got
             # 还有失败的就按退避快重试；全推成功了就按 interval 慢轮询
             failed = int(got.get("failed") or 0) + int(images.get("failed") or 0)
             wait = self.sync_policy.delay(failed) if failed else float(interval)
+            wait = max(1.0, min(float(interval), wait))
+            if images.get("busy"):
+                wait = max(wait, float(images.get("retry_after") or 60))
+            elif self.retries.stats().get("pending"):
+                soon = self.retries.next_wait()
+                wait = min(wait, soon) if soon else wait
             try:
-                time.sleep(max(1.0, min(float(interval), wait)))
+                time.sleep(max(1.0, wait))
             except KeyboardInterrupt:
                 return got
 
