@@ -24,6 +24,7 @@ PANEL_KINDS = (
     "image",     # 图片（source 为 URL 或本地路径）
     "legend",    # 图例（content 为 JSON 列表）
     "template",  # 模板样例（content 为模板，sample 为样例）
+    "htmlzip",   # HTML 压缩包：source 指向 /files/bundles/<tab>/<entry>
 )
 
 VISIBILITIES = ("public", "private")

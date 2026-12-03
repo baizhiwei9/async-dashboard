@@ -144,6 +144,17 @@ def main(argv=None) -> int:
     sp.add_argument("--key-machine", dest="key_machine", default="")
     sp.add_argument("--new-client-id", dest="new_client_id", default="")
 
+    sp = sub.add_parser("bundle", help="HTML 压缩包：tab 是 key，zip 是 value")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "list", "info", "download"])
+    sp.add_argument("--url", default="", help="服务端地址（默认 ASYNC_DASHBOARD_URL）")
+    sp.add_argument("--tab", default="", help="tab 页 id（压缩包的 key）")
+    sp.add_argument("--file", default="", help="push 时为 zip 路径，download 时为保存路径")
+    sp.add_argument("--entry", default="index.html", help="入口页（默认 index.html）")
+    sp.add_argument("--bundle-title", dest="bundle_title", default="",
+                    help="面板标题（默认用 tab 名）")
+
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
     sp.add_argument("--token", default="")
@@ -158,6 +169,46 @@ def main(argv=None) -> int:
     if not args.cmd:
         p.print_help()
         return 2
+
+    if args.cmd == "bundle":
+        url = args.url or os.environ.get("ASYNC_DASHBOARD_URL") or ""
+        if not url:
+            print("bundle 需要 --url（或 ASYNC_DASHBOARD_URL）", file=sys.stderr)
+            return 2
+        client = DashboardClient(url, args.token or os.environ.get("ASYNC_DASHBOARD_TOKEN", ""),
+                                 timeout=30.0, server_id=args.server_id or "",
+                                 client_id=args.client_id or "",
+                                 client_secret=args.client_secret or "")
+        act = args.action or "push"
+        if act == "push":
+            if not args.tab or not args.file:
+                print("push 需要 --tab 与 --file", file=sys.stderr)
+                return 2
+            with open(os.path.expanduser(args.file), "rb") as f:
+                got = client.push_bundle_sync(args.tab, f.read(),
+                                              entry=args.entry,
+                                              title=args.bundle_title)
+        elif act == "list":
+            got = client._request("GET", "/api/v1/bundles", None, None)
+        elif act == "info":
+            got = client._request("GET", "/api/v1/bundles/%s" % args.tab, None, None)
+        else:
+            import urllib.request
+            if not args.tab or not args.file:
+                print("download 需要 --tab 与 --file", file=sys.stderr)
+                return 2
+            req = urllib.request.Request(
+                url.rstrip("/") + "/api/v1/bundles/%s/download" % args.tab,
+                headers=client._headers())
+            try:
+                with urllib.request.urlopen(req, timeout=30.0) as r, \
+                        open(os.path.expanduser(args.file), "wb") as f:
+                    f.write(r.read())
+                got = {"ok": True, "saved": args.file}
+            except Exception as e:                            # noqa: BLE001
+                got = {"ok": False, "error": str(e)[:200]}
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
 
     if args.cmd == "push":
         with open(os.path.expanduser(args.file), encoding="utf-8") as f:

@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import mimetypes
@@ -40,6 +41,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
+from .bundles import BundleError
 from .http import Request, Response
 from .model import Label, Message, Panel, facts_from_pr237_payload
 
@@ -139,6 +141,8 @@ class DashboardAPI:
                 return Response.error("需要口令：先 POST /login 拿 Cookie", 401)
         if path in ("/", "/dashboard", "/index.html"):
             return await self._render(req)
+        if path.startswith("/files/bundles/"):
+            return await self._bundle_file(req)
         if path.startswith("/files/"):
             return await self._file(req)
         if path in ("/api", "/api/v1"):
@@ -154,6 +158,8 @@ class DashboardAPI:
             return await self._clients(req)
         if path.startswith("/api/v1/machines") or path.startswith("/api/machines"):
             return await self._machines(req)
+        if path.startswith("/api/v1/bundles") or path.startswith("/api/bundles"):
+            return await self._bundles(req)
         if not self._read_ok(req):
             return Response.error("密钥/token 不对", 401)
 
@@ -272,6 +278,95 @@ class DashboardAPI:
         rev = await asyncio.to_thread(self.store.wait, since, timeout)
         return Response.json({"revision": rev, "changed": rev > since,
                               "role": self.role, "server": self.server_id})
+
+    async def _bundles(self, req: Request) -> Response:
+        """HTML 压缩包：**tab 是 key，zip 是 value**。
+
+        POST   /api/v1/bundles/<tab>          body=zip 原始字节（或 JSON {"zip_b64":...}）
+        GET    /api/v1/bundles                列表
+        GET    /api/v1/bundles/<tab>          元信息
+        GET    /api/v1/bundles/<tab>/download 下载 zip
+        DELETE /api/v1/bundles/<tab>          删除
+        """
+        parts = _split(req.path)
+        rest = parts[3:] if len(parts) > 3 else []
+        tab = rest[0] if rest else ""
+        action = rest[1] if len(rest) > 1 else ""
+        if req.method == "GET":
+            if not self._read_ok(req):
+                return Response.error("密钥/token 不对", 401)
+            if not tab:
+                got = await asyncio.to_thread(self.dash.bundles.browse)
+                return Response.json({"ok": True, "bundles": got, "count": len(got)})
+            if action == "download":
+                data = await asyncio.to_thread(self.dash.bundles.data, tab)
+                if not data:
+                    return Response.error("没有这个压缩包", 404)
+                return Response(status=200, body=data,
+                                headers={"Content-Type": "application/zip",
+                                         "Content-Disposition":
+                                             'attachment; filename="%s.zip"' % tab,
+                                         "Cache-Control": "no-cache"})
+            info = await asyncio.to_thread(self.dash.bundles.info, tab)
+            if not info:
+                return Response.error("没有这个压缩包", 404)
+            return Response.json({"ok": True, "bundle": info})
+        if not self._write_ok(req):
+            return Response.error("写接口需要 token（X-Dashboard-Token）", 401)
+        if not tab:
+            return Response.error("缺少 tab", 400)
+        if req.method == "DELETE":
+            ok = await asyncio.to_thread(self.dash.bundles.delete, tab)
+            return Response.json({"ok": True, "deleted": ok})
+        if req.method != "POST":
+            return Response.error("只支持 GET/POST/DELETE", 405)
+        entry = req.query.get("entry") or "index.html"
+        title = req.query.get("title") or ""
+        raw = req.body or b""
+        if "json" in (req.header("content-type") or "").lower():
+            payload = req.json() if isinstance(req.json(), dict) else {}
+            entry = str(payload.get("entry") or entry)
+            title = str(payload.get("title") or title)
+            # value 不一定是压缩包：zip 的 base64、HTML 的 base64、HTML 原文/转义都收，
+            # 具体解码交给 BundleStore（zip 魔数 / base64 / html.unescape 自动识别）
+            for key in ("zip_b64", "content_b64", "html_b64", "html", "content", "value"):
+                if payload.get(key):
+                    raw = payload.get(key)
+                    break
+        try:
+            info = await asyncio.to_thread(self.dash.put_bundle, tab, raw,
+                                           entry=entry, title=title)
+        except BundleError as e:
+            return Response.error(str(e), 400)
+        return Response.json({"ok": True, "bundle": info,
+                              "page": "/files/bundles/%s/%s" % (info["tab"],
+                                                                info["entry"])})
+
+    async def _bundle_file(self, req: Request) -> Response:
+        """解包后的静态文件：/files/bundles/<tab>/<path>。"""
+        rel = req.path[len("/files/bundles/"):].lstrip("/")
+        if "/" not in rel:
+            return Response.error("需要 /files/bundles/<tab>/<文件>", 400)
+        tab, sub = rel.split("/", 1)
+        full, err = await asyncio.to_thread(self.dash.bundle_file, tab, sub)
+        if err:
+            return Response.error(err, 404 if "不存在" in err else 400)
+        ext = os.path.splitext(full)[1].lower()
+        allow = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
+                 ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
+                 ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
+        if ext not in allow:
+            return Response.error("不支持的文件类型", 403)
+        try:
+            if os.path.getsize(full) > 50 * 1024 * 1024:
+                return Response.error("文件太大", 413)
+            with open(full, "rb") as f:
+                body = f.read()
+        except OSError:
+            return Response.error("读不了文件", 500)
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        return Response(status=200, body=body,
+                        headers={"Content-Type": ctype, "Cache-Control": "no-cache"})
 
     async def _file(self, req: Request) -> Response:
         """只读静态产物：限于子类配置的 files_roots，防止读到仓库里的密钥。"""

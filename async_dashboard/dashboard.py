@@ -26,6 +26,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from .auth import KeyStore
+from .bundles import BundleStore
 from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
@@ -58,7 +59,7 @@ class AsyncDashboard:
                  sync_timeout: float = 5.0, files_roots=None,
                  sync_targets=None, max_sync_attempts: int = 5,
                  machine: str = "", client_id: str = "", client_secret: str = "",
-                 password: str = "", sync_policy=None):
+                 password: str = "", sync_policy=None, bundle_root: str = ""):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -88,6 +89,7 @@ class AsyncDashboard:
             targets = SyncTarget.parse(targets)
         self.sync_targets = list(targets)
         self.keys = KeyStore(self.storage)
+        self.bundles = BundleStore(self.storage, bundle_root)
         self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
@@ -153,6 +155,32 @@ class AsyncDashboard:
     def add_panel(self, tab_id: str, *, id: str, kind: str = "html", **kw) -> Panel:
         kw.setdefault("server_id", self.server_id)
         return self.register_panel(Panel(id=id, label_id=tab_id, kind=kind, **kw))
+
+    # ── HTML 压缩包：tab 是 key，zip 是 value ──
+    def put_bundle(self, tab_id: str, data: bytes, *, entry: str = "index.html",
+                   title: str = "", height: str = "720px") -> Dict[str, Any]:
+        """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
+
+        同一个 tab 反复上传就是**覆盖**（报告每天更新，只留最新一版）。
+        """
+        info = self.bundles.put(tab_id, data, entry=entry, machine=self.machine)
+        old = self.storage.get(self.NS_LABEL, tab_id) or {}
+        if not old:
+            self.register_label(Label(id=tab_id, title=title or tab_id,
+                                      server_id=""))   # 全局标签：各机器都能看到
+        self.register_panel(Panel(
+            id="bundle__%s" % info["tab"], label_id=info["tab"],
+            title=title or old.get("title") or info["tab"],
+            kind="htmlzip",
+            source="/files/bundles/%s/%s" % (info["tab"], info["entry"]),
+            height=height, order=5,
+            meta={"bundle": info["tab"], "entry": info["entry"],
+                  "size": info.get("size"), "files": info.get("files")}))
+        return info
+
+    def bundle_file(self, tab_id: str, rel: str):
+        """解包后的静态文件 (绝对路径, 错误)；路径穿越在 BundleStore 里拒绝。"""
+        return self.bundles.file(tab_id, rel)
 
     # ── 写消息 ──
     def write_message(self, message: Message) -> Dict[str, Any]:

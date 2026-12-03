@@ -293,7 +293,8 @@ def render_panel(panel: Dict[str, Any]) -> str:
         body = _md(content)
         if not content.strip():
             sample_html = need_sample("还没有窗口内容")
-    elif kind == "iframe":
+    elif kind in ("iframe", "htmlzip"):
+        # htmlzip：source 指向 /files/bundles/<tab>/<entry>，和 iframe 走同一条渲染
         if source:
             style = []
             if height:

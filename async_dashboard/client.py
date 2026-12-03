@@ -75,6 +75,29 @@ class DashboardClient:
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
+    def _request_raw(self, path: str, data: bytes,
+                     content_type: str = "application/zip") -> Dict[str, Any]:
+        """二进制 POST（上传压缩包用），错误语义与 ``_request`` 一致。"""
+        req = urllib.request.Request(self.base + path, data=data, method="POST",
+                                     headers={**self._headers(),
+                                              "Content-Type": content_type})
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 15.0)) as r:
+                raw = r.read().decode("utf-8", "replace")
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return {"ok": True, "raw": raw[:500]}
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")
+            except Exception:                                     # noqa: BLE001
+                pass
+            return {"ok": False, "error": "HTTP %s" % e.code, "detail": detail[:300]}
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
     # ── 异步接口 ──
     async def get(self, path: str, **params) -> Dict[str, Any]:
         return await asyncio.to_thread(self._request, "GET", path, params, None)
@@ -144,3 +167,19 @@ class DashboardClient:
         if not self.base:
             return {"ok": False, "skipped": "no url"}
         return self._request("GET", "/api/v1/state", None, None)
+
+    # ── HTML 压缩包：tab 是 key，zip 是 value ──
+    def push_bundle_sync(self, tab: str, data: bytes, *, entry: str = "index.html",
+                         title: str = "") -> Dict[str, Any]:
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        query = urllib.parse.urlencode({"entry": entry or "index.html",
+                                        "title": title or ""})
+        path = "/api/v1/bundles/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
+                                          query)
+        return self._request_raw(path, bytes(data or b""))
+
+    async def push_bundle(self, tab: str, data: bytes, *, entry: str = "index.html",
+                          title: str = "") -> Dict[str, Any]:
+        return await asyncio.to_thread(self.push_bundle_sync, tab, data,
+                                       entry=entry, title=title)

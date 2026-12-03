@@ -300,3 +300,38 @@ dash.serve()
 | 探活 | `GET /api/v1/health` 始终放行 |
 
 Cookie 里放的是 `hmac_sha256(password, ts)`，不存明文、不落库。
+
+## HTML 报告包（bundle）
+
+任务报告常常是「一个 HTML + 一堆图片」，不是几行数据。约定 **tab 是 key、内容是 value**，
+value 不一定是压缩包，三种形态都收（自动识别，不用调用方声明）：
+
+| value 形态 | 怎么传 | 适合 |
+|---|---|---|
+| zip 字节 | `Content-Type: application/zip`，body 直接是 zip | 多文件，最省事 |
+| base64（转义） | JSON `{"zip_b64": "..."}` 或 `{"content_b64": "..."}` | 只能走 JSON 的通道 |
+| 单个 HTML | JSON `{"html": "<html>…"}`、`{"content": "…"}`，或 base64 | 一份 HTML，没图片 |
+
+已经 HTML 转义过的 `&lt;html&gt;` 会按原意反转义回去；既不是 zip 也不像 HTML 的内容直接 400。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/bundles/<tab>` | 上传（同 tab 覆盖，只留最新一版） |
+| GET | `/api/v1/bundles` | 全部 bundle 的元信息（大小/入口/文件数/sha256） |
+| GET | `/api/v1/bundles/<tab>` | 单个元信息 |
+| GET | `/api/v1/bundles/<tab>/download` | 下载原始 value |
+| GET | `/files/bundles/<tab>/<path>` | 解包后的静态文件（页面 iframe 用） |
+| DELETE | `/api/v1/bundles/<tab>` | 删掉 |
+
+上传后自动注册一个 `htmlzip` 面板，`source=/files/bundles/<tab>/<entry>`，页面直接 iframe 打开：
+
+```bash
+python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
+    --file out/report.zip --bundle-title 股票报告
+python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
+    --file out/report.html          # 单文件也行，是不是 zip 自动判
+python -m async_dashboard bundle list --url http://nas:8790
+```
+
+安全边界：拒绝 `..`/绝对路径、非白名单扩展名、压缩包 >16MB、文件数 >500、解压后 >64MB、
+没有入口页；`/files/bundles/` 也走同一套路径校验。
