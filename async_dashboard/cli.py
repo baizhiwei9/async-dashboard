@@ -132,7 +132,6 @@ def main(argv=None) -> int:
     add_common(sp)
     sp.add_argument("--date", default="")
     sp.add_argument("--domain", default="")
-    sp.add_argument("--machine", default="")
 
     sp = sub.add_parser("machines", help="列出机器名（只管理，不渲染）")
     add_common(sp)
@@ -142,8 +141,8 @@ def main(argv=None) -> int:
     add_common(sp)
     sp.add_argument("action", choices=["create", "list", "revoke"])
     sp.add_argument("--name", default="")
-    sp.add_argument("--machine", dest="key_machine", default="")
-    sp.add_argument("--client-id", dest="new_client_id", default="")
+    sp.add_argument("--key-machine", dest="key_machine", default="")
+    sp.add_argument("--new-client-id", dest="new_client_id", default="")
 
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
