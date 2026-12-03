@@ -77,6 +77,8 @@ border-bottom:1px solid var(--line)}
 article.panel>header h3{margin:0;font-size:14px;font-weight:600}
 .kind{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;
 padding:1px 7px}
+.src{font-size:11px;color:var(--warn);border:1px solid rgba(224,163,58,.45);
+border-radius:999px;padding:1px 8px;font-weight:400;white-space:nowrap}
 .panel-body{padding:14px}
 .panel-body iframe{width:100%;border:0;border-radius:6px;background:#fff}
 .panel-body img{max-width:100%;border-radius:6px;display:block}
@@ -328,7 +330,29 @@ def _render_xml(content: str, panel: Dict[str, Any]) -> str:
     return "".join(out)
 
 
-def render_panel(panel: Dict[str, Any]) -> str:
+def _src_badge(machine: Any, local: str) -> str:
+    """网页来自别的机器时标 ``src: 机器名``；本机页面不加这个徽标。"""
+    name = str(machine or "").strip()
+    if not name:
+        return ""
+    if local and name == local:
+        return ""
+    return ('<span class="src" title="网页来源机器">src: %s</span>'
+            % esc(name))
+
+
+def _foreign_panel_src(panel: Dict[str, Any], local: str,
+                       tab_machine: str) -> str:
+    """tab 自己已经标了来源就不用重复；只有窗口来源又不一样时才标。"""
+    name = str(panel.get("machine") or "").strip()
+    if not name or name == tab_machine:
+        return ""
+    if local and name == local:
+        return ""
+    return name
+
+
+def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
     kind = str(panel.get("kind") or "html")
     title = str(panel.get("title") or panel.get("id") or "")
     source = str(panel.get("source") or "")
@@ -396,12 +420,14 @@ def render_panel(panel: Dict[str, Any]) -> str:
     else:
         body = '<pre class="raw">%s</pre>' % esc(content)
 
+    src_html = ('<span class="src" title="网页来源机器">src: %s</span>'
+                % esc(src)) if src else ""
     return """
 <article class="panel kind-%s" id="panel-%s">
-  <header><h3>%s</h3><span class="kind">%s</span></header>
+  <header><h3>%s</h3>%s<span class="kind">%s</span></header>
   <div class="panel-body">%s%s</div>
 </article>""" % (esc(kind), esc(panel.get("id")), esc(title or panel.get("id")),
-                 esc(kind), sample_html, body)
+                 src_html, esc(kind), sample_html, body)
 
 
 def _is_window(panel: Dict[str, Any]) -> bool:
@@ -460,6 +486,9 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
         for i, tab in enumerate(items):
             tid = tab.get("id") or ""
             panels = tab.get("panels") or []
+            tab_machine = str(group.get("machine") or local)
+            tab_src = _src_badge(tab_machine, local)
+            tab_src_html = (" " + tab_src) if tab_src else ""
             label_template = ((tab.get("meta") or {}).get("template") or "")
             # 每个机器组里第一个 tab 默认高亮；初始只有第一组的 section 可见
             btns.append('<button data-tab="%s" class="%s">%s<span class="count">%d</span></button>'
@@ -481,19 +510,22 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
                                    % (esc(pid), sactive.strip(),
                                       esc(p.get("title") or pid)))
                     subs.append('<div class="subpanel%s" data-sub="%s">%s</div>'
-                                % (sactive, esc(pid), render_panel(p)))
+                                % (sactive, esc(pid),
+                                   render_panel(p, src=_foreign_panel_src(
+                                       p, local, tab_machine))))
                 blocks.append('<nav class="subtabs">%s</nav>%s'
                               % ("".join(subbtns), "".join(subs)))
             else:
                 for p in panels:
-                    blocks.append(render_panel(p))
+                    blocks.append(render_panel(p, src=_foreign_panel_src(
+                        p, local, tab_machine)))
             sections.append("""
 <section class="tab%s" data-tab="%s" data-machine="%s">
-  <h2>%s</h2>
+  <h2>%s%s</h2>
   <div class="tab-note">%d 个窗口</div>
   %s
 </section>""" % (active, esc(tid), esc(gid), esc(tab.get("title") or tid),
-                 len(panels), "".join(blocks)))
+                 tab_src_html, len(panels), "".join(blocks)))
         tabbars.append('<nav class="tabs tabbar" data-machine="%s">%s</nav>'
                        % (esc(gid), "".join(btns)))
 

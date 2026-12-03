@@ -120,7 +120,10 @@ def test_machines_api_and_not_rendered():
             names = {m["machine"] for m in got["machines"]}
             assert "nas-m" in names
             html = main.render("all")
-            assert "nas-m" not in html and "main-m" not in html
+            # 机器名只作为「src: 机器名」来源标记展示，不写进 DOM 属性
+            assert 'data-machine="nas-m"' not in html
+            assert 'data-machine="main-m"' not in html
+            assert "src: nas-m" in html and "src: main-m" not in html
         finally:
             await srv.close()
     asyncio.run(run())

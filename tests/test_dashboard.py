@@ -7,9 +7,10 @@ from async_dashboard import AsyncDashboard, Label, Message, Panel
 from async_dashboard.storage import MemoryBackend
 
 
-def make_dash(role="main", server_id="main", upstream="", token=""):
+def make_dash(role="main", server_id="main", upstream="", token="", machine=""):
     return AsyncDashboard(MemoryBackend(), role=role, server_id=server_id,
-                          upstream=upstream, token=token, title="测试看板")
+                          upstream=upstream, token=token, machine=machine,
+                          title="测试看板")
 
 
 def test_message_replace_append_upsert():
@@ -107,6 +108,64 @@ def test_sync_bundle_and_ingest():
     assert counts["facts"] == 1
     assert main.tab("nas_tab") is not None
     assert main.facts(server="nas")
+
+
+def test_sync_bundle_includes_global_labels_and_machine():
+    """put_bundle/register_label 建的是全局标签（server_id 为空），同步时不能漏。"""
+    d = make_dash(role="distributed", server_id="nas", machine="nas-box")
+    d.register_label(Label(id="p_sec", title="板块"))
+    bundle = d.sync_bundle()
+    assert bundle["server"]["machine"] == "nas-box"
+    assert [x["id"] for x in bundle["labels"]] == ["p_sec"]
+
+
+def test_ingest_sync_marks_remote_machine_for_page_badges():
+    main = make_dash(machine="host-box")
+    dist = make_dash(role="distributed", server_id="nas", machine="nas-box")
+    dist.write_message(Message(tab_id="nas_tab", tab_title="NAS", server_id="nas",
+                               panels=[Panel(id="p", label_id="nas_tab",
+                                             kind="html", content="hi")]))
+    main.ingest_sync(dist.sync_bundle(), "nas")
+    assert main.tab("nas_tab")["machine"] == "nas-box"
+    assert main.panels_of("nas_tab")[0]["machine"] == "nas-box"
+    # 主站渲染给自己看时，外地网页要标来源机器
+    assert "src: nas-box" in main.render("all")
+
+
+def test_ingest_sync_old_payload_falls_back_to_server_id():
+    main = make_dash(machine="host-box")
+    dist = make_dash(role="distributed", server_id="nas", machine="nas-box")
+    dist.register_label(Label(id="p_sec", title="板块"))
+    bundle = dist.sync_bundle()
+    # 模拟旧客户端：整包里没有来源机器名
+    bundle["server"].pop("machine")
+    for row in bundle["labels"]:
+        row.pop("machine", None)
+    main.ingest_sync(bundle, "nas")
+    assert main.tab("p_sec")["machine"] == "nas"
+
+
+class _PageClient:
+    def __init__(self):
+        self.bundles = []
+
+    def sync_bundle_sync(self, bundle):
+        self.bundles.append(bundle)
+        return {"ok": True}
+
+
+def test_sync_pages_once_skips_unchanged_structure():
+    d = make_dash(role="distributed", server_id="nas", machine="nas-box")
+    d.register_label(Label(id="p_sec", title="板块"))
+    fake = _PageClient()
+    d.client = fake
+    first = d.sync_pages_once()
+    assert first["ok"] and first["labels"] == 1 and len(fake.bundles) == 1
+    again = d.sync_pages_once()
+    assert again["skipped"] == "unchanged" and len(fake.bundles) == 1
+    d.register_label(Label(id="p_more", title="更多"))
+    third = d.sync_pages_once()
+    assert third["ok"] and len(fake.bundles) == 2
 
 
 def test_touch_server():

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import socket
 import threading
@@ -843,21 +844,79 @@ class AsyncDashboard:
         return rows[-int(limit):] if limit else rows
 
     # ── 同步 ──
+    def _is_local_doc(self, doc: Dict[str, Any]) -> bool:
+        """本机自己的文档：server_id 为空（全局标签）或本机，且 machine 为空或本机。
+
+        ``put_bundle``/``register_label`` 建的大多是全局标签（``server_id=""``），
+        只按 ``server_id == self.server_id`` 过滤会把它们漏掉，客户端在主站上就
+        只剩窗口没有标签。外部机器同步进来的文档 server_id 已改成来源机器，
+        不会被本机再转推出去。
+        """
+        sid = str(doc.get("server_id") or "")
+        if sid not in ("", self.server_id):
+            return False
+        machine = str(doc.get("machine") or "")
+        return machine in ("", self.machine)
+
     def sync_bundle(self) -> Dict[str, Any]:
         labels = [d for d in self.storage.list(self.NS_LABEL)
-                  if str(d.get("server_id") or "") == self.server_id]
+                  if self._is_local_doc(d)]
         panels = [d for d in self.storage.list(self.NS_PANEL)
-                  if str(d.get("server_id") or "") == self.server_id]
+                  if self._is_local_doc(d)]
         facts = [d for d in self.storage.list(self.NS_FACT)
-                 if str(d.get("server_id") or "") == self.server_id]
+                 if self._is_local_doc(d)]
         return {
-            "server": {"id": self.server_id, "role": self.role, "title": self.title,
+            "server": {"id": self.server_id, "role": self.role,
+                       "machine": self.machine, "title": self.title,
                        "url": self.upstream},
             "labels": labels,
             "panels": panels,
             "facts": facts[-5000:],
             "sent_at": now_iso(),
         }
+
+    def _pages_digest(self, bundle: Dict[str, Any]) -> str:
+        """页面结构的指纹：collect 每次都会刷新 updated_at，比较时必须排除它，
+        否则每轮都会把一模一样的标签/窗口重推一遍。"""
+        def slim(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            out = []
+            for d in rows:
+                row = {k: v for k, v in d.items() if k != "updated_at"}
+                out.append(row)
+            out.sort(key=lambda d: str(d.get("id") or ""))
+            return out
+        raw = {"labels": slim(bundle.get("labels") or []),
+               "panels": slim(bundle.get("panels") or [])}
+        return hashlib.sha1(json.dumps(raw, sort_keys=True, ensure_ascii=False,
+                                       default=str).encode("utf-8")).hexdigest()
+
+    def sync_pages_once(self, *, force: bool = False) -> Dict[str, Any]:
+        """把标签/窗口（页面结构）推给主 Server；结构和内容都没变就跳过。
+
+        ``sync_bundles_once`` 只推 zip 文件，主站收不到新标签/窗口；客户端
+        定时跑 ``sync_worker`` 时必须补这一步，页面才会真的出现在主站上。
+        """
+        if not self.client:
+            return {"ok": False, "skipped": "no upstream", "failed": 0,
+                    "labels": 0, "panels": 0}
+        bundle = self.sync_bundle()
+        digest = self._pages_digest(bundle)
+        if not force and digest == getattr(self, "_pages_synced_digest", ""):
+            return {"ok": True, "skipped": "unchanged", "failed": 0,
+                    "labels": len(bundle["labels"]),
+                    "panels": len(bundle["panels"])}
+        try:
+            got = self.client.sync_bundle_sync(bundle)
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "failed": 1,
+                    "error": "%s: %s" % (type(e).__name__, str(e)[:200]),
+                    "labels": len(bundle["labels"]),
+                    "panels": len(bundle["panels"])}
+        if got.get("ok"):
+            self._pages_synced_digest = digest
+        return {"ok": bool(got.get("ok")), "failed": 0 if got.get("ok") else 1,
+                "labels": len(bundle["labels"]),
+                "panels": len(bundle["panels"]), "resp": got}
 
     def sync_once(self) -> Dict[str, Any]:
         if not self.client:
@@ -867,10 +926,10 @@ class AsyncDashboard:
             # /files/bundles/... 已经能取到，非本机的 tab 页不会裂
             bundles = self.sync_bundles_once()
             images = self.sync_images_once()
-            got = self.client.sync_bundle_sync(self.sync_bundle())
-            return {"ok": bool(got.get("ok")) and bool(images.get("ok"))
-                    and bool(bundles.get("ok")),
-                    "bundles": bundles, "images": images, "resp": got}
+            pages = self.sync_pages_once(force=True)
+            return {"ok": bool(images.get("ok")) and bool(bundles.get("ok"))
+                    and bool(pages.get("ok")),
+                    "bundles": bundles, "images": images, "pages": pages}
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
@@ -1043,8 +1102,9 @@ class AsyncDashboard:
 
             1. 到期重试队列（同批里 bundle 排在 image 前面）
             2. 网页包（zip / 单 HTML / Blob）—— 页面能打开靠它
-            3. 事实行账本（数据）
-            4. 图片 —— 默认放到最后；这一轮页面或数据还有失败就先不推图片，
+            3. 标签/窗口结构 —— 新任务页没有这一步就只传到文件、主站看不到入口
+            4. 事实行账本（数据）
+            5. 图片 —— 默认放到最后；这一轮页面或数据还有失败就先不推图片，
                下一轮再补（``images_after_pages=False`` 取消这个让路）
 
         失败不放弃：当天还没成功过的任务会按退避尽快重试（可能正忙、可能超时），
@@ -1056,10 +1116,14 @@ class AsyncDashboard:
             retries = self.process_retries()
             # 2) 网页包先上：不打账本，每轮补推本机产出（同一 sha 自动跳过）
             bundles = self.sync_bundles_once()
-            # 3) 数据随后：事实行按账本补推
+            # 3) 页面结构：标签/窗口有变化才推，主站才能看到新任务的入口
+            pages = self.sync_pages_once()
+            # 4) 数据随后：事实行按账本补推
             got = dict(self.sync_pending(date=date, force=False))
-            # 4) 图片最后：页面/数据没推完时这一轮先不推图
-            pages_left = int(bundles.get("failed") or 0) + int(got.get("failed") or 0)
+            # 5) 图片最后：页面/数据没推完时这一轮先不推图
+            pages_left = (int(bundles.get("failed") or 0)
+                          + int(pages.get("failed") or 0)
+                          + int(got.get("failed") or 0))
             if not images:
                 images_got = {"ok": True, "skipped": "images_off", "pushed": 0,
                               "failed": 0, "skipped_count": 0, "results": []}
@@ -1069,9 +1133,10 @@ class AsyncDashboard:
             else:
                 images_got = self.sync_images_once()
             got["bundles"] = bundles
+            got["pages"] = pages
             got["images"] = images_got
             got["retries"] = retries
-            got["order"] = ["retries", "bundles", "data", "images"]
+            got["order"] = ["retries", "bundles", "pages", "data", "images"]
             if once:
                 return got
             # 还有失败的就按退避快重试；全推成功了就按 interval 慢轮询
@@ -1105,6 +1170,9 @@ class AsyncDashboard:
                 continue
             lab = Label(**{k: raw[k] for k in raw if k in Label.__dataclass_fields__})
             lab.server_id = lab.server_id or server
+            # 来源机器名也补上：渲染层靠它标「src: 机器名」。旧客户端没带
+            # machine 时退回 server id，至少能看出是哪台机器推的。
+            lab.machine = lab.machine or machine
             self.register_label(lab)
             counts["labels"] += 1
         for raw in payload.get("panels") or []:
@@ -1112,12 +1180,14 @@ class AsyncDashboard:
                 continue
             p = Panel(**{k: raw[k] for k in raw if k in Panel.__dataclass_fields__})
             p.server_id = p.server_id or server
+            p.machine = p.machine or machine
             self.register_panel(p)
             counts["panels"] += 1
         for raw in payload.get("messages") or []:
             msg = Message.from_dict(raw)
             if msg.tab_id:
                 msg.server_id = msg.server_id or server
+                msg.machine = msg.machine or machine
                 self.write_message(msg)
                 counts["messages"] += 1
         for raw in payload.get("facts") or []:
