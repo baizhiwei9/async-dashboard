@@ -167,6 +167,9 @@ python -m async_dashboard sync-worker --interval 60      # 常驻补推 pending/
 python -m async_dashboard serve --sync-every 60          # 服务内置 worker
 ```
 
+`sync-worker` / `serve --sync-every` 每轮还会先补推本机图片（见「图片直接推送」），
+按 sha256 去重，不需要额外配置。
+
 API：`GET /api/v1/sync?date=&domain=&status=` 查账本，`POST /api/v1/sync/retry`
 强制重推；主 Server 收到 `sync` 后会把对应条目标成 `synced`。
 
@@ -335,3 +338,36 @@ python -m async_dashboard bundle list --url http://nas:8790
 
 安全边界：拒绝 `..`/绝对路径、非白名单扩展名、压缩包 >16MB、文件数 >500、解压后 >64MB、
 没有入口页；`/files/bundles/` 也走同一套路径校验。
+
+## 图片直接推送（image）
+
+**其他 client 端只产图、不产 HTML** 时用这个：不打包、不要求入口页，推上来就是
+`/files/bundles/<tab>/<name>`，并自动注册一个 `image` 窗口。和 bundle 共用一个
+tab 时**按文件名覆盖、不清空**已有 HTML，所以「报告 + 当天新图」可以分开推。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/images/<tab>?name=<文件名>` | body 直接是图片字节（`Content-Type: image/png` 等） |
+| POST | `/api/v1/images/<tab>` | JSON `{"images": [{"name": "a.png", "b64": "..."}], "title": "..."}` |
+| GET | `/api/v1/images[?tab=..]` | 列表（含可直接访问的 `url`） |
+| GET | `/api/v1/images/<tab>` | 某个 tab 下的图片 |
+| DELETE | `/api/v1/images/<tab>/<文件名>` | 删除 |
+
+```bash
+# 单张 / 多张
+python -m async_dashboard image push --url http://nas:8790 --tab sec_stock \
+    --file out/chart.png --image-title 今日走势
+python -m async_dashboard image push --url http://nas:8790 --tab sec_stock \
+    --file out/a.png --file out/b.png
+python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
+```
+
+扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
+
+**分布式节点自动补推**：本机 `put_images()` / `image push` 落库后，跑
+`sync`、`sync-worker` 或 `serve --sync-every N` 时会把本机图片先推到主 Server
+（同一 sha256 不重复推），然后才推 panel —— 主站收到 `source=/files/bundles/...`
+时文件已经在，不会裂图。Python 客户端直接用 `DashboardClient.push_images_sync()`。
+
+> 走 HTTP 时受服务端 `MAX_BODY`（默认 8MB）限制：单张图片走原始字节最省；多张
+> 走 JSON base64 时注意总大小。

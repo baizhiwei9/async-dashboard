@@ -7,6 +7,8 @@
     python -m async_dashboard render --storage file:/var/lib/dash/dash.json -o index.html
     python -m async_dashboard sync   --config dashboard.json
     python -m async_dashboard push   --url http://main:8790 --token x --file payload.json
+    python -m async_dashboard image  push --url http://main:8790 --tab t --file a.png
+    python -m async_dashboard bundle push --url http://main:8790 --tab t --file r.zip
     python -m async_dashboard demo   --out demo.html      # 生成一页演示看板
 
 配置文件（JSON）字段与 ``AsyncDashboard`` 参数一致：
@@ -20,6 +22,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 from typing import Any, Dict
 
 from .client import DashboardClient
@@ -144,6 +147,18 @@ def main(argv=None) -> int:
     sp.add_argument("--key-machine", dest="key_machine", default="")
     sp.add_argument("--new-client-id", dest="new_client_id", default="")
 
+    sp = sub.add_parser("image", help="图片：不打包、不要求 HTML，直接推到 tab")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "list", "delete"])
+    sp.add_argument("--url", default="", help="服务端地址（默认 ASYNC_DASHBOARD_URL）")
+    sp.add_argument("--tab", default="", help="tab 页 id")
+    sp.add_argument("--file", action="append", default=[],
+                    help="push 时图片路径，可重复")
+    sp.add_argument("--name", default="", help="单张时覆盖服务端文件名")
+    sp.add_argument("--image-title", dest="image_title", default="",
+                    help="图片窗口标题（默认用文件名）")
+
     sp = sub.add_parser("bundle", help="HTML 压缩包：tab 是 key，zip 是 value")
     add_common(sp)
     sp.add_argument("action", nargs="?", default="push",
@@ -170,6 +185,41 @@ def main(argv=None) -> int:
         p.print_help()
         return 2
 
+    if args.cmd == "image":
+        url = args.url or os.environ.get("ASYNC_DASHBOARD_URL") or ""
+        if not url:
+            print("image 需要 --url（或 ASYNC_DASHBOARD_URL）", file=sys.stderr)
+            return 2
+        client = DashboardClient(url, args.token or os.environ.get("ASYNC_DASHBOARD_TOKEN", ""),
+                                 timeout=30.0, server_id=args.server_id or "",
+                                 client_id=args.client_id or "",
+                                 client_secret=args.client_secret or "")
+        act = args.action or "push"
+        if act == "push":
+            if not args.tab or not args.file:
+                print("push 需要 --tab 与 --file", file=sys.stderr)
+                return 2
+            files = []
+            for path in args.file:
+                full = os.path.expanduser(path)
+                with open(full, "rb") as f:
+                    data = f.read()
+                files.append((args.name or os.path.basename(full), data))
+            got = client.push_images_sync(args.tab, files, title=args.image_title)
+        elif act == "list":
+            query = ("?tab=%s" % urllib.parse.quote(args.tab)) if args.tab else ""
+            got = client._request("GET", "/api/v1/images%s" % query, None, None)
+        else:
+            if not args.tab or not args.name:
+                print("delete 需要 --tab 与 --name", file=sys.stderr)
+                return 2
+            got = client._request(
+                "DELETE", "/api/v1/images/%s/%s" % (
+                    urllib.parse.quote(args.tab, safe=""),
+                    urllib.parse.quote(args.name, safe="")), None, None)
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
     if args.cmd == "bundle":
         url = args.url or os.environ.get("ASYNC_DASHBOARD_URL") or ""
         if not url:
@@ -193,15 +243,15 @@ def main(argv=None) -> int:
         elif act == "info":
             got = client._request("GET", "/api/v1/bundles/%s" % args.tab, None, None)
         else:
-            import urllib.request
+            from urllib import request as _urlreq
             if not args.tab or not args.file:
                 print("download 需要 --tab 与 --file", file=sys.stderr)
                 return 2
-            req = urllib.request.Request(
+            req = _urlreq.Request(
                 url.rstrip("/") + "/api/v1/bundles/%s/download" % args.tab,
                 headers=client._headers())
             try:
-                with urllib.request.urlopen(req, timeout=30.0) as r, \
+                with _urlreq.urlopen(req, timeout=30.0) as r, \
                         open(os.path.expanduser(args.file), "wb") as f:
                     f.write(r.read())
                 got = {"ok": True, "saved": args.file}
