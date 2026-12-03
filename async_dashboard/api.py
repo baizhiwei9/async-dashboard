@@ -40,6 +40,7 @@ import mimetypes
 import os
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 from .bundles import BundleError
 from .http import Request, Response
@@ -697,7 +698,7 @@ class DashboardAPI:
         ``assets/private/<task_key>/<文件名>``；搬到本看板后目录结构不变，
         这里按 task_key 找到对应已解包的 bundle 图片直接返回。
         """
-        rel = req.path[len("/assets/private/"):].lstrip("/")
+        rel = unquote(req.path[len("/assets/private/"):]).lstrip("/")
         if "/" not in rel:
             return Response.error("需要 /assets/private/<task_key>/<文件>", 400)
         task_key, file_rel = rel.split("/", 1)
@@ -713,7 +714,7 @@ class DashboardAPI:
         ``<tab>/assets/private/<task_key>/<文件>``；正常解析不到就回落到那个
         task_key 的目录里找，老页面不用改路径。
         """
-        rel = req.path[len("/files/bundles/"):].lstrip("/")
+        rel = unquote(req.path[len("/files/bundles/"):]).lstrip("/")
         if "/" not in rel:
             return Response.error("需要 /files/bundles/<tab>/<文件>", 400)
         tab, sub = rel.split("/", 1)
@@ -733,7 +734,7 @@ class DashboardAPI:
 
     async def _file(self, req: Request) -> Response:
         """只读静态产物：限于子类配置的 files_roots，防止读到仓库里的密钥。"""
-        rel = req.path[len("/files/"):].lstrip("/")
+        rel = unquote(req.path[len("/files/"):]).lstrip("/")
         rel = os.path.normpath(rel).lstrip("./")
         if not rel or rel.startswith("..") or os.path.isabs(rel):
             return Response.error("路径不合法", 400)
