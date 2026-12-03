@@ -110,3 +110,39 @@ python -m async_dashboard status                        # 今天同步成功没�
 ```
 
 同步账本落在存储后端，`status` 退出码 0 表示当天全部同步完成。
+
+## 五、图片保留期（服务端自动清理）
+
+别人推上来的图片**最多留一周**，由主 Server 自己清，不靠外部定时任务：
+
+| 项 | 值 |
+|---|---|
+| 默认保留 | **7 天** |
+| 上限 | **7 天**（填 8/30 这类也会被压到 7，不会悄悄留更久） |
+| 关掉自动清理 | 填 `0`（不推荐；只在需要留档时用） |
+| 扫描频率 | 每小时一次，启动后先扫一遍 |
+| 清理范围 | 文件 + `images` 登记行一起删；没有时间戳的旧数据不删 |
+| 生效角色 | `role=main`（主 Server）；分布式节点不清自己的图，删了本地文件没意义 |
+
+配置三选一（优先级从高到低）：
+
+```bash
+python -m async_dashboard serve --role main --image-retention-days 7
+ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS=7          # 环境变量
+```
+```json
+{"center": {"image_retention_days": 7}}
+```
+
+手动立即清理（运维口，需 admin token）：
+
+```bash
+python -m async_dashboard image purge --url https://<中心> --token <token>
+curl -X POST https://<中心>/api/v1/images/purge -H "X-Dashboard-Token: <token>"
+```
+
+返回 `{ok, removed, kept, scanned, failed, days, cutoff, retention_days}`。
+`GET /api/v1/images` 的响应里也带 `retention_days`，页面上看图时能知道这条规则。
+
+> 清理只影响服务端副本：客户端自己的 `out/` 与本地账本不动。图被清掉后如果要在页面上
+> 再看，需要任务重新出图或客户端再 `image push` 一次。
