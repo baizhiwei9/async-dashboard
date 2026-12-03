@@ -134,7 +134,65 @@ GET  /api/v1/drain?server=&since=
 - 幂等键：事实行 `(date, domain, entity, metric)`，重发覆盖；
 - 只推 `quality=ok` 由调用方决定（框架原样接收，不替任务过滤）。
 
-## 六、存储协议
+## 六、同步账本与分布式 Task
+
+### 为什么有账本
+
+看板读库，库由不同 Task 分别写。**写成功 ≠ 已同步到主 Server**。所以每次写入先落
+一条状态，再按状态补推：
+
+```
+pending →（推送成功）→ synced
+   └──（失败/超时）→ failed →（下一轮 worker）→ synced
+```
+
+### 账本字段（命名空间 `sync_state`）
+
+| 字段 | 说明 |
+|---|---|
+| `server` | 哪台机器写的 |
+| `domain` | 哪个任务 |
+| `date` | 哪一天 |
+| `target` | 推到哪儿（`main` 或额外目标名） |
+| `status` | `pending` / `synced` / `failed` / `skipped` |
+| `synced` | **当天这组数据是否已同步到 Server**（布尔） |
+| `rows` | 本次涉及行数 |
+| `attempts` | 已尝试次数 |
+| `last_error` | 最后一次失败原因 |
+| `synced_at` | 成功时间 |
+
+`SqliteBackend` 额外建同名视图，可直接 SQL：
+
+```sql
+SELECT date, domain, synced FROM sync_state WHERE synced = 0;
+```
+
+### 分布式 Task 封装
+
+```python
+with dash.task("clearance_cycle", date="2026-12-03") as t:
+    t.publish({"domain": "clearance_cycle", "rows": rows})  # 本地写 + pending
+    t.sync()                                                # 推主 Server
+    st = t.status()      # {"total":.., "synced":.., "pending":.., "all_synced":..}
+```
+
+- `publish(..., auto_sync=False)`：只写本地 + 记 pending；
+- `sync()`：推本任务当天 pending/failed；
+- `status()`：查当天是否同步；
+- 失败保持 pending/failed，不伪造成功，由 worker 重试。
+
+### 补推与查询
+
+```bash
+python -m async_dashboard status --date 2026-12-03
+python -m async_dashboard sync-worker --interval 60
+python -m async_dashboard serve --sync-every 60
+```
+
+API：`GET /api/v1/sync?date=&domain=&status=`、`POST /api/v1/sync/retry`。
+主 Server 在 `ingest_sync` 收到某节点数据后，会把该节点对应账本标成 `synced`。
+
+## 七、存储协议
 
 ```python
 class StorageBackend:
@@ -149,9 +207,9 @@ class StorageBackend:
 内置：`MemoryBackend`（默认）、`FileBackend`（JSON 快照 + 跨进程锁）、
 `backends.sqlite.SqliteBackend`（可选）。**框架不创建数据库**，用哪种由子类决定。
 
-命名空间约定：`labels` / `panels` / `facts` / `servers`。
+命名空间约定：`labels` / `panels` / `facts` / `servers` / `sync_state`。
 
-## 七、多进程读写锁
+## 八、多进程读写锁
 
 ```python
 from async_dashboard import RWLock
@@ -164,7 +222,7 @@ with lock.write(): ...
 - 写锁独占，写写/读写互斥；
 - 同线程可嵌套；**读内升级写会抛 `RuntimeError`**（避免 `flock` 死锁）。
 
-## 八、范本样
+## 九、范本样
 
 - 标签没有窗口 → 顶部展示范本样（`tab.template` 优先，否则内置样例）；
 - `template` 窗口没有 `data` → 顶部展示 `sample`；
