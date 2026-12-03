@@ -195,11 +195,13 @@ class DashboardClient:
 
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def push_bundle_sync(self, tab: str, data: bytes, *, entry: str = "index.html",
-                         title: str = "") -> Dict[str, Any]:
+                         title: str = "", panel: str = "") -> Dict[str, Any]:
+        """推一个网页包；``panel`` 是嵌在标签页里的窗口 key（K2）。"""
         if not self.base:
             return {"ok": False, "skipped": "no url"}
         query = urllib.parse.urlencode({"entry": entry or "index.html",
-                                        "title": title or ""})
+                                        "title": title or "",
+                                        "panel": panel or ""})
         path = "/api/v1/bundles/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                           query)
         return self._request_raw(path, bytes(data or b""))
@@ -211,25 +213,29 @@ class DashboardClient:
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def push_image_sync(self, tab: str, name: str, data: bytes, *,
-                        title: str = "") -> Dict[str, Any]:
-        """推单张图片：body 为原始字节，文件名走 query。"""
+                        title: str = "", panel: str = "") -> Dict[str, Any]:
+        """推单张图片：body 为原始字节，文件名走 query；``panel`` 是窗口 key（K2）。"""
         if not self.base:
             return {"ok": False, "skipped": "no url"}
         import mimetypes
         ctype = mimetypes.guess_type(str(name))[0] or "application/octet-stream"
         query = urllib.parse.urlencode({"name": str(name or ""),
-                                        "title": str(title or "")})
+                                        "title": str(title or ""),
+                                        "panel": panel or ""})
         path = "/api/v1/images/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                          query)
         return self._request_raw(path, bytes(data or b""), content_type=ctype)
 
     def push_images_sync(self, tab: str, files, *,
-                         title: str = "") -> Dict[str, Any]:
-        """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。"""
+                         title: str = "", panel: str = "") -> Dict[str, Any]:
+        """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。
+
+        ``panel``（K2）只对单张有意义：多张图共用一个窗口 key 会被服务端拒绝。
+        """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         results, pushed, failed, busy, retry_after = [], 0, 0, False, 0
         for name, data in items:
-            got = self.push_image_sync(tab, name, data, title=title)
+            got = self.push_image_sync(tab, name, data, title=title, panel=panel)
             ok = bool(got.get("ok"))
             pushed += int(ok)
             failed += int(not ok)

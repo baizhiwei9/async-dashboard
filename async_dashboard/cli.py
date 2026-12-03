@@ -182,6 +182,8 @@ def main(argv=None) -> int:
     sp.add_argument("--name", default="", help="单张时覆盖服务端文件名")
     sp.add_argument("--image-title", dest="image_title", default="",
                     help="图片窗口标题（默认用文件名）")
+    sp.add_argument("--panel", default="",
+                    help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
 
     sp = sub.add_parser("bundle", help="HTML 压缩包：tab 是 key，zip 是 value")
     add_common(sp)
@@ -193,6 +195,8 @@ def main(argv=None) -> int:
     sp.add_argument("--entry", default="index.html", help="入口页（默认 index.html）")
     sp.add_argument("--bundle-title", dest="bundle_title", default="",
                     help="面板标题（默认用 tab 名）")
+    sp.add_argument("--panel", default="",
+                    help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
 
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
@@ -261,7 +265,8 @@ def main(argv=None) -> int:
                 with open(full, "rb") as f:
                     data = f.read()
                 files.append((args.name or os.path.basename(full), data))
-            got = client.push_images_sync(args.tab, files, title=args.image_title)
+            got = client.push_images_sync(args.tab, files, title=args.image_title,
+                                          panel=args.panel)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 got["retry_ids"] = [
@@ -309,7 +314,8 @@ def main(argv=None) -> int:
             with open(os.path.expanduser(args.file), "rb") as f:
                 got = client.push_bundle_sync(args.tab, f.read(),
                                               entry=args.entry,
-                                              title=args.bundle_title)
+                                              title=args.bundle_title,
+                                              panel=args.panel)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 rid = dash.enqueue_retry("bundle", tab=args.tab,
