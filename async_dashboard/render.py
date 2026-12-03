@@ -415,19 +415,40 @@ def _foreign_panel_src(panel: Dict[str, Any], local: str,
     return name
 
 
+_TIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?"
+    r"(Z|[+-]\d{2}:?\d{2})?$")
+
+
 def _fmt_data_time(value: Any) -> str:
-    """把数据时间统一成 ``YYYY-MM-DD HH:MM``。
+    """把数据时间统一成 ``YYYY-MM-DD HH:MM``（东八区）。
 
     本机任务给的是 ``2026-12-04 09:30``；别的机器推上来的老客户端没有带时间，
-    主站会退回上传时间（ISO，如 ``2026-12-04T02:50:00+0800``）。两种都认。
+    主站会退回入库时间（ISO，如 ``2026-12-03T18:09:11+0000``）。带时区的
+    一律换算到东八区再显示，避免 UTC 的 18:09 被当成北京时间。
     """
     s = str(value or "").strip()
     if not s:
         return ""
-    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})", s)
-    if m:
-        return "%s %s" % (m.group(1), m.group(2))
-    return s
+    m = _TIME_RE.match(s)
+    if not m:
+        return s
+    date, hh, mm, ss, tz = m.groups()
+    if tz:
+        try:
+            if tz == "Z":
+                off = timedelta(0)
+            else:
+                sign = -1 if tz[0] == "-" else 1
+                raw = tz[1:].replace(":", "")
+                off = sign * timedelta(hours=int(raw[:2]), minutes=int(raw[2:]))
+            dt = datetime.strptime("%s %s:%s:%s" % (date, hh, mm, ss or "00"),
+                                   "%Y-%m-%d %H:%M:%S")
+            dt = (dt - off) + timedelta(hours=8)
+            return dt.strftime("%Y-%m-%d %H:%M")
+        except (ValueError, TypeError):
+            return "%s %s:%s" % (date, hh, mm)
+    return "%s %s:%s" % (date, hh, mm)
 
 
 def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
@@ -501,14 +522,21 @@ def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
     src_html = ('<span class="src" title="网页来源机器">src: %s</span>'
                 % esc(src)) if src else ""
     meta = panel.get("meta") or {}
-    dtime = _fmt_data_time(meta.get("data_time"))
+    given_time = meta.get("data_time")
+    # 推送端没带数据时间的老窗口，退回入库时间并明确标注，不拿它冒充数据时间。
+    fallback = not given_time and bool(panel.get("updated_at"))
+    dtime = _fmt_data_time(given_time or panel.get("updated_at"))
     dtime_html = ""
     if dtime:
-        dtime_html = ('<span class="dtime" title="%s">数据时间 %s</span>'
-                      % (esc("这一格内容对应的数据生成时间"
-                             + ("（按上传时间估，推送端未带时间）"
-                                if meta.get("data_time_fallback") else "")),
-                         esc(dtime)))
+        if fallback:
+            dtime_html = ('<span class="dtime" title="%s">入库时间 %s</span>'
+                          % (esc("推送端未带数据时间，这里显示落库时间"), esc(dtime)))
+        else:
+            dtime_html = ('<span class="dtime" title="%s">数据时间 %s</span>'
+                          % (esc("这一格内容对应的数据生成时间"
+                                 + ("（按上传时间估，推送端未带时间）"
+                                    if meta.get("data_time_fallback") else "")),
+                             esc(dtime)))
     zoom_html = ""
     if source and kind in ("iframe", "htmlzip", "image"):
         zoom_html = ('<a class="zoom" href="%s" target="_blank" rel="noopener" '
@@ -770,6 +798,10 @@ def _split_by_machine(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             continue
         for machine in order:
             row = dict(tab)
+            # ``_split_owner`` 记住标签原本属于哪台机器；拆出来的远端组只是
+            # 混进来的窗口，不能当成「这台机器也升级到新板块了」的证据。
+            row["meta"] = dict(tab.get("meta") or {},
+                               _split_owner=tab_machine)
             if machine:
                 row["id"] = "%s@%s" % (tab.get("id") or "", machine)
                 row["machine"] = machine
@@ -785,6 +817,11 @@ def _drop_stale_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ``meta.task`` 不在这个列表里的（历史上推过、现在已停用/没产出）只在
     渲染时过滤掉。主站没有删窗口的接口，所以只能这样收口。没声明
     ``meta.tasks`` 的标签（总览/中心/远端旧版本）保持原样。
+
+    ``meta.tasks`` 是**标签所属机器**声明的，只能管自己推上来的窗口：
+    同一个标签里混着别台机器（DockerMate / sandbox）推来的窗口时，它们
+    的产出清单不在这里，不能拿本机的任务表把它们一起滤掉。必须在按机器
+    拆分**之前**调用，否则拆出来的远端组会被误当成「本机没产出」整组隐藏。
     """
     def _task_of(panel: Dict[str, Any]) -> str:
         got = str((panel.get("meta") or {}).get("task") or "")
@@ -802,12 +839,47 @@ def _drop_stale_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             out.append(tab)
             continue
         keep = {str(x) for x in declared}
+        owner = str(tab.get("machine") or tab.get("server_id") or "")
+
+        def _foreign(p: Dict[str, Any]) -> bool:
+            meta = p.get("meta") or {}
+            machine = str(p.get("machine") or meta.get("machine") or "")
+            return bool(machine and owner and machine != owner)
+
         panels = [p for p in (tab.get("panels") or [])
-                  if _task_of(p) in keep]
+                  if _foreign(p) or _task_of(p) in keep]
         if not panels:
             continue            # 整个板块都没产出：连标签一起藏掉
         row = dict(tab)
         row["panels"] = panels
+        out.append(row)
+    return out
+
+
+def _is_pending_placeholder(panel: Dict[str, Any]) -> bool:
+    """收集端注册的「还没有产出」占位（``meta.artifact=pending``）。"""
+    meta = panel.get("meta") or {}
+    if str(meta.get("artifact") or "") == "pending":
+        return True
+    return str(panel.get("id") or "").endswith("__pending")
+
+
+def _drop_placeholder_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """板块里有真实窗口时，待产出占位不再上页面。
+
+    收集端会给还没出图的任务注册 ``<task>__report`` 模板；升级前的收集端
+    还按日注册过 ``<task>__report__YYYYMMDD``。这类占位没有真实内容，却会
+    在日期下拉框里造出「今天」一个空页，把昨天的真实报告挡在默认选中项
+    之外。只要同一标签里已经有真实产出，待产出占位就全部隐藏；整条标签
+    都没产出时仍保留一个占位，告诉用户任务还没产出。模板里渲染真实数据
+    的窗口（如中心报错）不算占位，照常显示。
+    """
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = list(tab.get("panels") or [])
+        real = [p for p in panels if not _is_pending_placeholder(p)]
+        row = dict(tab)
+        row["panels"] = real if real else panels
         out.append(row)
     return out
 
@@ -831,7 +903,13 @@ def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     upgraded = set()
     for tab in tabs:
         if str(tab.get("id") or "").split("@", 1)[0] in _CANONICAL_SECTION_TABS:
-            upgraded.add(str(tab.get("machine") or tab.get("server_id") or ""))
+            machine = str(tab.get("machine") or tab.get("server_id") or "")
+            owner = str((tab.get("meta") or {}).get("_split_owner") or "")
+            # 按机器拆出来的远端组（owner 不是它）不能证明该机器升级了，
+            # 否则远端仍推 p_private 的机器会被整组藏掉。
+            if owner and machine != owner:
+                continue
+            upgraded.add(machine)
     out: List[Dict[str, Any]] = []
     for tab in tabs:
         base = str(tab.get("id") or "").split("@", 1)[0]
@@ -844,10 +922,13 @@ def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
-    tabs = _drop_stale_panels(_drop_test_tabs(_drop_retired_tabs(
+    # 顺序有讲究：任务表过滤（_drop_stale_panels）必须在按机器拆分之前做，
+    # 它只能用标签所属机器的清单管自己推的窗口；拆分之后每组都挂着一份本机
+    # 清单，远处的机器组会被整组误删（DockerMate 推的窗口就全没了）。
+    tabs = _drop_test_tabs(_drop_retired_tabs(_drop_placeholder_panels(
         _drop_undated_when_dated(_dedupe_panels(_drop_old_dated_panels(
-            _split_by_machine(
-                _drop_legacy_pending(state.get("tabs") or []))))))))
+            _split_by_machine(_drop_stale_panels(
+                _drop_legacy_pending(state.get("tabs") or [])))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")
@@ -962,6 +1043,12 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
             note = "%d 个窗口" % len(panels)
             if len(date_order) > 1:
                 note += " · %d 天" % len(date_order)
+            # 页面上直接标出这一板块最新的数据时间，用户一眼就能知道看到的
+            # 是不是昨天的数（今天任务还没跑时，默认展示的就是最近一版）。
+            dtimes = [_panel_stamp(p) for p in panels
+                      if (p.get("meta") or {}).get("data_time")]
+            if dtimes:
+                note += " · 最新数据时间 %s" % _fmt_data_time(max(dtimes))
             sections.append("""
 <section class="tab%s" data-tab="%s" data-machine="%s">
   <h2>%s%s</h2>
