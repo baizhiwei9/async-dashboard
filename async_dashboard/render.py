@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""渲染器：把 state 变成一页 HTML。
+
+约定
+────
+- **标签 = tab 页**，标签下的每个面板 = 一个嵌入窗口；
+- 面板类型：``html`` / ``markdown`` / ``iframe`` / ``xml`` / ``image`` / ``legend`` / ``template``；
+- **范本样**：标签没有任何窗口、或模板型面板没拿到数据时，在窗口顶部展示样例，
+  并标一行「模板样例」。这样新接入的任务先看到"应该长什么样"，不是空白页。
+- 所有文本都转义；``html`` 类型视为可信内容（由服务端自己写入）。
+"""
+from __future__ import annotations
+
+import html as _html
+import json
+import re
+import time
+from typing import Any, Dict, List, Optional
+from xml.etree import ElementTree as ET
+
+DEFAULT_SAMPLE = """
+<div class="sample-card">
+  <div class="sample-title">范本样 · 这是一个标签页的样子</div>
+  <div class="sample-grid">
+    <div class="sample-kpi"><b>指标</b><span>48.2</span></div>
+    <div class="sample-kpi"><b>变化</b><span>-1.3%</span></div>
+    <div class="sample-kpi"><b>状态</b><span>观察</span></div>
+  </div>
+  <div class="sample-chart"><i style="height:38%"></i><i style="height:56%"></i>
+    <i style="height:44%"></i><i style="height:72%"></i><i style="height:61%"></i>
+    <i style="height:83%"></i><i style="height:70%"></i></div>
+  <div class="sample-legend"><span><i style="background:#e05a5a"></i>风险</span>
+    <span><i style="background:#4a90e2"></i>中性</span>
+    <span><i style="background:#37b26c"></i>机会</span></div>
+  <div class="sample-note">接入方把 tab 与窗口推给 /api/v1/messages，这里就会换成真实内容。</div>
+</div>
+"""
+
+_CSS = """
+:root{--bg:#0f1216;--panel:#171c22;--line:#262d36;--txt:#d7dee8;--dim:#8a95a5;
+--accent:#4a90e2;--ok:#37b26c;--warn:#e0a33a;--risk:#e05a5a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);
+font:14px/1.55 -apple-system,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif}
+header.top{display:flex;align-items:baseline;gap:14px;padding:18px 26px 12px;
+border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{font-size:18px;font-weight:650;letter-spacing:.3px}
+.role{font-size:12px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;
+color:var(--dim)}
+.meta{margin-left:auto;color:var(--dim);font-size:12px}
+nav.tabs{display:flex;gap:8px;padding:12px 26px 0;overflow-x:auto;border-bottom:1px solid var(--line)}
+nav.tabs button{background:transparent;border:1px solid transparent;border-bottom:none;
+color:var(--dim);padding:9px 14px;border-radius:8px 8px 0 0;cursor:pointer;font-size:13px}
+nav.tabs button.active{background:var(--panel);border-color:var(--line);color:var(--txt)}
+nav.tabs .count{display:inline-block;margin-left:6px;font-size:11px;color:var(--dim)}
+main{padding:20px 26px 60px}
+section.tab{display:none}
+section.tab.active{display:block}
+section.tab>h2{margin:2px 0 4px;font-size:17px}
+.tab-note{color:var(--dim);font-size:12px;margin-bottom:14px}
+article.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+margin-bottom:16px;overflow:hidden}
+article.panel>header{display:flex;align-items:center;gap:10px;padding:10px 14px;
+border-bottom:1px solid var(--line)}
+article.panel>header h3{margin:0;font-size:14px;font-weight:600}
+.kind{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;
+padding:1px 7px}
+.panel-body{padding:14px}
+.panel-body iframe{width:100%;border:0;border-radius:6px;background:#fff}
+.panel-body img{max-width:100%;border-radius:6px;display:block}
+.panel-body pre.raw{white-space:pre-wrap;word-break:break-word;color:var(--dim);
+font-size:12px;margin:0}
+.tpl-sample{border:1px dashed var(--line);border-radius:8px;padding:14px;margin-bottom:14px;
+background:rgba(74,144,226,.05)}
+.tpl-sample .badge{display:inline-block;font-size:11px;color:var(--warn);
+border:1px solid rgba(224,163,58,.45);border-radius:999px;padding:1px 8px;margin-bottom:8px}
+.sample-card{color:var(--dim)}
+.sample-title{color:var(--txt);font-size:13px;margin-bottom:10px}
+.sample-grid{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.sample-kpi{border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:110px}
+.sample-kpi b{display:block;font-size:11px;color:var(--dim);font-weight:400}
+.sample-kpi span{font-size:18px}
+.sample-chart{display:flex;align-items:flex-end;gap:6px;height:70px;margin:6px 0 10px}
+.sample-chart i{flex:1;background:linear-gradient(180deg,#4a90e2,#2a5c94);border-radius:3px 3px 0 0}
+.sample-legend{display:flex;gap:14px;font-size:12px;margin-bottom:8px}
+.sample-legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
+.sample-note{font-size:12px}
+ul.legend{list-style:none;display:flex;gap:14px;flex-wrap:wrap;margin:0;padding:0}
+ul.legend li{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
+ul.legend i{width:9px;height:9px;border-radius:2px;display:inline-block}
+.md h1,.md h2,.md h3{margin:14px 0 6px}
+.md p{margin:6px 0}
+.md code{background:#0b0e12;padding:1px 5px;border-radius:4px;font-size:12px}
+.md table{border-collapse:collapse;margin:8px 0}
+.md th,.md td{border:1px solid var(--line);padding:5px 9px;font-size:12px}
+.empty{color:var(--dim);font-size:13px}
+footer{padding:18px 26px;border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+"""
+
+_JS = """
+(function(){
+  var btns = document.querySelectorAll('nav.tabs button');
+  btns.forEach(function(b){
+    b.addEventListener('click', function(){
+      btns.forEach(function(x){x.classList.remove('active')});
+      b.classList.add('active');
+      document.querySelectorAll('section.tab').forEach(function(s){
+        s.classList.toggle('active', s.getAttribute('data-tab') === b.getAttribute('data-tab'));
+      });
+    });
+  });
+  if (btns.length && !document.querySelector('nav.tabs button.active')) {
+    btns[0].classList.add('active');
+  }
+})();
+"""
+
+
+def esc(value: Any) -> str:
+    return _html.escape(str(value if value is not None else ""))
+
+
+def _md(text: str) -> str:
+    """够用就行的 Markdown：标题、粗体、行内代码、列表、表格、段落。"""
+    lines = str(text or "").splitlines()
+    out: List[str] = []
+    in_list = False
+    in_table = False
+    for raw in lines:
+        line = esc(raw)
+        if re.match(r"^\s*\|.*\|\s*$", raw):
+            cells = [esc(c.strip()) for c in raw.strip().strip("|").split("|")]
+            if not in_table:
+                out.append("<table><tbody>")
+                in_table = True
+                out.append("<tr>" + "".join("<th>%s</th>" % c for c in cells) + "</tr>")
+            elif not all(re.fullmatch(r":?-{2,}:?", c.strip()) for c in raw.strip().strip("|").split("|")):
+                out.append("<tr>" + "".join("<td>%s</td>" % c for c in cells) + "</tr>")
+            continue
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+        if re.match(r"^\s*[-*+]\s+", raw):
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append("<li>%s</li>" % esc(re.sub(r"^\s*[-*+]\s+", "", raw)))
+            continue
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+        m = re.match(r"^(#{1,6})\s+(.*)$", raw)
+        if m:
+            n = min(len(m.group(1)), 3)
+            out.append("<h%d>%s</h%d>" % (n, esc(m.group(2)), n))
+            continue
+        if not raw.strip():
+            continue
+        line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line)
+        line = re.sub(r"`(.+?)`", r"<code>\1</code>", line)
+        out.append("<p>%s</p>" % line)
+    if in_list:
+        out.append("</ul>")
+    if in_table:
+        out.append("</tbody></table>")
+    return '<div class="md">%s</div>' % "".join(out)
+
+
+def _legend_items(content: Any) -> List[Dict[str, str]]:
+    try:
+        got = json.loads(content) if isinstance(content, str) else content
+    except ValueError:
+        return []
+    if isinstance(got, dict):
+        got = got.get("items") or got.get("legend") or []
+    if not isinstance(got, list):
+        return []
+    out = []
+    for it in got:
+        if isinstance(it, dict):
+            out.append({"label": str(it.get("label") or it.get("name") or ""),
+                        "color": str(it.get("color") or "#4a90e2"),
+                        "value": str(it.get("value") if it.get("value") is not None else "")})
+        elif isinstance(it, (list, tuple)) and len(it) >= 2:
+            out.append({"label": str(it[0]), "color": str(it[1]), "value": ""})
+    return out
+
+
+def _render_legend(content: Any) -> str:
+    items = _legend_items(content)
+    if not items:
+        return ""
+    lis = []
+    for it in items:
+        val = " %s" % esc(it["value"]) if it["value"] else ""
+        lis.append('<li><i style="background:%s"></i>%s%s</li>'
+                   % (esc(it["color"]), esc(it["label"]), val))
+    return '<ul class="legend">%s</ul>' % "".join(lis)
+
+
+def _render_template(content: str, data: Dict[str, Any]) -> tuple:
+    """返回 (html, missing)：missing=True 表示没数据，需要展示范本样。"""
+    if not content:
+        return "", True
+    data = data or {}
+    missing = [False]
+
+    def sub(m):
+        key = m.group(1).strip()
+        val = data
+        for part in key.split("."):
+            val = val.get(part) if isinstance(val, dict) else None
+        if val is None or val == "":
+            missing[0] = True
+            return '<span class="empty">%s</span>' % esc(key)
+        return esc(val)
+
+    body = re.sub(r"\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}", sub, content)
+    body = re.sub(r"\$\{\s*([a-zA-Z0-9_.]+)\s*\}", sub, body)
+    if "{{" in content or "${" in content:
+        return '<div class="tpl">%s</div>' % body, missing[0]
+    # 没有占位符的模板按 HTML/Markdown 原样渲染
+    return body, not bool(data)
+
+
+def _render_xml(content: str, panel: Dict[str, Any]) -> str:
+    if not content.strip():
+        return ""
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return '<pre class="raw">%s</pre>' % esc(content)
+    nodes = [root] if root.tag.lower() == "embed" else (list(root) or [root])
+    out: List[str] = []
+    for node in nodes:
+        tag = node.tag.lower()
+        if tag in ("panel", "embed", "window"):
+            kind = (node.attrib.get("type") or node.attrib.get("kind") or "iframe").lower()
+            src = node.attrib.get("src") or node.attrib.get("url") or ""
+            title = node.attrib.get("title") or ""
+            h = node.attrib.get("height") or ""
+            if kind == "image":
+                out.append('<img src="%s" alt="%s">' % (esc(src), esc(title)))
+            elif kind == "legend":
+                out.append(_render_legend(node.attrib.get("items") or ""))
+            elif kind == "html":
+                out.append(node.text or "")
+            else:
+                out.append('<iframe src="%s" title="%s" loading="lazy" style="height:%s">'
+                           '</iframe>' % (esc(src), esc(title), esc(h or "420px")))
+        elif tag == "legend":
+            out.append(_render_legend([{"label": i.attrib.get("label", ""),
+                                       "color": i.attrib.get("color", "#4a90e2"),
+                                       "value": i.attrib.get("value", "")}
+                                      for i in node]))
+        elif tag == "img":
+            out.append('<img src="%s">' % esc(node.attrib.get("src") or ""))
+        elif tag in ("html", "body"):
+            out.append("".join(ET.tostring(c, encoding="unicode", method="html")
+                               for c in node))
+        else:
+            out.append('<pre class="raw">%s</pre>'
+                       % esc(ET.tostring(node, encoding="unicode")))
+    return "".join(out)
+
+
+def render_panel(panel: Dict[str, Any]) -> str:
+    kind = str(panel.get("kind") or "html")
+    title = str(panel.get("title") or panel.get("id") or "")
+    source = str(panel.get("source") or "")
+    content = str(panel.get("content") or "")
+    sample = str(panel.get("sample") or "")
+    data = panel.get("data") if isinstance(panel.get("data"), dict) else {}
+    width = str(panel.get("width") or "")
+    height = str(panel.get("height") or "")
+
+    sample_html = ""
+    body = ""
+
+    def need_sample(reason: str = "") -> str:
+        tpl = sample or panel.get("template") or ""
+        inner = tpl or DEFAULT_SAMPLE
+        note = ('<div class="tab-note">%s</div>' % esc(reason)) if reason else ""
+        return ('<div class="tpl-sample"><span class="badge">模板样例</span>%s%s</div>'
+                % (note, inner))
+
+    if kind == "html":
+        body = content or ""
+        if not body.strip():
+            sample_html = need_sample("还没有窗口内容")
+    elif kind == "markdown":
+        body = _md(content)
+        if not content.strip():
+            sample_html = need_sample("还没有窗口内容")
+    elif kind == "iframe":
+        if source:
+            style = []
+            if height:
+                style.append("height:%s" % esc(height if "px" in height or "%" in height
+                                                else height + "px"))
+            if width:
+                style.append("width:%s" % esc(width if "px" in width or "%" in width
+                                              else width + "px"))
+            body = ('<iframe src="%s" title="%s" loading="lazy" '
+                    'style="%s"></iframe>'
+                    % (esc(source), esc(title), ";".join(style) or "height:420px"))
+        else:
+            sample_html = need_sample("iframe 缺少 src")
+            body = '<div class="empty">iframe 窗口未提供地址</div>'
+    elif kind == "image":
+        if source:
+            body = '<img src="%s" alt="%s" loading="lazy">' % (esc(source), esc(title))
+        else:
+            sample_html = need_sample("图片窗口缺少 src")
+            body = '<div class="empty">图片窗口未提供地址</div>'
+    elif kind == "legend":
+        body = _render_legend(content or data)
+        if not body:
+            sample_html = need_sample("图例还没有数据")
+    elif kind == "xml":
+        body = _render_xml(content, panel)
+        if not body.strip():
+            sample_html = need_sample("XML 窗口还是空的")
+    elif kind == "template":
+        body, missing = _render_template(content, data)
+        if missing or not body.strip():
+            sample_html = need_sample("模板还没有拿到数据" if content else "模板还没有内容")
+            if not body.strip():
+                body = sample or DEFAULT_SAMPLE
+                sample_html = ""
+    else:
+        body = '<pre class="raw">%s</pre>' % esc(content)
+
+    return """
+<article class="panel kind-%s" id="panel-%s">
+  <header><h3>%s</h3><span class="kind">%s</span></header>
+  <div class="panel-body">%s%s</div>
+</article>""" % (esc(kind), esc(panel.get("id")), esc(title or panel.get("id")),
+                 esc(kind), sample_html, body)
+
+
+def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
+    tabs = state.get("tabs") or []
+    role = state.get("role") or "main"
+    server = state.get("server_id") or ""
+    rev = state.get("revision")
+    gen = state.get("generated_at") or time.strftime("%Y-%m-%d %H:%M:%S")
+    scope = state.get("scope") or "all"
+    page_title = title or state.get("title") or "Async Dashboard"
+
+    navs, sections = [], []
+    for i, tab in enumerate(tabs):
+        tid = tab.get("id") or ""
+        panels = tab.get("panels") or []
+        label_template = ((tab.get("meta") or {}).get("template") or "")
+        active = " active" if i == 0 else ""
+        navs.append('<button data-tab="%s" class="%s">%s<span class="count">%d</span></button>'
+                    % (esc(tid), active.strip(), esc(tab.get("title") or tid), len(panels)))
+        blocks = []
+        if not panels:
+            blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
+                          % (label_template or DEFAULT_SAMPLE))
+        for p in panels:
+            blocks.append(render_panel(p))
+        sections.append("""
+<section class="tab%s" data-tab="%s">
+  <h2>%s</h2>
+  <div class="tab-note">server=%s · %d 个窗口</div>
+  %s
+</section>""" % (active, esc(tid), esc(tab.get("title") or tid), esc(tab.get("server_id") or "全局"),
+                 len(panels), "".join(blocks)))
+
+    if not tabs:
+        sections.append('<section class="tab active"><h2>还没有标签</h2>'
+                        '<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
+                        '</section>' % DEFAULT_SAMPLE)
+
+    role_txt = "主 Server · 全量" if role == "main" else "分布式 Server · 仅本机"
+    return """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s</title><style>%s</style></head>
+<body>
+<header class="top">
+  <div class="brand">%s</div><span class="role">%s</span>
+  <div class="meta">server=%s · scope=%s · rev=%s · %s</div>
+</header>
+<nav class="tabs">%s</nav>
+<main>%s</main>
+<footer>Async Dashboard %s · 数据只存「要显示什么」，业务数据留在各任务自己的库</footer>
+<script>%s</script>
+</body></html>""" % (esc(page_title), _CSS, esc(page_title), esc(role_txt),
+                     esc(server), esc(scope), esc(rev), esc(gen),
+                     "".join(navs), "".join(sections), esc(state.get("version") or ""),
+                     _JS)
