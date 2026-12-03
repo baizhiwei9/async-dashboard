@@ -393,6 +393,23 @@ python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
 
 扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
 
+### 服务端忙时：429 + Retry-After，客户端排队稍后再推
+
+写文件是重活。服务端同一时刻只放一个写文件任务进来，其余立刻回
+`429` + `Retry-After`，而不是让两个客户端互相把对方拖到超时：
+
+```json
+{"ok": false, "busy": true, "reason": "file_write_in_progress", "retry_after": 300}
+```
+
+默认让客户端等 **5 分钟**（`--write-retry-after` / `ASYNC_DASHBOARD_WRITE_RETRY_AFTER` /
+`center.write_retry_after`）。只挡写文件，事实行/消息不受影响。
+
+客户端收到 429 不硬等：`bundle push` / `image push` 自动排进本机重试队列（落存储，
+重启还在），按服务端给的秒数再推；`sync-worker` 每轮先处理到期重试。
+`retry list / run / clear` 可以看和催；文件没了或超过 8 次判 `dead`。
+`GET /api/v1/write-status` 能查服务端此刻忙不忙。
+
 ### 服务端保留期：最多一周，到期自动删
 
 别人推上来的图片不长期占盘：主 Server 每小时扫一次 `images`，把超过保留期的

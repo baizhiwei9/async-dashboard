@@ -146,3 +146,39 @@ curl -X POST https://<中心>/api/v1/images/purge -H "X-Dashboard-Token: <token>
 
 > 清理只影响服务端副本：客户端自己的 `out/` 与本地账本不动。图被清掉后如果要在页面上
 > 再看，需要任务重新出图或客户端再 `image push` 一次。
+
+## 六、写文件忙：服务端回 429，客户端排队再来
+
+写文件（bundle / 图片）比写数据重：解压、落盘、算 sha、注册窗口。两个客户端同时推大文件
+会互相拖到超时，看起来像服务挂了。所以服务端加了一道**非阻塞闸门**：
+
+| 情形 | 服务端行为 |
+|---|---|
+| 没有文件在写 | 正常处理 |
+| 已有文件在写 | **立刻** `429` + `Retry-After: <秒>`，body：`{"ok": false, "busy": true, "reason": "file_write_in_progress", "retry_after": 300}` |
+| 查状态 | `GET /api/v1/write-status` → `{"busy", "kind", "elapsed", "retry_after"}` |
+
+等待秒数默认 **300 秒（5 分钟）**，配法同上（优先级从高到低）：
+
+```bash
+python -m async_dashboard serve --role main --write-retry-after 300
+ASYNC_DASHBOARD_WRITE_RETRY_AFTER=300
+```
+```json
+{"center": {"write_retry_after": 300}}
+```
+
+只挡**写文件**；事实行、消息这类轻量写不受影响（数据还好，不等）。
+
+客户端不硬等，也不阻塞主流程：`bundle push` / `image push` 收到 429 会把这次推送
+排进本机**重试队列**（落存储后端，重启还在），按服务端给的秒数稍后再推：
+
+```bash
+python -m async_dashboard retry list        # 还有哪些在排队 / 哪些已判死
+python -m async_dashboard retry run         # 立刻把到期的推一遍
+python -m async_dashboard retry clear       # 清空队列
+```
+
+`sync-worker` 每轮会先处理到期重试，再补图片与账本；图片同步遇到 429 会按
+`retry_after` 退避，不硬撞。队列里的条目重试时**重新读本地文件**：文件没了直接判
+`dead`（不会无限重试），超过 8 次也判 `dead`。

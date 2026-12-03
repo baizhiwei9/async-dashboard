@@ -66,14 +66,44 @@ class DashboardClient:
             except ValueError:
                 return {"ok": True, "raw": raw[:500]}
         except urllib.error.HTTPError as e:
-            detail = ""
-            try:
-                detail = e.read().decode("utf-8", "replace")
-            except Exception:                                     # noqa: BLE001
-                pass
-            return {"ok": False, "error": "HTTP %s" % e.code, "detail": detail[:300]}
+            return self._http_error(e)
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+    @staticmethod
+    def _http_error(e) -> Dict[str, Any]:
+        """HTTPError → 统一结果；429 额外给 ``busy`` / ``retry_after``。"""
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")
+        except Exception:                                         # noqa: BLE001
+            pass
+        code = int(getattr(e, "code", 0) or 0)
+        got: Dict[str, Any] = {"ok": False, "error": "HTTP %s" % code,
+                               "detail": detail[:300], "http_status": code}
+        if code == 429:
+            body = {}
+            if detail.strip().startswith("{"):
+                try:
+                    body = json.loads(detail)
+                except ValueError:
+                    body = {}
+            wait = 0
+            try:
+                wait = int((getattr(e, "headers", {}) or {}).get("Retry-After") or 0)
+            except (TypeError, ValueError):
+                wait = 0
+            if isinstance(body, dict):
+                for key in ("busy", "reason", "message", "retry_after"):
+                    if key in body:
+                        got[key] = body[key]
+            if not wait:
+                try:
+                    wait = int(got.get("retry_after") or 0)
+                except (TypeError, ValueError):
+                    wait = 0
+            got.update(busy=True, retry_after=int(wait or 300))
+        return got
 
     def _request_raw(self, path: str, data: bytes,
                      content_type: str = "application/zip") -> Dict[str, Any]:
@@ -89,12 +119,7 @@ class DashboardClient:
             except ValueError:
                 return {"ok": True, "raw": raw[:500]}
         except urllib.error.HTTPError as e:
-            detail = ""
-            try:
-                detail = e.read().decode("utf-8", "replace")
-            except Exception:                                     # noqa: BLE001
-                pass
-            return {"ok": False, "error": "HTTP %s" % e.code, "detail": detail[:300]}
+            return self._http_error(e)
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
@@ -202,17 +227,21 @@ class DashboardClient:
                          title: str = "") -> Dict[str, Any]:
         """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。"""
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
-        results, pushed, failed = [], 0, 0
+        results, pushed, failed, busy, retry_after = [], 0, 0, False, 0
         for name, data in items:
             got = self.push_image_sync(tab, name, data, title=title)
             ok = bool(got.get("ok"))
             pushed += int(ok)
             failed += int(not ok)
+            if got.get("busy"):
+                busy = True
+                retry_after = max(retry_after, int(got.get("retry_after") or 0))
             results.append({"name": name, "ok": ok,
+                            "busy": bool(got.get("busy")),
                             "error": "" if ok else str(got.get("error")
                                                        or got.get("detail") or "")[:200]})
         return {"ok": failed == 0, "pushed": pushed, "failed": failed,
-                "results": results}
+                "busy": busy, "retry_after": retry_after, "results": results}
 
     async def push_image(self, tab: str, name: str, data: bytes, *,
                          title: str = "") -> Dict[str, Any]:
