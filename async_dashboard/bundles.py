@@ -21,10 +21,12 @@ import base64
 import hashlib
 import html as _html
 import io
+import json
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 from datetime import datetime, timedelta
@@ -45,6 +47,9 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
 DEFAULT_IMAGE_RETENTION_DAYS = 7    # 服务端收到别家图片的默认保留期
 MAX_IMAGE_RETENTION_DAYS = 7         # 上限：最多留一周
 PURGE_INTERVAL = 3600                # 自动清理扫描间隔（秒）
+EXTRACT_META = ".extract-meta.json"  # 解包落盘标记：记 sha，判断磁盘是否还是这一版
+DEFAULT_BLOB_RETENTION_DAYS = 1      # 一次性 Blob（每天重传）建议保留 1 天
+MAX_BUNDLE_RETENTION_DAYS = 30       # 网页包保留天数上限
 
 
 class BundleError(ValueError):
@@ -88,6 +93,23 @@ def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS)
     return min(days, MAX_IMAGE_RETENTION_DAYS)
 
 
+def normalize_bundle_retention(value, default: int = 0) -> int:
+    """网页包保留天数：缺省 ``0`` = 不自动删；负数/非法回落默认，上限 30 天。
+
+    一次性 Blob（每天重传）用 ``retention_days=1``；普通日报包不传，永久保留
+    （下次同 key 上传会覆盖）。``0`` 明确表示不参加自动清理。
+    """
+    if value in (None, ""):
+        return default
+    try:
+        days = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+    if days < 0:
+        return default
+    return min(days, MAX_BUNDLE_RETENTION_DAYS)
+
+
 def _safe_rel(name: str) -> str:
     """把压缩包里的文件名规范成安全的相对路径；任何越界都抛 BundleError。
 
@@ -105,7 +127,10 @@ def _safe_rel(name: str) -> str:
     return rel
 
 
-ZIP_MAGIC = b"PK\x03\x04"
+ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")   # 普通/空/分卷
+GZIP_MAGIC = b"\x1f\x8b"
+MARKUP_RE = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9:-]*(\s|/?>|$)|<!doctype\s+html",
+                       re.IGNORECASE)
 
 
 def _looks_base64(text: str) -> bool:
@@ -113,27 +138,79 @@ def _looks_base64(text: str) -> bool:
     return len(t) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", t) is not None
 
 
-def _decode_value(value) -> Tuple[bytes, str]:
+def _sniff_kind(raw: bytes) -> str:
+    """按内容（不是 Content-Type）判断这个 Blob 是什么：``zip``/``html``/``gzip``/``""``。
+
+    客户端说的 ``Content-Type`` 经常是笼统的 ``application/octet-stream``，
+    所以只看字节：zip 魔数、gzip 魔数，或开头能找到 HTML/SVG 标签。
+    认不出来就返回空串，交给上层报「无法识别的 Blob」，而不是硬当 zip 报
+    「不是合法 zip」那种误导性错误。
+    """
+    head = raw[:8192]
+    if head[:4] in ZIP_MAGICS:
+        return "zip"
+    if head[:2] == GZIP_MAGIC:
+        return "gzip"
+    try:
+        text = head.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    return "html" if MARKUP_RE.search(text) else ""
+
+
+def _gunzip_limited(data: bytes, limit: int) -> bytes:
+    """解 gzip 并限制解压后大小，防止压缩炸弹撑爆内存/磁盘。"""
+    import zlib
+    try:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = dec.decompress(data, limit + 1)
+        if len(out) > limit or dec.unconsumed_tail:
+            raise BundleError("gzip 解压后太大（>%d 字节）" % limit)
+        out += dec.flush()
+    except zlib.error as e:
+        raise BundleError("不是合法 gzip：%s" % e)
+    if len(out) > limit:
+        raise BundleError("gzip 解压后太大（>%d 字节）" % limit)
+    return out
+
+
+def _unrecognized() -> BundleError:
+    return BundleError("无法识别的 Blob：既不是 zip，也不像 HTML。"
+                       "请直接上传 zip 或 HTML，不要依赖 Content-Type")
+
+
+def _decode_value(value, _depth: int = 0) -> Tuple[bytes, str]:
     """把 value 归一成 ``(字节, "zip" | "html")``。
 
-    value **不必是压缩包**，三种形态自动识别：
+    value **不必是压缩包**，按内容自动识别：
 
     1. 真 zip（二进制）或 zip 的 base64（转义成一个字符串传）；
-    2. 单个 HTML 的 base64（转义）；
-    3. 单个 HTML 原文，包括被 HTML 转义过的 ``&lt;`` 之类（按原意反转义）。
+    2. gzip 包着的 zip/HTML（上传端顺手压了一层也能收）；
+    3. 单个 HTML 的 base64（转义）；
+    4. 单个 HTML 原文，包括被 HTML 转义过的 ``&lt;`` 之类（按原意反转义）。
 
     裸 HTML 不该直接塞进 JSON，所以转义/压缩两种都能收，由这里解码。
+    认不出来的二进制直接抛 :class:`BundleError`，不会落到解包器报假错。
     """
+    if _depth > 4:
+        raise BundleError("压缩层数太多（>4 层），请直接上传 zip 或 HTML")
     if isinstance(value, (bytes, bytearray)):
         raw = bytes(value)
-        if raw[:4] == ZIP_MAGIC:
-            return raw, "zip"
+        if not raw:
+            return b"", "html"
+        kind = _sniff_kind(raw)
+        if kind in ("zip", "html"):
+            return raw, kind
+        if kind == "gzip":
+            return _decode_value(_gunzip_limited(raw, MAX_UNZIP), _depth + 1)
+        # 有些客户端会把 base64 文本当字节串发过来
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            return raw, "zip"
-        decoded, kind = _decode_value(text)
-        return (decoded, kind) if decoded else (raw, "zip")
+            raise _unrecognized()
+        if _looks_base64(text):
+            return _decode_value(text, _depth + 1)
+        raise _unrecognized()
     text = str(value or "")
     if not text.strip():
         return b"", "html"
@@ -143,14 +220,18 @@ def _decode_value(value) -> Tuple[bytes, str]:
             raw = base64.b64decode(compact + "=" * (-len(compact) % 4))
         except (ValueError, TypeError):
             raw = b""
-        if raw[:4] == ZIP_MAGIC:
-            return raw, "zip"
-        if raw and (b"<" in raw[:4000] or b"<!doctype" in raw[:200].lower()):
-            return raw, "html"
+        kind = _sniff_kind(raw) if raw else ""
+        if kind in ("zip", "html"):
+            return raw, kind
+        if kind == "gzip":
+            return _decode_value(_gunzip_limited(raw, MAX_UNZIP), _depth + 1)
     body = text
     if "&lt;" in body or "&amp;" in body or "&#" in body:
         body = _html.unescape(body)
-    return body.encode("utf-8"), "html"
+    raw = body.encode("utf-8")
+    if _sniff_kind(raw) == "html":
+        return raw, "html"
+    raise _unrecognized()
 
 
 def default_root(storage) -> str:
@@ -176,8 +257,41 @@ class BundleStore:
         self.max_unzip = int(max_unzip)
         self.max_files = int(max_files)
         self.max_image = int(max_image)
+        self._locks: Dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
         try:
             os.makedirs(self.root, exist_ok=True)
+        except OSError:
+            pass
+
+    def _lock_for(self, tab: str, key2: str = "") -> threading.Lock:
+        """同一个 (K1, K2) 的解包/恢复串行化，避免两个请求同时写同一个目录。"""
+        key = self._doc_key(tab, key2)
+        with self._locks_guard:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = self._locks[key] = threading.Lock()
+            return lock
+
+    def _meta_path(self, out: str) -> str:
+        return os.path.join(out, EXTRACT_META)
+
+    def _read_meta(self, out: str) -> Dict[str, Any]:
+        try:
+            with open(self._meta_path(out), encoding="utf-8") as f:
+                got = json.load(f)
+            return got if isinstance(got, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_meta(self, out: str, sha: str, entry: str, files: int) -> None:
+        """落一个标记：磁盘上这一版对应哪个 sha；重启后据此判断要不要从库里恢复。"""
+        try:
+            os.makedirs(out, exist_ok=True)
+            with open(self._meta_path(out), "w", encoding="utf-8") as f:
+                json.dump({"sha256": sha, "entry": entry, "files": files,
+                           "extracted_at": _now()},
+                          f, ensure_ascii=False)
         except OSError:
             pass
 
@@ -207,13 +321,20 @@ class BundleStore:
 
     # ── 写 ──
     def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
-            machine: str = "", key2: str = "") -> Dict[str, Any]:
-        """收 HTML 内容：**zip 字节 / base64（转义）/ 单个 HTML** 自动识别。
+            machine: str = "", key2: str = "", server_id: str = "",
+            retention_days: int = 0) -> Dict[str, Any]:
+        """收 HTML 内容：**zip 字节 / gzip / base64（转义）/ 单个 HTML** 自动识别。
 
-        value 不该把裸 HTML 直接塞进 JSON，所以这里三种形态都收：
-        真 zip 最省事；base64 适合走 JSON；单个 HTML 原文（含被转义过的）也行。
+        value 不该把裸 HTML 直接塞进 JSON，所以这里几种形态都收：
+        真 zip 最省事；gzip 包一层也行；base64 适合走 JSON；单个 HTML 原文
+        （含被转义过的）也行。认不出来的二进制会直接报错，不会误当 zip 解。
 
         ``key2`` 是嵌在 tab 页里的那个窗口（K2），分目录存，互不覆盖。
+        内容本体（zip_b64）也写进存储（SQLite/文件快照）：容器重启、临时目录
+        被清掉之后，仍能按 DB 里的这一份重新解包出来。
+
+        ``retention_days`` > 0 时记 ``expires_at``，到期由清理任务删掉整页；
+        一次性 Blob（每天重传）传 1 即可，日报类不传（0 = 永久）。
         """
         tab = str(tab or "").strip()
         if not TAB_RE.match(tab):
@@ -226,17 +347,32 @@ class BundleStore:
             raise BundleError("空内容")
         if len(data) > self.max_zip:
             raise BundleError("内容太大：%d > %d 字节" % (len(data), self.max_zip))
-        if kind != "zip":
-            return self._put_html(tab, data, entry, machine, key2=key2)
+        with self._lock_for(tab, key2):
+            if kind != "zip":
+                entry, files = self._write_html_entry(tab, key2, data, entry,
+                                                      replace=True)
+            else:
+                entry, files = self._extract_zip(tab, key2, data, entry,
+                                                 replace=True)
+        return self._save(tab, data, entry, files, machine, kind, key2=key2,
+                          server_id=server_id,
+                          retention_days=normalize_bundle_retention(retention_days))
+
+    def _extract_zip(self, tab: str, key2: str, data: bytes, entry: str,
+                     *, replace: bool = True) -> Tuple[str, int]:
+        """解包到 ``<root>/<tab>[/<key2>]``；返回 (入口, 文件数)。
+
+        ``replace=True`` 是上传语义：整目录替换。``False`` 是恢复语义：
+        只把文件补回磁盘（不删同 tab 下的图片等其它文件）。
+        """
         try:
             zf = zipfile.ZipFile(io.BytesIO(data))
         except (zipfile.BadZipFile, OSError) as e:
             raise BundleError("不是合法 zip：%s" % e)
 
         out = self._dir(tab, key2)
-        tmp = out + ".tmp.%d" % os.getpid()
-        shutil.rmtree(tmp, ignore_errors=True)
-        os.makedirs(tmp, exist_ok=True)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix=".tmp-", dir=os.path.dirname(out))
         total = files = 0
         try:
             for info in zf.infolist():
@@ -264,8 +400,11 @@ class BundleStore:
                         break
                 else:
                     raise BundleError("压缩包里没有入口页（index.html）")
-            shutil.rmtree(out, ignore_errors=True)
-            os.replace(tmp, out)
+            if replace:
+                shutil.rmtree(out, ignore_errors=True)
+                os.replace(tmp, out)
+            else:
+                self._merge_tree(tmp, out)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -274,11 +413,11 @@ class BundleStore:
                 zf.close()
             except Exception:                                     # noqa: BLE001
                 pass
+        self._write_meta(out, hashlib.sha256(data).hexdigest(), entry, files)
+        return entry, files
 
-        return self._save(tab, data, entry, files, machine, "zip", key2=key2)
-
-    def _put_html(self, tab: str, data: bytes, entry: str,
-                  machine: str, key2: str = "") -> Dict[str, Any]:
+    def _write_html_entry(self, tab: str, key2: str, data: bytes, entry: str,
+                          *, replace: bool = True) -> Tuple[str, int]:
         """单个 HTML（可能已转义）：直接写成 ``<tab>[/<key2>]/<entry>``，不打包。"""
         entry = _safe_rel(entry or ENTRY_DEFAULT)
         if os.path.splitext(entry)[1].lower() not in (".html", ".htm"):
@@ -287,31 +426,118 @@ class BundleStore:
         if b"<" not in head or b">" not in head:
             raise BundleError("内容既不是 zip，也不像 HTML")
         out = self._dir(tab, key2)
-        tmp = out + ".tmp.%d" % os.getpid()
-        shutil.rmtree(tmp, ignore_errors=True)
-        os.makedirs(tmp, exist_ok=True)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix=".tmp-", dir=os.path.dirname(out))
         try:
             dest = os.path.join(tmp, entry)
             os.makedirs(os.path.dirname(dest) or tmp, exist_ok=True)
             with open(dest, "wb") as f:
                 f.write(data)
-            shutil.rmtree(out, ignore_errors=True)
-            os.replace(tmp, out)
+            if replace:
+                shutil.rmtree(out, ignore_errors=True)
+                os.replace(tmp, out)
+            else:
+                self._merge_tree(tmp, out)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
-        return self._save(tab, data, entry, 1, machine, "html", key2=key2)
+        self._write_meta(out, hashlib.sha256(data).hexdigest(), entry, 1)
+        return entry, 1
+
+    @staticmethod
+    def _merge_tree(src: str, dst: str) -> None:
+        """把 ``src`` 里的文件逐个补到 ``dst``（不删 dst 里已有的文件）。"""
+        for dirpath, _dirnames, filenames in os.walk(src):
+            rel_dir = os.path.relpath(dirpath, src)
+            target_dir = dst if rel_dir == "." else os.path.join(dst, rel_dir)
+            os.makedirs(target_dir, exist_ok=True)
+            for fn in filenames:
+                tmp = os.path.join(target_dir, fn + ".tmp.%d" % os.getpid())
+                with open(os.path.join(dirpath, fn), "rb") as fsrc:
+                    with open(tmp, "wb") as fdst:
+                        shutil.copyfileobj(fsrc, fdst)
+                os.replace(tmp, os.path.join(target_dir, fn))
+        shutil.rmtree(src, ignore_errors=True)
 
     def _save(self, tab: str, data: bytes, entry: str, files: int,
-              machine: str, kind: str, key2: str = "") -> Dict[str, Any]:
+              machine: str, kind: str, key2: str = "",
+              server_id: str = "", retention_days: int = 0) -> Dict[str, Any]:
         key2 = str(key2 or "").strip()
+        uploaded_at = _now()
         doc = {"tab": tab, "key2": key2, "entry": entry, "size": len(data),
                "files": files,
                "kind": kind, "sha256": hashlib.sha256(data).hexdigest(),
                "zip_b64": base64.b64encode(data).decode("ascii"),
-               "machine": str(machine or ""), "uploaded_at": _now()}
+               "machine": str(machine or ""),
+               "server_id": str(server_id or ""),
+               "synced_sha": "", "uploaded_at": uploaded_at}
+        if retention_days > 0:
+            doc["retention_days"] = int(retention_days)
+            doc["expires_at"] = (datetime.now().astimezone()
+                                 + timedelta(days=int(retention_days))
+                                 ).strftime("%Y-%m-%dT%H:%M:%S%z")
         self.storage.put(NS_BUNDLE, self._doc_key(tab, key2), doc)
         return self.info(tab, key2) or {}
+
+    # ── 从库恢复解包目录（容器重启/临时盘被清后仍能打开网页） ──
+    def restore(self, tab: str, key2: str = "", *, force: bool = False) -> bool:
+        """按存储里的 zip_b64 把解包目录补回来；返回是否真的重建过。
+
+        磁盘上 ``.extract-meta.json`` 的 sha 与库里一致时直接跳过，所以正常请求
+        不会反复解包；只有目录丢了（重启/换容器）才恢复一次。
+        """
+        key2 = str(key2 or "").strip()
+        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
+        if not doc or not doc.get("zip_b64"):
+            return False
+        try:
+            out = self._dir(tab, key2)
+        except BundleError:
+            return False
+        sha = str(doc.get("sha256") or "")
+
+        def current() -> bool:
+            meta = self._read_meta(out)
+            return bool(sha) and str(meta.get("sha256") or "") == sha
+
+        if not force and current():
+            return False
+        try:
+            data = base64.b64decode(doc["zip_b64"])
+        except (ValueError, TypeError):
+            return False
+        entry = str(doc.get("entry") or ENTRY_DEFAULT)
+        with self._lock_for(tab, key2):
+            if not force and current():
+                return False
+            if str(doc.get("kind") or "") == "html":
+                self._write_html_entry(tab, key2, data, entry, replace=False)
+            else:
+                self._extract_zip(tab, key2, data, entry, replace=False)
+        return True
+
+    def keys_of(self, tab: str) -> List[str]:
+        """某 K1 下已登记的窗口 key（含 K2；``""`` 表示 tab 根目录那一版）。"""
+        tab = str(tab or "")
+        if not TAB_RE.match(tab):
+            return []
+        out: List[str] = []
+        if self.storage.get(NS_BUNDLE, tab):
+            out.append("")
+        for doc in self.storage.list(NS_BUNDLE, "%s/" % tab):
+            k2 = str(doc.get("key2") or "")
+            if k2:
+                out.append(k2)
+        return out
+
+    def mark_bundle_synced(self, tab: str, key2: str, sha: str) -> None:
+        """记下推给主站的 sha：内容没变就不重复推。"""
+        key = self._doc_key(tab, key2)
+        doc = self.storage.get(NS_BUNDLE, key)
+        if doc and str(doc.get("sha256") or "") == str(sha or ""):
+            doc["synced_sha"] = str(sha or "")
+            doc["synced_at"] = _now()
+            self.storage.put(NS_BUNDLE, key, doc)
 
     # ── 图片：不要求 HTML 入口，直接落盘、登记 ──
     def put_images(self, tab: str, items, *, title: str = "",
@@ -452,6 +678,51 @@ class BundleStore:
                 "scanned": scanned, "removed": removed, "kept": kept,
                 "failed": failed}
 
+    def purge_bundles(self, now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """删掉已过期的网页包（只有上传时声明了 ``retention_days`` 的才会过期）。
+
+        一次性 Blob 传 ``retention_days=1``，第二天新包来之前旧包自动清掉；
+        日报类不声明，仍然只按同 key 覆盖、不被这里删。
+        ``now`` 只给测试注入时钟用。返回里带 ``removed_items``，供上层顺手
+        把对应的 Panel/Label 也撤掉，避免留下打不开的空 tab。
+        """
+        ref = now or datetime.now()
+        if ref.tzinfo is None:
+            ref = ref.astimezone()
+        scanned = removed = kept = failed = 0
+        items: List[Tuple[str, str]] = []
+        for doc in self.storage.list(NS_BUNDLE):
+            scanned += 1
+            expires = _parse_ts(doc.get("expires_at"))
+            if expires is None:
+                days = normalize_bundle_retention(doc.get("retention_days"))
+                if days <= 0:
+                    kept += 1                 # 没声明保留期的包不删
+                    continue
+                base = _parse_ts(doc.get("uploaded_at") or doc.get("updated_at"))
+                if base is None:
+                    kept += 1                 # 没时间戳不敢删
+                    continue
+                expires = base + timedelta(days=days)
+            if expires.tzinfo is None:
+                expires = expires.astimezone()
+            if expires > ref:
+                kept += 1
+                continue
+            tab = str(doc.get("tab") or "")
+            key2 = str(doc.get("key2") or "")
+            try:
+                ok = self.delete(tab, key2)
+            except OSError:
+                ok = False
+            if ok:
+                removed += 1
+                items.append((tab, key2))
+            else:
+                failed += 1
+        return {"scanned": scanned, "removed": removed, "kept": kept,
+                "failed": failed, "removed_items": items}
+
     # ── 读 ──
     def info(self, tab: str, key2: str = "") -> Optional[Dict[str, Any]]:
         doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
@@ -493,7 +764,18 @@ class BundleStore:
 
         ``key2`` 为空就是 ``<root>/<tab>/<rel>``（老路径），有 K2 就是
         ``<root>/<tab>/<key2>/<rel>``。
+
+        文件不在磁盘上时，先尝试从存储里的 zip_b64 恢复一次再找：网页包本体
+        已经落库，容器重启丢了临时盘也能把 tab 页打开。
         """
+        full, err = self._file_existing(tab, rel, key2)
+        if not err:
+            return full, err
+        if err == "文件不存在" and self.restore(tab, key2):
+            return self._file_existing(tab, rel, key2)
+        return full, err
+
+    def _file_existing(self, tab: str, rel: str, key2: str = "") -> Tuple[str, str]:
         try:
             safe = _safe_rel(rel)
         except BundleError as e:

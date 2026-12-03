@@ -272,10 +272,14 @@ python -m async_dashboard keys revoke --client-id c_xxx
 
 client 只能写/同步自己 `machine` 的数据，跨机器写直接 403。
 
-## 机器名（只管理，不渲染）
+## 机器名（分组展示，可查询）
 
-tab / panel / 事实行都带 `machine`，写入时由框架自动填（`ASYNC_DASHBOARD_MACHINE`
-或主机名）。**页面 HTML 不输出机器名**，但可以查：
+tab / panel / 事实行都带 `machine`，写入时由框架自动填（`ASYNC_DASHBOARD_MACHINE`、
+客户端密钥绑定的机器名，或 `X-Dashboard-Server`）
+
+看板把 **本机标签放最前**，其它机器的标签单独分组（顶部一排机器切换）。
+机器名只在分组标签里显示给人看；DOM 里用不透明的分组号（`data-machine="m0"`），
+不把主机名写进属性。也可以直接查：
 
 ```bash
 python -m async_dashboard machines            # 有多少台、每台多少 tab/panel/同步状态
@@ -284,6 +288,16 @@ GET /api/v1/machines/<name>
 GET /api/v1/tabs?machine=nas
 POST /api/v1/sync/retry?machine=nas
 ```
+
+### 多级看板：机器 → K1 标签 → K2 窗口
+
+- **第一级（机器）**：只有多台机器都有内容时才出现切换条，本机默认选中；
+- **第二级（K1）**：每台机器一条标签栏（`tab`）；
+- **第三级（K2）**：同一个标签下若有 **≥2 个独立窗口**（网页包 / iframe / 图片 /
+  嵌入），自动摊成二级子标签，点一下切一个子项目；内联内容（html/markdown/图例 /
+  模板）仍按原来的纵向堆叠显示。
+
+例：股票（本机）→ 沪深300 波动率曲面 / 沪深300 持仓分布，各是一个 K2 子标签。
 
 ## 配置：仓外一份 secrets.json（与飞书同文件）
 
@@ -336,24 +350,50 @@ Cookie 里放的是 `hmac_sha256(password, ts)`，不存明文、不落库。
 ## HTML 报告包（bundle）
 
 任务报告常常是「一个 HTML + 一堆图片」，不是几行数据。约定 **tab 是 key、内容是 value**，
-value 不一定是压缩包，三种形态都收（自动识别，不用调用方声明）：
+value 不一定是压缩包，以下几种形态都收（**按内容识别，不看 Content-Type**）：
 
 | value 形态 | 怎么传 | 适合 |
 |---|---|---|
-| zip 字节 | `Content-Type: application/zip`，body 直接是 zip | 多文件，最省事 |
-| base64（转义） | JSON `{"zip_b64": "..."}` 或 `{"content_b64": "..."}` | 只能走 JSON 的通道 |
-| 单个 HTML | JSON `{"html": "<html>…"}`、`{"content": "…"}`，或 base64 | 一份 HTML，没图片 |
+| 任意 Blob 字节 | POST body 直接是字节，`Content-Type` 可写 `application/octet-stream` | 网页里 `fetch(url,{body:blob})` 原样上传 |
+| zip 字节 | body 直接是 zip | 多文件，最省事 |
+| gzip 包着的 zip/HTML | body 是 gzip 字节，收到后自动解一层再识别 | 传之前顺手压了一层 |
+| base64（转义） | JSON `{"zip_b64": "..."}`、`{"content_b64": "..."}` 或 `{"html_b64": "..."}` | 只能走 JSON 的通道 |
+| 单个 HTML | JSON `{"html": "<html>…"}`、`{"content": "…"}`，或原始/转义文本 | 一份 HTML，没图片 |
 
-已经 HTML 转义过的 `&lt;html&gt;` 会按原意反转义回去；既不是 zip 也不像 HTML 的内容直接 400。
+识别规则：zip 魔数 → 解包；`1f 8b` gzip 魔数 → 解压后再判（解压上限 64MB，防炸弹）；
+开头能找到 HTML 标签（`<!doctype html>`、`<html>`、`<h1>` 这类片段都算）→ 当单个 HTML。
+既不是 zip/gzip 也不像 HTML 的二进制会明确报「无法识别的 Blob」并 400，
+不会再落到解包器误报「不是合法 zip」。已经 HTML 转义过的 `&lt;html&gt;` 会按原意反转义回去。
+
+**一次性 Blob 按天过期**：上传时加 `?retention_days=1`（或 JSON 字段 `retention_days`），
+服务端在元信息里记 `expires_at`，主 Server 每小时扫一次、到期删包并撤掉对应窗口/标签页；
+分布式节点同步时也把 `retention_days` 带给主站，主站那份同样到期。不传则永久保留
+（日报类每天同 key 覆盖即可，不参与自动清理）。运维口 `POST /api/v1/bundles/purge`
+可立刻扫一遍到期项（需要 token）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/v1/bundles/<tab>` | 上传（同 tab 覆盖，只留最新一版） |
-| GET | `/api/v1/bundles` | 全部 bundle 的元信息（大小/入口/文件数/sha256） |
+| POST | `/api/v1/bundles/<tab>` | 上传（同 tab 覆盖，只留最新一版；可带 `retention_days`） |
+| POST | `/api/v1/bundles/purge` | 立刻清理到期的网页包（运维口，需要 token） |
+| GET | `/api/v1/bundles` | 全部 bundle 的元信息（大小/入口/文件数/sha256/expires_at） |
 | GET | `/api/v1/bundles/<tab>` | 单个元信息 |
 | GET | `/api/v1/bundles/<tab>/download` | 下载原始 value |
 | GET | `/files/bundles/<tab>/<path>` | 解包后的静态文件（页面 iframe 用） |
+| GET | `/assets/private/<tab>/<path>` | 老页面引图路径兼容（见下） |
 | DELETE | `/api/v1/bundles/<tab>` | 删掉 |
+
+**内容落库、可从库恢复**：解包后的 zip 本体以 `zip_b64` 存进存储（SQLite/快照），
+磁盘上另写 `.extract-meta.json` 记 sha。容器重启、临时盘被清后，`/files/bundles/...`
+第一次访问会按库里的这一份自动重新解包，tab 页不会变成 404。
+
+**老页面引图路径**：业务页常写 `assets/private/<task_key>/<文件名>`（如
+`house_watch_chart/house_watch_latest-2.png`）。两种写法都兼容：
+
+- 根-相对 `/assets/private/<task_key>/<文件>` → 在该 task 的包（含各 K2 子目录）里找；
+- 相对 `assets/private/<task_key>/<文件>` → 浏览器拼成 `/files/bundles/<当前tab>/...`，
+  在当前包里找不到时回落到那个 task 的目录里找。
+
+所以老页面搬过来不用改图片路径。
 
 上传后自动注册一个 `htmlzip` 面板，`source=/files/bundles/<tab>/<entry>`，页面直接 iframe 打开：
 
@@ -362,6 +402,8 @@ python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
     --file out/report.zip --bundle-title 股票报告
 python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
     --file out/report.html          # 单文件也行，是不是 zip 自动判
+python -m async_dashboard bundle push --url http://nas:8790 --tab daily_blob \
+    --file out/today.html.gz --retention-days 1   # 一次性 Blob：第二天自动清
 python -m async_dashboard bundle list --url http://nas:8790
 ```
 
@@ -546,6 +588,11 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 `sync`、`sync-worker` 或 `serve --sync-every N` 时会把本机图片先推到主 Server
 （同一 sha256 不重复推），然后才推 panel —— 主站收到 `source=/files/bundles/...`
 时文件已经在，不会裂图。Python 客户端直接用 `DashboardClient.push_images_sync()`。
+
+**网页包同理**：`sync_bundles_once()` 每轮把本机登记的 bundle（含各 K2）按
+`tab?panel=<K2>` 推到主 Server，推成功后在库里记 `synced_sha`，内容没变就不重推。
+没有这一步，distributed 节点虽然同步了 panel，主站却拿不到 zip，非本机的 tab 页
+打开就是「文件不存在」；有了它，主站按机器分组也能把别家的网页包正常显示。
 
 > 走 HTTP 时受服务端 `MAX_BODY`（默认 8MB）限制：单张图片走原始字节最省；多张
 > 走 JSON base64 时注意总大小。
