@@ -198,6 +198,19 @@ def main(argv=None) -> int:
     sp.add_argument("--panel", default="",
                     help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
 
+    sp = sub.add_parser("embed", help="嵌入式标签：K2 窗口（iframe / 内联 HTML）")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "list", "get", "delete"])
+    sp.add_argument("--url", default="", help="服务端地址（默认 center.url）")
+    sp.add_argument("--tab", default="", help="标签页 key（K1）")
+    sp.add_argument("--panel", default="", help="窗口 key（K2）")
+    sp.add_argument("--src", default="", help="iframe/图片地址（http(s):// 或站内路径）")
+    sp.add_argument("--html", default="", help="内联 HTML 片段")
+    sp.add_argument("--kind", default="", help="iframe/html/markdown/image（默认按内容推断）")
+    sp.add_argument("--embed-title", dest="embed_title", default="")
+    sp.add_argument("--height", default="")
+
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
     sp.add_argument("--token", default="")
@@ -345,6 +358,48 @@ def main(argv=None) -> int:
                 got = {"ok": True, "saved": args.file}
             except Exception as e:                            # noqa: BLE001
                 got = {"ok": False, "error": str(e)[:200]}
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
+    if args.cmd == "embed":
+        # 上传的第二种：K1 页里的 K2 窗口（iframe / 内联 HTML）
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "")
+        if not url:
+            print("embed 需要 --url（或 center.url / ASYNC_DASHBOARD_URL）",
+                  file=sys.stderr)
+            return 2
+        client = DashboardClient(url, args.token or sec.get("token", ""),
+                                 timeout=30.0, server_id=args.server_id or "",
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
+        act = args.action or "push"
+        if act == "push":
+            if not args.tab or not args.panel:
+                print("push 需要 --tab（K1）与 --panel（K2）", file=sys.stderr)
+                return 2
+            kind = args.kind or ("html" if args.html else "iframe")
+            got = client.push_embed_sync(args.tab, args.panel, kind=kind,
+                                         url=args.src, html=args.html,
+                                         title=args.embed_title, height=args.height)
+        elif act == "list":
+            params = {"tab": args.tab} if args.tab else None
+            got = client._request("GET", "/api/v1/embeds", params, None)
+        elif act == "get":
+            if not args.tab or not args.panel:
+                print("get 需要 --tab 与 --panel", file=sys.stderr)
+                return 2
+            got = client._request("GET", "/api/v1/embeds/%s/%s" % (
+                urllib.parse.quote(args.tab, safe=""),
+                urllib.parse.quote(args.panel, safe="")), None, None)
+        else:
+            if not args.tab or not args.panel:
+                print("delete 需要 --tab 与 --panel", file=sys.stderr)
+                return 2
+            got = client._request("DELETE", "/api/v1/embeds/%s/%s" % (
+                urllib.parse.quote(args.tab, safe=""),
+                urllib.parse.quote(args.panel, safe="")), None, None)
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
 

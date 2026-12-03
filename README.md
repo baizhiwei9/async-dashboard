@@ -425,6 +425,37 @@ POST /api/v1/bundles/<tab>?entry=index.html&panel=hs300_report
 不传 `panel` 时沿用老行为（网页包固定 `bundle__<tab>`，图片按文件名生成窗口 key）。
 一次上传多张图不能共用一个 K2（一个窗口一个 key），请逐张推或让框架自动生成。
 
+**K2 落盘也分开**：解包目录是 `<bundle 根>/<K1>/<K2>/`，页面路径
+`/files/bundles/<K1>/<K2>/<入口页>`。否则同 tab 的第二个网页包会把第一个的目录
+整个替换掉，前一个窗口直接 404。老的单 key 路径 `/files/bundles/<tab>/<文件>`
+继续可用（没有 K2 时仍解析到 `<根>/<tab>/`）。
+
+### 上传的第二种：嵌入式标签（K2 窗口）
+
+不是每个窗口都是「一个网页包」或「一张图」——有的就是一个外链页面或一小段 HTML。
+这类走 `embed`：
+
+```bash
+# iframe：直接嵌一个地址（http(s):// 或站内 / 开头）
+python -m async_dashboard embed push --url $BASE --token $TOKEN \
+    --tab stock --panel hs300_vol --src https://example.com/vol --embed-title "沪深300 波动率曲面"
+
+# 内联 HTML 片段
+python -m async_dashboard embed push --url $BASE --token $TOKEN \
+    --tab stock --panel hs300_pos --html "<b>持仓分布</b>"
+```
+
+```
+POST   /api/v1/embeds/<tab>/<K2>    JSON {"url"} 或 {"html"}，可带 kind/title/height
+GET    /api/v1/embeds[?tab=<K1>]    列出所有嵌入窗口
+GET    /api/v1/embeds/<tab>/<K2>    单条
+DELETE /api/v1/embeds/<tab>/<K2>    删掉这一个窗口
+```
+
+`kind` 支持 `iframe` / `html` / `markdown` / `image`；不传就按内容推断（有 html 走
+`html`，有 `image_url` 走 `image`，否则 `iframe`）。URL 只允许 `http(s)://` 或站内
+`/` 开头，挡住 `javascript:` 这类。K1+K2 都相同时回 `exists: true` 并照常覆盖。
+
 ### tab key 已存在：回告「本地已有」+ 飞书提醒
 
 写 bundle / 图片 / 标签时，服务端只看 **tab key**（不看标题）判断是否已有：

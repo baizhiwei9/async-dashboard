@@ -207,9 +207,26 @@ class DashboardClient:
         return self._request_raw(path, bytes(data or b""))
 
     async def push_bundle(self, tab: str, data: bytes, *, entry: str = "index.html",
-                          title: str = "") -> Dict[str, Any]:
+                          title: str = "", panel: str = "") -> Dict[str, Any]:
         return await asyncio.to_thread(self.push_bundle_sync, tab, data,
-                                       entry=entry, title=title)
+                                       entry=entry, title=title, panel=panel)
+
+    # ── 嵌入式标签：K2 窗口（iframe / 内联 HTML / 图片 URL）──
+    def push_embed_sync(self, tab: str, key2: str, *, kind: str = "iframe",
+                        url: str = "", html: str = "", title: str = "",
+                        height: str = "", width: str = "") -> Dict[str, Any]:
+        """往某个 tab 页里放一个窗口（K2）：上传的第二种，与整页上传并列。"""
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        path = "/api/v1/embeds/%s/%s" % (
+            urllib.parse.quote(str(tab or ""), safe=""),
+            urllib.parse.quote(str(key2 or ""), safe=""))
+        payload = {"kind": kind or "iframe", "url": url or "", "html": html or "",
+                   "title": title or "", "height": height or "", "width": width or ""}
+        return self._request("POST", path, None, payload)
+
+    async def push_embed(self, tab: str, key2: str, **kw) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.push_embed_sync, tab, key2, **kw)
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def push_image_sync(self, tab: str, name: str, data: bytes, *,

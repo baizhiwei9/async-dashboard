@@ -184,6 +184,8 @@ class DashboardAPI:
             return Response.json({"ok": True, **self.dash.write_busy()})
         if path.startswith("/api/v1/images") or path.startswith("/api/images"):
             return await self._images(req)
+        if path.startswith("/api/v1/embeds") or path.startswith("/api/embeds"):
+            return await self._embeds(req)
         if path.startswith("/api/v1/bundles") or path.startswith("/api/bundles"):
             return await self._bundles(req)
         if not self._read_ok(req):
@@ -308,16 +310,20 @@ class DashboardAPI:
     async def _bundles(self, req: Request) -> Response:
         """HTML 压缩包：**tab 是 key，zip 是 value**。
 
-        POST   /api/v1/bundles/<tab>          body=zip 原始字节（或 JSON {"zip_b64":...}）
-        GET    /api/v1/bundles                列表
-        GET    /api/v1/bundles/<tab>          元信息
-        GET    /api/v1/bundles/<tab>/download 下载 zip
-        DELETE /api/v1/bundles/<tab>          删除
+        POST   /api/v1/bundles/<tab>?panel=<K2>   body=zip 原始字节（或 JSON {"zip_b64":...}）
+        GET    /api/v1/bundles                    列表
+        GET    /api/v1/bundles/<tab>[?panel=<K2>] 元信息
+        GET    /api/v1/bundles/<tab>/download[?panel=<K2>]  下载 zip
+        DELETE /api/v1/bundles/<tab>[?panel=<K2>] 删除
+
+        两级 key：``<tab>`` 是 K1（标签页），``panel`` 是 K2（页里的嵌入窗口）。
+        不传 K2 就是老行为（一个 tab 一个网页包）。
         """
         parts = _split(req.path)
         rest = parts[3:] if len(parts) > 3 else []
         tab = rest[0] if rest else ""
         action = rest[1] if len(rest) > 1 else ""
+        key2 = str(req.query.get("panel") or req.query.get("panel_key") or "").strip()
         if req.method == "GET":
             if not self._read_ok(req):
                 return Response.error("密钥/token 不对", 401)
@@ -325,7 +331,7 @@ class DashboardAPI:
                 got = await asyncio.to_thread(self.dash.bundles.browse)
                 return Response.json({"ok": True, "bundles": got, "count": len(got)})
             if action == "download":
-                data = await asyncio.to_thread(self.dash.bundles.data, tab)
+                data = await asyncio.to_thread(self.dash.bundles.data, tab, key2)
                 if not data:
                     return Response.error("没有这个压缩包", 404)
                 return Response(status=200, body=data,
@@ -333,7 +339,7 @@ class DashboardAPI:
                                          "Content-Disposition":
                                              'attachment; filename="%s.zip"' % tab,
                                          "Cache-Control": "no-cache"})
-            info = await asyncio.to_thread(self.dash.bundles.info, tab)
+            info = await asyncio.to_thread(self.dash.bundles.info, tab, key2)
             if not info:
                 return Response.error("没有这个压缩包", 404)
             return Response.json({"ok": True, "bundle": info})
@@ -342,14 +348,15 @@ class DashboardAPI:
         if not tab:
             return Response.error("缺少 tab", 400)
         if req.method == "DELETE":
-            ok = await asyncio.to_thread(self.dash.bundles.delete, tab)
-            return Response.json({"ok": True, "deleted": ok})
+            ok = await asyncio.to_thread(self.dash.bundles.delete, tab, key2)
+            return Response.json({"ok": True, "deleted": ok, "key": tab,
+                                  "key2": key2})
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
         if not self.dash.write_gate.try_enter("bundle"):
             return self._busy_response("bundle")
-        existed = bool(self.dash.bundles.info(tab))     # 只看 tab key，不看标题
-        panel = str(req.query.get("panel") or req.query.get("panel_key") or "")
+        existed = bool(self.dash.bundles.has(tab))      # 只看 tab key，不看标题
+        panel = key2
         pid_guess = panel or ("bundle__%s" % tab)
         panel_existed = self.dash.panel_exists(tab, pid_guess)
         entry = req.query.get("entry") or "index.html"
@@ -377,7 +384,8 @@ class DashboardAPI:
         key2 = str(info.get("key2") or "")
         body = {"ok": True, "bundle": info,
                 "key": tab, "key2": key2,
-                "page": "/files/bundles/%s/%s" % (info["tab"], info["entry"])}
+                "page": info.get("page") or "/files/bundles/%s/%s"
+                % (info["tab"], info["entry"])}
         if panel_existed:
             body.update(exists=True, panel_exists=True,
                         message="本地已有该 tab key=%s / 窗口 key=%s（网页包），已覆盖"
@@ -448,7 +456,7 @@ class DashboardAPI:
             return Response.error("只支持 GET/POST/DELETE", 405)
         if not self.dash.write_gate.try_enter("image"):
             return self._busy_response("image")
-        existed = bool(self.dash.bundles.images(tab)) or bool(self.dash.bundles.info(tab))
+        existed = bool(self.dash.bundles.images(tab)) or self.dash.bundles.has(tab)
         panel = str(req.query.get("panel") or req.query.get("panel_key") or "")
         panel_existed = self.dash.panel_exists(tab, panel) if panel else False
         title = str(req.query.get("title") or "")
@@ -508,13 +516,104 @@ class DashboardAPI:
                 "image", True, title, key2)
         return Response.json(body)
 
+    async def _embeds(self, req: Request) -> Response:
+        """嵌入式标签：上传的第二种 —— K2 是页里的那个窗口。
+
+        POST   /api/v1/embeds/<tab>/<key2>   JSON {"url"|"html", "kind", "title", "height"}
+        GET    /api/v1/embeds[?tab=<tab>]    列表
+        GET    /api/v1/embeds/<tab>/<key2>   单条
+        DELETE /api/v1/embeds/<tab>/<key2>   删除
+
+        与 K1 上传（bundle / image）并列：K1 是整页，这里只往页里放一个窗口。
+        同 tab 下不同 key2 互不影响；tab+key2 都相同才覆盖。
+        """
+        parts = _split(req.path)
+        rest = parts[3:] if len(parts) > 3 else []
+        tab = rest[0] if rest else str(req.query.get("tab") or "")
+        key2 = rest[1] if len(rest) > 1 else ""
+        key2 = key2 or str(req.query.get("panel") or req.query.get("panel_key") or "")
+        if req.method == "GET":
+            if not self._read_ok(req):
+                return Response.error("密钥/token 不对", 401)
+            if tab and key2:
+                doc = await asyncio.to_thread(
+                    self.dash.storage.get, self.dash.NS_PANEL,
+                    self.dash.panel_key(tab, key2))
+                if not doc:
+                    return Response.error("没有这个嵌入窗口：%s/%s" % (tab, key2), 404)
+                return Response.json({"ok": True, "key": tab, "key2": key2,
+                                      "embed": doc})
+            rows = []
+            for doc in self.dash.storage.list(self.dash.NS_PANEL):
+                if not (doc.get("meta") or {}).get("embed"):
+                    continue
+                if tab and doc.get("label_id") != tab:
+                    continue
+                rows.append(doc)
+            rows.sort(key=lambda d: (str(d.get("label_id") or ""),
+                                     int(d.get("order") or 100),
+                                     str(d.get("id") or "")))
+            return Response.json({"ok": True, "embeds": rows, "count": len(rows),
+                                  "key": tab})
+        if not self._write_ok(req):
+            return Response.error("写接口需要 token（X-Dashboard-Token）", 401)
+        if not tab or not key2:
+            return Response.error("需要 /api/v1/embeds/<tab>/<key2>", 400)
+        if req.method == "DELETE":
+            ok = await asyncio.to_thread(self.dash.delete_embed, tab, key2)
+            return Response.json({"ok": True, "deleted": ok, "key": tab,
+                                  "key2": key2})
+        if req.method != "POST":
+            return Response.error("只支持 GET/POST/DELETE", 405)
+        payload = req.json() if isinstance(req.json(), dict) else {}
+        url = str(payload.get("url") or req.query.get("url") or "")
+        html = str(payload.get("html") or payload.get("content") or "")
+        kind = str(payload.get("kind") or req.query.get("kind") or "").strip().lower()
+        if not kind:
+            if html:
+                kind = "html"
+            elif payload.get("image_url"):
+                kind, url = "image", str(payload.get("image_url"))
+            else:
+                kind = "iframe"
+        title = str(payload.get("title") or req.query.get("title") or "")
+        height = str(payload.get("height") or req.query.get("height") or "")
+        width = str(payload.get("width") or req.query.get("width") or "")
+        existed = self.dash.panel_exists(tab, key2)
+        try:
+            got = await asyncio.to_thread(
+                self.dash.put_embed, tab, key2, kind=kind, url=url, html=html,
+                title=title, height=height, width=width)
+        except ValueError as e:
+            return Response.error(str(e), 400)
+        body = {"ok": True, **got,
+                "exists": existed,
+                "message": "本地已有该 tab key=%s / 窗口 key=%s（嵌入），已覆盖"
+                           % (tab, key2) if existed else
+                           "该 tab key=%s 已新建窗口 key=%s（嵌入）" % (tab, key2)}
+        if existed:
+            body["notify"] = await asyncio.to_thread(
+                self.dash.note_duplicate_write, self._writer_name(req), tab,
+                "embed", True, title or key2, key2)
+        return Response.json(body)
+
     async def _bundle_file(self, req: Request) -> Response:
-        """解包后的静态文件：/files/bundles/<tab>/<path>。"""
+        """解包后的静态文件：``/files/bundles/<tab>/[<K2>/]<path>``。
+
+        带 K2 时路径多一段：先按「第二段是不是已登记的 K2」判断，是就走
+        ``<tab>/<key2>/<文件>``，否则仍按老路径 ``<tab>/<文件>`` 解析。
+        """
         rel = req.path[len("/files/bundles/"):].lstrip("/")
         if "/" not in rel:
             return Response.error("需要 /files/bundles/<tab>/<文件>", 400)
         tab, sub = rel.split("/", 1)
-        full, err = await asyncio.to_thread(self.dash.bundle_file, tab, sub)
+        key2 = ""
+        if "/" in sub:
+            head, tail = sub.split("/", 1)
+            if "." not in head and await asyncio.to_thread(self.dash.bundles.info,
+                                                          tab, head):
+                key2, sub = head, tail
+        full, err = await asyncio.to_thread(self.dash.bundle_file, tab, sub, key2)
         if err:
             return Response.error(err, 404 if "不存在" in err else 400)
         ext = os.path.splitext(full)[1].lower()
