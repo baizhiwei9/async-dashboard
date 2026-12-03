@@ -85,6 +85,7 @@ class Label:
     title: str = ""
     order: int = 100
     server_id: str = ""          # "" = 全局标签，所有服务器都展示
+    machine: str = ""            # 绑定机器名：只做管理，不渲染
     visibility: str = "public"
     meta: Dict[str, Any] = field(default_factory=dict)
     updated_at: str = field(default_factory=now_iso)
@@ -97,6 +98,7 @@ class Label:
         except (TypeError, ValueError):
             self.order = 100
         self.server_id = as_id(self.server_id, fallback="main") if self.server_id else ""
+        self.machine = str(self.machine or "")[:64]
         if self.visibility not in VISIBILITIES:
             self.visibility = "public"
         if not isinstance(self.meta, dict):
@@ -129,6 +131,7 @@ class Panel:
     width: str = ""
     height: str = ""
     server_id: str = ""
+    machine: str = ""            # 绑定机器名：只做管理，不渲染
     meta: Dict[str, Any] = field(default_factory=dict)
     updated_at: str = field(default_factory=now_iso)
 
@@ -153,6 +156,7 @@ class Panel:
         self.width = str(self.width or "")[:32]
         self.height = str(self.height or "")[:32]
         self.server_id = as_id(self.server_id, fallback="main") if self.server_id else ""
+        self.machine = str(self.machine or "")[:64]
         if not isinstance(self.meta, dict):
             self.meta = {"raw": str(self.meta)[:500]}
         self.updated_at = self.updated_at or now_iso()
@@ -181,6 +185,7 @@ class Fact:
     quality: str = "ok"
     source: str = ""
     server_id: str = ""
+    machine: str = ""            # 绑定机器名
     updated_at: str = field(default_factory=now_iso)
 
     def clean(self) -> Optional["Fact"]:
@@ -200,6 +205,7 @@ class Fact:
             self.quality = "ok"
         self.source = str(self.source or "")[:200]
         self.server_id = as_id(self.server_id, fallback="main") if self.server_id else ""
+        self.machine = str(self.machine or "")[:64]
         self.updated_at = self.updated_at or now_iso()
         return self if self.date else None
 
@@ -227,6 +233,7 @@ def facts_from_pr237_payload(payload: Dict[str, Any],
             quality=r.get("quality") or "ok",
             source=r.get("source") or source,
             server_id=r.get("server_id") or server,
+            machine=r.get("machine") or payload.get("machine") or "",
         ).clean()
         if f is not None:
             out.append(f)
@@ -261,6 +268,7 @@ class Message:
     mode: str = "upsert"
     order: int = 100
     server_id: str = ""
+    machine: str = ""
     visibility: str = "public"
     template: str = ""           # tab 的范本样：没有数据时展示在顶部
     meta: Dict[str, Any] = field(default_factory=dict)
@@ -276,6 +284,7 @@ class Message:
         except (TypeError, ValueError):
             self.order = 100
         self.server_id = as_id(self.server_id, fallback="main") if self.server_id else ""
+        self.machine = str(self.machine or "")[:64]
         if self.visibility not in VISIBILITIES:
             self.visibility = "public"
         self.template = str(self.template or "")[:400000]
@@ -293,6 +302,8 @@ class Message:
             cp = cp.clean()
             if cp.server_id == "":
                 cp.server_id = self.server_id
+            if cp.machine == "":
+                cp.machine = self.machine
             cleaned.append(cp)
         self.panels = cleaned
         return self
@@ -314,6 +325,7 @@ class Message:
             mode=payload.get("mode") or "upsert",
             order=payload.get("order", tab.get("order", 100)),
             server_id=payload.get("server_id") or payload.get("server") or "",
+            machine=payload.get("machine") or "",
             visibility=payload.get("visibility") or tab.get("visibility") or "public",
             template=payload.get("template") or tab.get("template") or "",
             meta=payload.get("meta") or {},
