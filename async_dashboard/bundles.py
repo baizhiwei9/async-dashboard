@@ -30,14 +30,17 @@ import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 NS_BUNDLE = "bundles"
+NS_IMAGE = "images"                 # 单独登记图片：不要求 HTML 入口
 ENTRY_DEFAULT = "index.html"
 MAX_ZIP = 16 * 1024 * 1024          # 压缩包本体上限
 MAX_UNZIP = 64 * 1024 * 1024        # 解压后总大小上限
 MAX_FILES = 500
+MAX_IMAGE = 16 * 1024 * 1024        # 单张图片上限
 TAB_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}$")
 ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
 
 
 class BundleError(ValueError):
@@ -126,12 +129,14 @@ def default_root(storage) -> str:
 
 class BundleStore:
     def __init__(self, storage, root: str = "", *, max_zip: int = MAX_ZIP,
-                 max_unzip: int = MAX_UNZIP, max_files: int = MAX_FILES):
+                 max_unzip: int = MAX_UNZIP, max_files: int = MAX_FILES,
+                 max_image: int = MAX_IMAGE):
         self.storage = storage
         self.root = os.path.abspath(root or default_root(storage))
         self.max_zip = int(max_zip)
         self.max_unzip = int(max_unzip)
         self.max_files = int(max_files)
+        self.max_image = int(max_image)
         try:
             os.makedirs(self.root, exist_ok=True)
         except OSError:
@@ -238,6 +243,96 @@ class BundleStore:
         self.storage.put(NS_BUNDLE, tab, doc)
         return self.info(tab) or {}
 
+    # ── 图片：不要求 HTML 入口，直接落盘、登记 ──
+    def put_images(self, tab: str, items, *, title: str = "",
+                   machine: str = "", server_id: str = "") -> Dict[str, Any]:
+        """收一组图片，写到 ``<root>/<tab>/<name>``。
+
+        与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
+        同一个 tab 下按文件名覆盖、**不清空**已有 HTML/其它图片，所以图片和
+        ``put`` 上传的报告包可以共用一个 tab。每张图在 ``images`` 命名空间登记
+        一行，供 ``/api/v1/images`` 列表与 ``sync`` 补推使用。
+        """
+        tab = str(tab or "").strip()
+        if not TAB_RE.match(tab):
+            raise BundleError("tab 名不合法（字母数字开头，≤64，允许 ._-）")
+        if isinstance(items, dict):
+            items = list(items.items())
+        if not items:
+            raise BundleError("没有图片")
+        out = os.path.join(self.root, tab)
+        os.makedirs(out, exist_ok=True)
+        saved: List[Dict[str, Any]] = []
+        for raw_name, data in items:
+            rel = _safe_rel(raw_name)
+            ext = os.path.splitext(rel)[1].lower()
+            if ext not in IMAGE_EXT:
+                raise BundleError("不支持的图片类型：%s" % rel)
+            body = bytes(data or b"")
+            if not body:
+                raise BundleError("图片为空：%s" % rel)
+            if len(body) > self.max_image:
+                raise BundleError("图片太大：%s（%d > %d 字节）"
+                                  % (rel, len(body), self.max_image))
+            dest = os.path.join(out, rel)
+            os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
+            tmp = dest + ".tmp.%d" % os.getpid()
+            with open(tmp, "wb") as f:
+                f.write(body)
+            os.replace(tmp, dest)
+            doc = {"tab": tab, "name": rel, "size": len(body),
+                   "sha256": hashlib.sha256(body).hexdigest(),
+                   "title": (title or os.path.basename(rel))[:160],
+                   "machine": str(machine or ""),
+                   "server_id": str(server_id or ""),
+                   "updated_at": _now(), "synced_sha": ""}
+            self.storage.put(NS_IMAGE, "%s/%s" % (tab, rel), doc)
+            saved.append(doc)
+        return {"tab": tab, "images": saved, "count": len(saved)}
+
+    def images(self, tab: str = "", *, server_id: str = "") -> List[Dict[str, Any]]:
+        """登记的图片行；``tab`` 为空就是全部，``server_id`` 用于只挑本机产出的。"""
+        prefix = ("%s/" % tab) if tab else ""
+        out = []
+        for doc in self.storage.list(NS_IMAGE, prefix):
+            if server_id and str(doc.get("server_id") or "") != server_id:
+                continue
+            out.append(doc)
+        out.sort(key=lambda d: (str(d.get("tab") or ""), str(d.get("name") or "")))
+        return out
+
+    def image_data(self, tab: str, name: str) -> Optional[bytes]:
+        """读回图片原始字节；路径校验复用 :meth:`file`。"""
+        full, err = self.file(tab, name)
+        if err or not full:
+            return None
+        try:
+            with open(full, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def mark_image_synced(self, tab: str, name: str, sha: str) -> None:
+        """记下已同步的 sha：同一内容不重复推。"""
+        key = "%s/%s" % (tab, name)
+        doc = self.storage.get(NS_IMAGE, key)
+        if doc and str(doc.get("sha256") or "") == str(sha or ""):
+            doc["synced_sha"] = str(sha or "")
+            doc["synced_at"] = _now()
+            self.storage.put(NS_IMAGE, key, doc)
+
+    def delete_image(self, tab: str, name: str) -> bool:
+        tab = str(tab or "")
+        try:
+            rel = _safe_rel(name)
+        except BundleError:
+            return False
+        try:
+            os.remove(os.path.join(self.root, tab, rel))
+        except OSError:
+            pass
+        return self.storage.delete(NS_IMAGE, "%s/%s" % (tab, rel))
+
     # ── 读 ──
     def info(self, tab: str) -> Optional[Dict[str, Any]]:
         doc = self.storage.get(NS_BUNDLE, str(tab or ""))
@@ -278,4 +373,6 @@ class BundleStore:
     def delete(self, tab: str) -> bool:
         tab = str(tab or "")
         shutil.rmtree(os.path.join(self.root, tab), ignore_errors=True)
+        for doc in self.storage.list(NS_IMAGE, "%s/" % tab):
+            self.storage.delete(NS_IMAGE, "%s/%s" % (tab, doc.get("name") or ""))
         return bool(self.storage.delete(NS_BUNDLE, tab))

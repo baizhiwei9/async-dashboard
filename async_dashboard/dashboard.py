@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import socket
 import threading
@@ -30,7 +31,7 @@ from .bundles import BundleStore
 from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
-                    load_json, now_iso)
+                    load_json, now_iso, slug)
 from .sync import (DistributedTask, LedgerEntry, SyncLedger, SyncPolicy,
                    SyncTarget, _today)
 
@@ -52,6 +53,7 @@ class AsyncDashboard:
     NS_PANEL = "panels"
     NS_FACT = "facts"
     NS_SERVER = "servers"
+    NS_IMAGE = "images"
 
     def __init__(self, storage=None, *, role: str = "main", server_id: str = "",
                  upstream: str = "", token: str = "", title: str = "Async Dashboard",
@@ -181,6 +183,88 @@ class AsyncDashboard:
     def bundle_file(self, tab_id: str, rel: str):
         """解包后的静态文件 (绝对路径, 错误)；路径穿越在 BundleStore 里拒绝。"""
         return self.bundles.file(tab_id, rel)
+
+    # ── 图片：不要求 HTML，客户端产图直接推 ──
+    def put_images(self, tab_id: str, files, *, title: str = "",
+                   register: bool = True, order: int = 5,
+                   height: str = "") -> Dict[str, Any]:
+        """落一组图片并（默认）注册图片窗口。
+
+        与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
+        的客户端。窗口 source 指向 ``/files/bundles/<tab>/<name>``；分布式节点执行
+        ``sync`` / ``sync-worker`` 时会先把本机图片推上主 Server（``sync_images_once``），
+        主站就不会出现裂图。``register=False`` 时只落盘+登记，窗口由调用方自己注册。
+        """
+        items = list(files.items()) if isinstance(files, dict) else list(files or [])
+        info = self.bundles.put_images(tab_id, items, title=title,
+                                       machine=self.machine,
+                                       server_id=self.server_id)
+        if not (self.storage.get(self.NS_LABEL, tab_id) or {}):
+            self.register_label(Label(id=tab_id, title=title or tab_id,
+                                      server_id=""))
+        panels = []
+        if register:
+            for n, item in enumerate(info["images"]):
+                digest = hashlib.sha1(item["name"].encode("utf-8")).hexdigest()[:8]
+                stem = slug(os.path.splitext(item["name"])[0].replace("/", "_"))[:20]
+                panel = self.register_panel(Panel(
+                    id="img__%s__%s_%s" % (tab_id[:24], stem, digest),
+                    label_id=tab_id,
+                    title=item.get("title") or item["name"],
+                    kind="image",
+                    source="/files/bundles/%s/%s" % (tab_id, item["name"]),
+                    height=height, order=order + n,
+                    meta={"image_tab": tab_id, "image": item["name"],
+                          "size": item.get("size"),
+                          "sha256": item.get("sha256")}))
+                panels.append(panel.to_row())
+        return {"tab": tab_id, "images": info["images"], "panels": panels,
+                "count": info["count"]}
+
+    def images(self, tab_id: str = "") -> List[Dict[str, Any]]:
+        return self.bundles.images(tab_id)
+
+    def image_file(self, tab_id: str, name: str):
+        return self.bundles.file(tab_id, name)
+
+    def delete_image(self, tab_id: str, name: str) -> bool:
+        return self.bundles.delete_image(tab_id, name)
+
+    def sync_images_once(self) -> Dict[str, Any]:
+        """把本机登记的图片推到主 Server；同一 sha 不重复推。
+
+        只推 ``server_id == 本机`` 的行：主 Server 收下来的别家图片不会再被回传。
+        """
+        if not self.client:
+            return {"ok": False, "skipped": "no upstream", "pushed": 0,
+                    "failed": 0, "skipped_count": 0}
+        pushed = failed = unchanged = 0
+        results = []
+        for doc in self.bundles.images(server_id=self.server_id):
+            tab, name = doc.get("tab"), doc.get("name")
+            sha = str(doc.get("sha256") or "")
+            if sha and sha == str(doc.get("synced_sha") or ""):
+                unchanged += 1
+                continue
+            data = self.bundles.image_data(tab, name)
+            if not data:
+                failed += 1
+                results.append({"tab": tab, "name": name, "ok": False,
+                                "error": "local file missing"})
+                continue
+            got = self.client.push_image_sync(tab, name, data,
+                                              title=doc.get("title") or "")
+            ok = bool(got.get("ok"))
+            if ok:
+                self.bundles.mark_image_synced(tab, name, sha)
+                pushed += 1
+            else:
+                failed += 1
+            results.append({"tab": tab, "name": name, "ok": ok,
+                            "error": "" if ok else str(got.get("error")
+                                                       or got.get("detail") or "")[:200]})
+        return {"ok": failed == 0, "pushed": pushed, "failed": failed,
+                "skipped_count": unchanged, "results": results}
 
     # ── 写消息 ──
     def write_message(self, message: Message) -> Dict[str, Any]:
@@ -417,8 +501,11 @@ class AsyncDashboard:
         if not self.client:
             return {"ok": False, "skipped": "no upstream"}
         try:
+            # 先把图片推上去，再推 panels：主 Server 收到 panel 时 /files/bundles/... 已经能取到
+            images = self.sync_images_once()
             got = self.client.sync_bundle_sync(self.sync_bundle())
-            return {"ok": bool(got.get("ok")), "resp": got}
+            return {"ok": bool(got.get("ok")) and bool(images.get("ok")),
+                    "images": images, "resp": got}
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
@@ -590,11 +677,14 @@ class AsyncDashboard:
         成功次数用满 ``sync_policy.daily_limit`` 之后才停手。
         """
         while True:
-            got = self.sync_pending(date=date, force=False)
+            # 图片不走事实行账本：每轮先补推本机产出的图片（同一 sha 自动跳过）
+            images = self.sync_images_once()
+            got = dict(self.sync_pending(date=date, force=False))
+            got["images"] = images
             if once:
                 return got
             # 还有失败的就按退避快重试；全推成功了就按 interval 慢轮询
-            failed = int(got.get("failed") or 0)
+            failed = int(got.get("failed") or 0) + int(images.get("failed") or 0)
             wait = self.sync_policy.delay(failed) if failed else float(interval)
             try:
                 time.sleep(max(1.0, min(float(interval), wait)))

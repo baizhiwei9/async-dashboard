@@ -183,3 +183,43 @@ class DashboardClient:
                           title: str = "") -> Dict[str, Any]:
         return await asyncio.to_thread(self.push_bundle_sync, tab, data,
                                        entry=entry, title=title)
+
+    # ── 图片：不要求 HTML，客户端产图直接推 ──
+    def push_image_sync(self, tab: str, name: str, data: bytes, *,
+                        title: str = "") -> Dict[str, Any]:
+        """推单张图片：body 为原始字节，文件名走 query。"""
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        import mimetypes
+        ctype = mimetypes.guess_type(str(name))[0] or "application/octet-stream"
+        query = urllib.parse.urlencode({"name": str(name or ""),
+                                        "title": str(title or "")})
+        path = "/api/v1/images/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
+                                         query)
+        return self._request_raw(path, bytes(data or b""), content_type=ctype)
+
+    def push_images_sync(self, tab: str, files, *,
+                         title: str = "") -> Dict[str, Any]:
+        """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。"""
+        items = list(files.items()) if isinstance(files, dict) else list(files or [])
+        results, pushed, failed = [], 0, 0
+        for name, data in items:
+            got = self.push_image_sync(tab, name, data, title=title)
+            ok = bool(got.get("ok"))
+            pushed += int(ok)
+            failed += int(not ok)
+            results.append({"name": name, "ok": ok,
+                            "error": "" if ok else str(got.get("error")
+                                                       or got.get("detail") or "")[:200]})
+        return {"ok": failed == 0, "pushed": pushed, "failed": failed,
+                "results": results}
+
+    async def push_image(self, tab: str, name: str, data: bytes, *,
+                         title: str = "") -> Dict[str, Any]:
+        return await asyncio.to_thread(self.push_image_sync, tab, name, data,
+                                       title=title)
+
+    async def push_images(self, tab: str, files, *,
+                          title: str = "") -> Dict[str, Any]:
+        return await asyncio.to_thread(self.push_images_sync, tab, files,
+                                       title=title)
