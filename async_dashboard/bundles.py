@@ -27,6 +27,7 @@ import shutil
 import tempfile
 import time
 import zipfile
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 NS_BUNDLE = "bundles"
@@ -41,6 +42,9 @@ ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
+DEFAULT_IMAGE_RETENTION_DAYS = 7    # 服务端收到别家图片的默认保留期
+MAX_IMAGE_RETENTION_DAYS = 7         # 上限：最多留一周
+PURGE_INTERVAL = 3600                # 自动清理扫描间隔（秒）
 
 
 class BundleError(ValueError):
@@ -49,6 +53,39 @@ class BundleError(ValueError):
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _parse_ts(value) -> Optional["datetime"]:
+    """把 ``_now()`` 写出的时间戳解析回 datetime；解析不了返回 None。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS) -> int:
+    """图片保留天数归一：非法值回落默认，负数按默认，**上限一周**。
+
+    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。需求是「最多留一星期」，
+    所以 8、30 这类值会被压到 7，而不是悄悄留更久。
+    """
+    if value in (None, ""):
+        return default
+    try:
+        days = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+    if days < 0:
+        return default
+    return min(days, MAX_IMAGE_RETENTION_DAYS)
 
 
 def _safe_rel(name: str) -> str:
@@ -130,8 +167,10 @@ def default_root(storage) -> str:
 class BundleStore:
     def __init__(self, storage, root: str = "", *, max_zip: int = MAX_ZIP,
                  max_unzip: int = MAX_UNZIP, max_files: int = MAX_FILES,
-                 max_image: int = MAX_IMAGE):
+                 max_image: int = MAX_IMAGE,
+                 image_retention_days: int = DEFAULT_IMAGE_RETENTION_DAYS):
         self.storage = storage
+        self.image_retention_days = normalize_retention_days(image_retention_days)
         self.root = os.path.abspath(root or default_root(storage))
         self.max_zip = int(max_zip)
         self.max_unzip = int(max_unzip)
@@ -280,11 +319,14 @@ class BundleStore:
             with open(tmp, "wb") as f:
                 f.write(body)
             os.replace(tmp, dest)
+            key = "%s/%s" % (tab, rel)
+            prev = self.storage.get(NS_IMAGE, key) or {}
             doc = {"tab": tab, "name": rel, "size": len(body),
                    "sha256": hashlib.sha256(body).hexdigest(),
                    "title": (title or os.path.basename(rel))[:160],
                    "machine": str(machine or ""),
                    "server_id": str(server_id or ""),
+                   "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
             self.storage.put(NS_IMAGE, "%s/%s" % (tab, rel), doc)
             saved.append(doc)
@@ -332,6 +374,52 @@ class BundleStore:
         except OSError:
             pass
         return self.storage.delete(NS_IMAGE, "%s/%s" % (tab, rel))
+
+    def purge_images(self, days: Optional[int] = None,
+                     now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """删掉超过保留期的图片（文件 + 登记行）。
+
+        保留期默认取 ``self.image_retention_days``，可通过 ``days`` 临时覆盖；
+        ``0`` 表示这次不删（自动清理被关掉）。``now`` 只给测试注入时钟用。
+
+        返回 ``{"days", "cutoff", "scanned", "removed", "kept", "failed"}``。
+        删不掉的（文件被占用等）计入 ``failed``，不抛异常——清理是后台任务，
+        不能因为一张图把服务搞崩。
+        """
+        keep_days = normalize_retention_days(
+            self.image_retention_days if days is None else days)
+        if keep_days <= 0:
+            return {"days": 0, "cutoff": "", "scanned": 0, "removed": 0,
+                    "kept": 0, "failed": 0, "skipped": "disabled"}
+        ref = now or datetime.now()
+        if ref.tzinfo is None:
+            ref = ref.astimezone()
+        cutoff = ref - timedelta(days=keep_days)
+        scanned = removed = kept = failed = 0
+        for doc in self.storage.list(NS_IMAGE):
+            scanned += 1
+            ts = _parse_ts(doc.get("uploaded_at") or doc.get("updated_at"))
+            if ts is None:
+                kept += 1                      # 没有时间戳的旧数据不敢删
+                continue
+            if ts.tzinfo is None:
+                ts = ts.astimezone()
+            if ts >= cutoff:
+                kept += 1
+                continue
+            try:
+                ok = self.delete_image(str(doc.get("tab") or ""),
+                                       str(doc.get("name") or ""))
+            except OSError:
+                ok = False
+            if ok:
+                removed += 1
+            else:
+                failed += 1
+        return {"days": keep_days,
+                "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "scanned": scanned, "removed": removed, "kept": kept,
+                "failed": failed}
 
     # ── 读 ──
     def info(self, tab: str) -> Optional[Dict[str, Any]]:

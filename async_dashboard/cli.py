@@ -38,7 +38,7 @@ from .storage import backend_from_spec
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
-               "password")
+               "password", "image_retention_days")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -66,7 +66,8 @@ def build_dashboard(args) -> AsyncDashboard:
         print("[async-dashboard] %s" % e, file=sys.stderr)
         sec = {}
     for k, sk in (("upstream", "url"), ("token", "token"), ("password", "password"),
-                  ("client_id", "client_id"), ("client_secret", "client_secret")):
+                  ("client_id", "client_id"), ("client_secret", "client_secret"),
+                  ("image_retention_days", "image_retention_days")):
         if not cfg.get(k) and sec.get(sk):
             cfg[k] = sec[sk]
     storage = cfg.pop("storage", "memory")
@@ -123,6 +124,9 @@ def main(argv=None) -> int:
         sp.add_argument("--client-secret", dest="client_secret", default=None)
         sp.add_argument("--password", default=None,
                         help="看板口令（配了就要登录才能看，读接口也要 Cookie）")
+        sp.add_argument("--image-retention-days", dest="image_retention_days",
+                        type=int, default=None,
+                        help="服务端图片保留天数（默认 7，上限 7；0=关掉自动清理）")
 
     sp = sub.add_parser("serve", help="起 API + 看板")
     add_common(sp)
@@ -166,7 +170,7 @@ def main(argv=None) -> int:
     sp = sub.add_parser("image", help="图片：不打包、不要求 HTML，直接推到 tab")
     add_common(sp)
     sp.add_argument("action", nargs="?", default="push",
-                    choices=["push", "list", "delete"])
+                    choices=["push", "list", "delete", "purge"])
     sp.add_argument("--url", default="", help="服务端地址（默认 ASYNC_DASHBOARD_URL）")
     sp.add_argument("--tab", default="", help="tab 页 id")
     sp.add_argument("--file", action="append", default=[],
@@ -232,6 +236,8 @@ def main(argv=None) -> int:
                     data = f.read()
                 files.append((args.name or os.path.basename(full), data))
             got = client.push_images_sync(args.tab, files, title=args.image_title)
+        elif act == "purge":
+            got = client._request("POST", "/api/v1/images/purge", None, None)
         elif act == "list":
             query = ("?tab=%s" % urllib.parse.quote(args.tab)) if args.tab else ""
             got = client._request("GET", "/api/v1/images%s" % query, None, None)
