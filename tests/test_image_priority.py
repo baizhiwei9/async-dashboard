@@ -11,6 +11,9 @@
     4. ``images_after_pages=False`` 取消让路，页面有失败也照推图片
     5. 重试队列里同一批 bundle 排在 image 前面
 """
+import io
+import zipfile
+
 from async_dashboard import AsyncDashboard
 from async_dashboard.retry import NS_RETRY
 from async_dashboard.storage import MemoryBackend
@@ -118,7 +121,10 @@ def test_retries_push_bundle_before_image(monkeypatch, tmp_path):
     img = tmp_path / "a.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n")
     zpath = tmp_path / "a.zip"
-    zpath.write_bytes(b"PK\x03\x04")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", "<html>ok</html>")
+    zpath.write_bytes(buf.getvalue())
     # 先排图片、再排网页包：到期的批次里仍然 bundle 先推
     d.retries.add("image", tab="t1", name="a.png", file=str(img), delay=1)
     d.retries.add("bundle", tab="t1", file=str(zpath), entry="index.html", delay=1)

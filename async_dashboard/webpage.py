@@ -26,7 +26,8 @@ import re
 import zipfile
 from typing import Any, Dict, Optional, Tuple
 
-from .bundles import BundleError, _safe_rel
+from .bundles import (BundleError, GZIP_MAGIC, MAX_FILES, MAX_UNZIP, MAX_ZIP,
+                      ZIP_MAGICS, _safe_rel)
 
 MAX_RESOURCE = 8 * 1024 * 1024        # 单个资源上限
 MAX_TOTAL = 64 * 1024 * 1024          # 内联后总大小上限
@@ -279,3 +280,125 @@ def flatten(value, *, entry_hint: str = "index.html") -> Tuple[bytes, Dict[str, 
         raise BundleError("内容既不是 zip，也不像 HTML")
     entry = entry_hint if entry_hint.lower().endswith((".html", ".htm")) else "index.html"
     return flatten_html(text, entry=entry)
+
+
+# ── 网页包打包：目录 / 单 HTML → zip（bundle push 直接吃）────────────────
+MAX_PACK_FILE = 16 * 1024 * 1024      # 单个资源上限（与压缩包本体上限一致）
+_HIDDEN_DIRS = {"__pycache__"}
+
+
+def _pick_entry(names, entry: str = "") -> str:
+    """选入口页：显式指定 > index.html/report.html > 任意 html。"""
+    names = set(names)
+    if entry:
+        rel = _safe_rel(entry)
+        if rel not in names:
+            raise BundleError("压缩包里没有入口页：%s" % rel)
+        return rel
+    for cand in ENTRY_CANDIDATES:
+        if cand in names:
+            return cand
+    htmls = sorted(k for k in names if k.lower().endswith((".html", ".htm")))
+    if not htmls:
+        raise BundleError("没有入口页（index.html / report.html）")
+    return htmls[0]
+
+
+def _pack_zip(table: Dict[str, bytes]) -> bytes:
+    """固定时间戳打包：同一份内容每次 sha 一致，同步不会重复推。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in sorted(table):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, table[name])
+    data = buf.getvalue()
+    if len(data) > MAX_ZIP:
+        raise BundleError("打包后太大：%d > %d 字节（可先压缩图片或拆分页面）"
+                          % (len(data), MAX_ZIP))
+    return data
+
+
+def _walk_table(base: str, skip: Tuple[str, ...] = (),
+                page: Optional[bytes] = None) -> Tuple[Dict[str, bytes], int]:
+    """把一个目录下的普通文件收成 {相对路径: 字节}；跳过隐藏/软链/缓存。"""
+    table: Dict[str, bytes] = {}
+    if page is not None:
+        table["index.html"] = page
+    total = len(page or b"")
+    skipped = 0
+    for root, dirs, names in os.walk(base):
+        dirs[:] = sorted(d for d in dirs
+                         if not d.startswith(".") and d not in _HIDDEN_DIRS
+                         and not os.path.islink(os.path.join(root, d)))
+        for name in sorted(names):
+            full = os.path.join(root, name)
+            rel = _safe_rel(os.path.relpath(full, base).replace(os.sep, "/"))
+            if (name.startswith(".") or os.path.islink(full)
+                    or not os.path.isfile(full) or rel in skip):
+                skipped += 1
+                continue
+            size = os.path.getsize(full)
+            if size > MAX_PACK_FILE:
+                raise BundleError("单个文件太大：%s（%d > %d 字节）"
+                                  % (rel, size, MAX_PACK_FILE))
+            if total + size > MAX_UNZIP:
+                raise BundleError("目录太大：超过 %d 字节（先精简目录或拆包）"
+                                  % MAX_UNZIP)
+            with open(full, "rb") as f:
+                table[rel] = f.read()
+            total += size
+            if len(table) > MAX_FILES:
+                raise BundleError("文件太多：超过 %d 个（先精简目录或拆包）"
+                                  % MAX_FILES)
+    return table, skipped
+
+
+def pack_webpage(path: str, entry: str = "") -> Tuple[bytes, Dict[str, Any]]:
+    """目录 / 单 HTML / zip → 网页包 zip 字节（可直接 ``bundle push``）。
+
+    单 HTML 会把**同目录资源一起打包**，并把页面改名 ``index.html``，
+    这样报告页引用的图片/CSS/JS 不用先手工压 zip；目录则整棵打包并自动选入口；
+    已经是 zip 的原样返回（不重压，sha 不变）。
+
+    返回 ``(zip_bytes, meta)``；``meta`` 里有 ``kind`` / ``entry`` / ``files`` /
+    ``bytes`` / ``skipped``，CLI 会把它一起打印出来，便于核对到底传了什么。
+    """
+    full = os.path.expanduser(str(path or ""))
+    if not full or not os.path.exists(full):
+        raise BundleError("文件不存在：%s" % path)
+    if os.path.isdir(full):
+        table, skipped = _walk_table(full)
+        entry = _pick_entry(table, entry)
+        data = _pack_zip(table)
+        return data, {"kind": "dir", "entry": entry, "files": len(table),
+                      "bytes": len(data), "skipped": skipped}
+    if os.path.islink(full) or not os.path.isfile(full):
+        raise BundleError("不是常规文件：%s" % path)
+    with open(full, "rb") as f:
+        raw = f.read(MAX_ZIP + 1)
+    if len(raw) > MAX_ZIP:
+        raise BundleError("文件太大：%d > %d 字节" % (len(raw), MAX_ZIP))
+    if any(raw.startswith(m) for m in ZIP_MAGICS):
+        try:
+            names = [_safe_rel(n) for n in zipfile.ZipFile(io.BytesIO(raw)).namelist()
+                     if not n.endswith("/")]
+        except (zipfile.BadZipFile, OSError) as e:
+            raise BundleError("不是合法 zip：%s" % e)
+        entry = _pick_entry(names, entry)
+        return raw, {"kind": "zip", "entry": entry, "files": len(names),
+                     "bytes": len(raw), "skipped": 0}
+    if raw.startswith(GZIP_MAGIC):
+        return raw, {"kind": "gzip", "entry": _safe_rel(entry) if entry
+                     else "index.html", "files": 1, "bytes": len(raw),
+                     "skipped": 0}
+    if os.path.splitext(full)[1].lower() not in (".html", ".htm"):
+        raise BundleError("只支持 .html/.htm 文件、目录、zip 或 .gz：%s" % path)
+    table, skipped = _walk_table(os.path.dirname(full) or ".",
+                                 skip=("index.html", os.path.basename(full)),
+                                 page=raw)
+    entry = "index.html"
+    data = _pack_zip(table)
+    return data, {"kind": "html", "entry": entry, "files": len(table),
+                  "bytes": len(data), "skipped": skipped}

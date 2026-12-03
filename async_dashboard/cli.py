@@ -33,8 +33,10 @@ from typing import Any, Dict
 from . import settings
 from .client import DashboardClient
 from .dashboard import AsyncDashboard
+from .bundles import BundleError
 from .model import Label, Message, Panel
 from .storage import backend_from_spec
+from .webpage import pack_webpage
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
@@ -216,8 +218,10 @@ def main(argv=None) -> int:
                     choices=["push", "list", "info", "download"])
     sp.add_argument("--url", default="", help="服务端地址（默认 ASYNC_DASHBOARD_URL）")
     sp.add_argument("--tab", default="", help="tab 页 id（压缩包的 key）")
-    sp.add_argument("--file", default="", help="push 时为 zip 路径，download 时为保存路径")
-    sp.add_argument("--entry", default="index.html", help="入口页（默认 index.html）")
+    sp.add_argument("--file", default="",
+                    help="push 时为 zip / 单个 HTML / 目录；download 时为保存路径")
+    sp.add_argument("--entry", default="",
+                    help="入口页（默认自动找 index.html/report.html）")
     sp.add_argument("--bundle-title", dest="bundle_title", default="",
                     help="面板标题（默认用 tab 名）")
     sp.add_argument("--panel", default="",
@@ -366,17 +370,25 @@ def main(argv=None) -> int:
             if not args.tab or not args.file:
                 print("push 需要 --tab 与 --file", file=sys.stderr)
                 return 2
-            with open(os.path.expanduser(args.file), "rb") as f:
-                got = client.push_bundle_sync(args.tab, f.read(),
-                                              entry=args.entry,
-                                              title=args.bundle_title,
-                                              panel=args.panel,
-                                              retention_days=args.retention_days)
+            try:
+                data, meta = pack_webpage(os.path.expanduser(args.file),
+                                          args.entry)
+            except BundleError as e:
+                print("打包失败：%s" % e, file=sys.stderr)
+                return 2
+            print("已打包 %s（%s，%d 个文件，%d 字节，跳过 %d；入口 %s）"
+                  % (args.file, meta["kind"], meta["files"], meta["bytes"],
+                     meta["skipped"], meta["entry"]), file=sys.stderr)
+            got = client.push_bundle_sync(args.tab, data,
+                                          entry=meta["entry"],
+                                          title=args.bundle_title,
+                                          panel=args.panel,
+                                          retention_days=args.retention_days)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 rid = dash.enqueue_retry("bundle", tab=args.tab,
                                          file=os.path.expanduser(args.file),
-                                         entry=args.entry or "index.html",
+                                         entry=meta["entry"],
                                          title=args.bundle_title,
                                          panel=args.panel,
                                          retention_days=args.retention_days,

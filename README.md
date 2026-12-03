@@ -440,14 +440,22 @@ value 不一定是压缩包，以下几种形态都收（**按内容识别，不
 python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
     --file out/report.zip --bundle-title 股票报告
 python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
-    --file out/report.html          # 单文件也行，是不是 zip 自动判
+    --file out/report.html          # 单个 HTML：同目录图片/CSS/JS 自动一起打包
+python -m async_dashboard bundle push --url http://nas:8790 --tab sec_stock \
+    --file out/report_dir/          # 目录：整棵打包，自动找 index.html/report.html
 python -m async_dashboard bundle push --url http://nas:8790 --tab daily_blob \
     --file out/today.html.gz --retention-days 1   # 一次性 Blob：第二天自动清
 python -m async_dashboard bundle list --url http://nas:8790
 ```
 
-安全边界：拒绝 `..`/绝对路径、非白名单扩展名、压缩包 >16MB、文件数 >500、解压后 >64MB、
-没有入口页；`/files/bundles/` 也走同一套路径校验。
+`--file` 三种形态都行：**zip 原样透传**（sha 不变，不会重复推）、**单个 HTML** 会把
+同目录资源一起收进来并把页面改名 `index.html`、**目录**递归打包并按 `--entry` →
+`index.html`/`report.html` → 任意 html 的顺序选入口。隐藏文件、`__pycache__`、软链会跳过；
+打包固定时间戳，同一内容重复推送 sha 稳定。`sync` / `sync-worker` 与重试队列用的也是
+这一套，不需要额外脚本或 crontab。
+
+安全边界：拒绝 `..`/绝对路径、非白名单扩展名、压缩包 >16MB、单文件 >16MB、文件数 >500、
+解压后 >64MB、没有入口页；`/files/bundles/` 也走同一套路径校验。
 
 ## 图片直接推送（image）
 

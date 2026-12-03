@@ -30,10 +30,12 @@ from typing import Any, Dict, List, Optional
 
 from .auth import KeyStore
 from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
-from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleStore,
+from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleError,
+                      BundleStore,
                       _parse_ts, normalize_retention_days)
 from .notify import DEFAULT_THROTTLE, FeishuNotifier
 from .retry import RetryQueue, read_file
+from .webpage import pack_webpage
 from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
@@ -426,20 +428,35 @@ class AsyncDashboard:
             rid, kind = doc.get("id"), str(doc.get("kind") or "")
             tab = str(doc.get("tab") or "")
             path = str(doc.get("file") or "")
-            data = read_file(path)
-            if not data:
-                self.retries.give_up(rid, "本地文件不存在：%s" % path)
-                out["dead"] += 1
-                out["details"].append({"id": rid, "kind": kind,
-                                       "status": "dead", "error": "missing file"})
-                continue
             if kind == "bundle":
+                # 队列里存的是路径：可能已被换成目录/单 HTML，重新打包再推。
+                try:
+                    data, meta = pack_webpage(path, str(doc.get("entry") or ""))
+                except BundleError as e:
+                    try:
+                        data, meta = pack_webpage(path)   # 老队列写死 entry
+                    except BundleError:
+                        self.retries.give_up(rid, "本地文件打不开：%s（%s）"
+                                             % (path, e))
+                        out["dead"] += 1
+                        out["details"].append({"id": rid, "kind": kind,
+                                               "status": "dead",
+                                               "error": "missing file"})
+                        continue
                 got = self.client.push_bundle_sync(
-                    tab, data, entry=str(doc.get("entry") or "index.html"),
+                    tab, data, entry=meta["entry"],
                     title=str(doc.get("title") or ""),
                     panel=str(doc.get("panel") or ""),
                     retention_days=int(doc.get("retention_days") or 0))
             elif kind == "image":
+                data = read_file(path)
+                if not data:
+                    self.retries.give_up(rid, "本地文件不存在：%s" % path)
+                    out["dead"] += 1
+                    out["details"].append({"id": rid, "kind": kind,
+                                           "status": "dead",
+                                           "error": "missing file"})
+                    continue
                 got = self.client.push_image_sync(
                     tab, str(doc.get("name") or ""), data,
                     title=str(doc.get("title") or ""))
