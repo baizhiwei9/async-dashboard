@@ -334,7 +334,7 @@ class BundleStore:
         内容本体（zip_b64）也写进存储（SQLite/文件快照）：容器重启、临时目录
         被清掉之后，仍能按 DB 里的这一份重新解包出来。
 
-        ``retention_days`` > 0 时记 ``expires_at``，到期由清理任务删掉整页；
+        ``retention_days`` > 0 时记 ``expires_at``，到期由清理任务撤掉窗口；
         一次性 Blob（每天重传）传 1 即可，**最长 7 天**；日报类不传（0 = 永久）。
         """
         tab = str(tab or "").strip()
@@ -684,8 +684,8 @@ class BundleStore:
 
         一次性 Blob 传 ``retention_days=1``，第二天新包来之前旧包自动清掉；
         日报类不声明，仍然只按同 key 覆盖、不被这里删。
-        ``now`` 只给测试注入时钟用。返回里带 ``removed_items``，供上层顺手
-        把对应的 Panel/Label 也撤掉，避免留下打不开的空 tab。
+        ``now`` 只给测试注入时钟用。返回里带 ``removed_items``，供上层撤掉
+        对应的 K2 窗口（K1 标签页保留，避免老链接失效）。
         """
         ref = now or datetime.now()
         if ref.tzinfo is None:
