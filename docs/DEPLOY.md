@@ -182,3 +182,21 @@ python -m async_dashboard retry clear       # 清空队列
 `sync-worker` 每轮会先处理到期重试，再补图片与账本；图片同步遇到 429 会按
 `retry_after` 退避，不硬撞。队列里的条目重试时**重新读本地文件**：文件没了直接判
 `dead`（不会无限重试），超过 8 次也判 `dead`。
+
+## 七、tab key 重复写入：回告 + 飞书提醒
+
+客户端写网页包 / 图片 / 标签时，服务端先看 **tab 页 key** 是否已存在：
+
+| 情形 | 行为 |
+|---|---|
+| key 是新的 | 正常写入 |
+| key 已存在 | 写入照常（覆盖或追加），响应里带 `{"exists": true, "message": "本地已有该 tab key=…"}` |
+| 同时通知 | 飞书发一条：「机器 <机器名> 向主站写 tab key=<key>（类型，本地已有）」 |
+
+**判重只看 key，不按标题判同**：同一只股票在不同机器、不同算法下算出来的结果，标题
+一样是正常的，它们各自是独立 key，允许往下加、不合并、不退回。
+
+通知出口：`feishu.webhook`（仓外 secrets，和 center 同一份文件）或
+`ASYNC_DASHBOARD_FEISHU_WEBHOOK`；同一个 (机器, key, 类型) 默认 **10 分钟**只提醒
+一次（`duplicate_throttle`），避免客户端重试把飞书刷爆。关掉提醒：
+`AsyncDashboard(duplicate_notify=False)`。

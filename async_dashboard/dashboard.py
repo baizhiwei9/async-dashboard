@@ -30,6 +30,7 @@ from .auth import KeyStore
 from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
 from .bundles import (DEFAULT_IMAGE_RETENTION_DAYS, PURGE_INTERVAL, BundleStore,
                       normalize_retention_days)
+from .notify import DEFAULT_THROTTLE, FeishuNotifier
 from .retry import RetryQueue, read_file
 from .client import DashboardClient
 from .http import run_server
@@ -65,7 +66,9 @@ class AsyncDashboard:
                  sync_targets=None, max_sync_attempts: int = 5,
                  machine: str = "", client_id: str = "", client_secret: str = "",
                  password: str = "", sync_policy=None, bundle_root: str = "",
-                 image_retention_days=None, write_retry_after=None):
+                 image_retention_days=None, write_retry_after=None,
+                 feishu_webhook=None, duplicate_notify=True,
+                 duplicate_throttle=DEFAULT_THROTTLE, notify_sink=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -107,6 +110,19 @@ class AsyncDashboard:
         self.write_retry_after = normalize_retry_after(write_retry_after)
         self.write_gate = WriteGate(self.write_retry_after)
         self.retries = RetryQueue(self.storage)
+        # tab key 重复写入的告知：回告 + 飞书提醒（只看 key，不按标题判同）
+        if feishu_webhook is None:
+            try:
+                from . import settings
+                feishu_webhook = (os.environ.get("ASYNC_DASHBOARD_FEISHU_WEBHOOK")
+                                  or settings.feishu().get("webhook") or "")
+            except Exception:                                  # noqa: BLE001
+                feishu_webhook = os.environ.get("ASYNC_DASHBOARD_FEISHU_WEBHOOK") or ""
+        self.feishu_webhook = str(feishu_webhook or "")
+        self.duplicate_notify = bool(duplicate_notify)
+        self.notifier = FeishuNotifier(self.feishu_webhook,
+                                       sink=notify_sink,
+                                       throttle=duplicate_throttle)
         self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
@@ -244,6 +260,39 @@ class AsyncDashboard:
 
     def delete_image(self, tab_id: str, name: str) -> bool:
         return self.bundles.delete_image(tab_id, name)
+
+    # ── tab key 重复写入：回告 + 飞书 ──
+    def tab_exists(self, tab_id: str, kind: str = "") -> bool:
+        """只看 tab key，**不看标题**：同名 tab 在不同机器/算法下是不同 key。
+
+        ``kind``：``bundle``（网页包）/ ``image``（图片）/ ``message``（标签或消息）；
+        留空时只要有其中任何一种就算已存在。
+        """
+        key = str(tab_id or "")
+        if not key:
+            return False
+        kinds = [kind] if kind else ["bundle", "image", "message"]
+        for item in kinds:
+            if item == "bundle" and self.bundles.info(key):
+                return True
+            if item == "image" and self.bundles.images(key):
+                return True
+            if item == "message" and self.storage.get(self.NS_LABEL, key):
+                return True
+        return False
+
+    def note_duplicate_write(self, machine: str, key: str, kind: str,
+                             exists: bool, title: str = "") -> Dict[str, Any]:
+        """写的是已有 key：回告结果（响应里带 exists）+ 发飞书（节流）。"""
+        if not exists or not self.duplicate_notify:
+            return {"ok": False, "skipped": "not duplicate" if not exists else "disabled"}
+        got = self.notifier.notify_write(machine=str(machine or ""),
+                                         key=str(key or ""),
+                                         kind=str(kind or ""),
+                                         title=str(title or ""),
+                                         exists=True)
+        return {**got, "exists": True, "key": str(key or ""),
+                "kind": str(kind or "")}
 
     # ── 写文件忙/重试 ──
     def write_busy(self) -> Dict[str, Any]:

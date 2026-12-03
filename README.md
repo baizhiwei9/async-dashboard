@@ -393,6 +393,20 @@ python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
 
 扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
 
+### tab key 已存在：回告「本地已有」+ 飞书提醒
+
+写 bundle / 图片 / 标签时，服务端只看 **tab key**（不看标题）判断是否已有：
+
+```json
+{"ok": true, "exists": true, "message": "本地已有该 tab key=stock_daily（网页包），已覆盖",
+ "notify": {"ok": true, "via": "webhook"}}
+```
+
+写入照常（覆盖或追加），同时发飞书：「机器 <机器名> 向主站写 tab key=<key>」。
+**同名 tab 在不同机器/算法下是不同 key**，各自独立、继续往下加，不合并。
+通知默认 10 分钟节流一次；webhook 从 `feishu.webhook`（与 center 同文件）或
+`ASYNC_DASHBOARD_FEISHU_WEBHOOK` 读。
+
 ### 服务端忙时：429 + Retry-After，客户端排队稍后再推
 
 写文件是重活。服务端同一时刻只放一个写文件任务进来，其余立刻回

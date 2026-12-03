@@ -112,6 +112,13 @@ class DashboardAPI:
             return True
         return self._admin_ok(req) or bool(self._client_of(req))
 
+    def _writer_name(self, req: Request) -> str:
+        """谁在写：客户端密钥对应的机器名 > X-Dashboard-Server > 远端 IP。"""
+        client = self._client_of(req)
+        if client:
+            return str(client.get("machine") or client.get("id") or "")
+        return str(req.header("x-dashboard-server") or req.remote or "")
+
     def _busy_response(self, kind: str = "") -> Response:
         """写文件忙：429 + Retry-After，让客户端排重试而不是硬等。"""
         st = self.dash.write_busy()
@@ -341,6 +348,7 @@ class DashboardAPI:
             return Response.error("只支持 GET/POST/DELETE", 405)
         if not self.dash.write_gate.try_enter("bundle"):
             return self._busy_response("bundle")
+        existed = bool(self.dash.bundles.info(tab))     # 只看 tab key，不看标题
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
         raw = req.body or b""
@@ -361,9 +369,15 @@ class DashboardAPI:
             return Response.error(str(e), 400)
         finally:
             self.dash.write_gate.leave()
-        return Response.json({"ok": True, "bundle": info,
-                              "page": "/files/bundles/%s/%s" % (info["tab"],
-                                                                info["entry"])})
+        body = {"ok": True, "bundle": info,
+                "page": "/files/bundles/%s/%s" % (info["tab"], info["entry"])}
+        if existed:
+            body.update(exists=True,
+                        message="本地已有该 tab key=%s（网页包），已覆盖" % tab)
+            body["notify"] = await asyncio.to_thread(
+                self.dash.note_duplicate_write, self._writer_name(req), tab,
+                "bundle", True, str((info or {}).get("entry") or ""))
+        return Response.json(body)
 
     async def _images(self, req: Request) -> Response:
         """图片：**不要求 HTML 入口页**，客户端产图直接推上来。
@@ -418,6 +432,7 @@ class DashboardAPI:
             return Response.error("只支持 GET/POST/DELETE", 405)
         if not self.dash.write_gate.try_enter("image"):
             return self._busy_response("image")
+        existed = bool(self.dash.bundles.images(tab)) or bool(self.dash.bundles.info(tab))
         title = str(req.query.get("title") or "")
         files = []
         if "json" in (req.header("content-type") or "").lower():
@@ -451,8 +466,15 @@ class DashboardAPI:
             return Response.error(str(e), 400)
         finally:
             self.dash.write_gate.leave()
-        return Response.json({"ok": True, "tab": got["tab"], "count": got["count"],
-                              "images": got["images"], "panels": got["panels"]})
+        body = {"ok": True, "tab": got["tab"], "count": got["count"],
+                "images": got["images"], "panels": got["panels"]}
+        if existed:
+            body.update(exists=True,
+                        message="本地已有该 tab key=%s（图片），已覆盖/追加" % tab)
+            body["notify"] = await asyncio.to_thread(
+                self.dash.note_duplicate_write, self._writer_name(req), tab,
+                "image", True, title)
+        return Response.json(body)
 
     async def _bundle_file(self, req: Request) -> Response:
         """解包后的静态文件：/files/bundles/<tab>/<path>。"""
@@ -620,8 +642,16 @@ class DashboardAPI:
             msg.server_id = req.header("x-dashboard-server") or self.server_id
         if not msg.machine:
             msg.machine = self.server_id
+        existed = bool(self.dash.storage.get(self.dash.NS_LABEL, msg.tab_id))
         got = await asyncio.to_thread(self.dash.write_message, msg)
-        return Response.json({"ok": True, **got}, 201)
+        body = {"ok": True, **got}
+        if existed:
+            body.update(exists=True,
+                        message="本地已有该 tab key=%s（标签），已追加面板" % msg.tab_id)
+            body["notify"] = await asyncio.to_thread(
+                self.dash.note_duplicate_write, self._writer_name(req),
+                msg.tab_id, "message", True, msg.tab_title)
+        return Response.json(body, 201)
 
     async def _write_label(self, payload: Any, req: Request) -> Response:
         payload = payload if isinstance(payload, dict) else {}
