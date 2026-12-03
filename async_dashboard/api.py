@@ -153,11 +153,14 @@ class DashboardAPI:
                                                 "/api/v1/panels", "/api/v1/facts",
                                                 "/api/v1/messages", "/api/v1/publish",
                                                 "/api/v1/sync", "/api/v1/drain",
-                                                "/api/v1/bundles", "/api/v1/events"]})
+                                                "/api/v1/bundles", "/api/v1/images",
+                                                "/api/v1/events"]})
         if path.startswith("/api/v1/clients") or path.startswith("/api/clients"):
             return await self._clients(req)
         if path.startswith("/api/v1/machines") or path.startswith("/api/machines"):
             return await self._machines(req)
+        if path.startswith("/api/v1/images") or path.startswith("/api/images"):
+            return await self._images(req)
         if path.startswith("/api/v1/bundles") or path.startswith("/api/bundles"):
             return await self._bundles(req)
         if not self._read_ok(req):
@@ -341,6 +344,78 @@ class DashboardAPI:
         return Response.json({"ok": True, "bundle": info,
                               "page": "/files/bundles/%s/%s" % (info["tab"],
                                                                 info["entry"])})
+
+    async def _images(self, req: Request) -> Response:
+        """图片：**不要求 HTML 入口页**，客户端产图直接推上来。
+
+        POST   /api/v1/images/<tab>?name=<文件名>      body=图片原始字节
+        POST   /api/v1/images/<tab>                    JSON {"images":[{"name":..,"b64":..}],"title":..}
+        GET    /api/v1/images[?tab=..]                 列表（带 /files 可访问 URL）
+        GET    /api/v1/images/<tab>                    某个 tab 下的图片
+        DELETE /api/v1/images/<tab>/<文件名>           删除
+
+        与 bundle 的区别：bundle 要求 zip 里必须有 index.html，图片只是附件；这里
+        只有图片也能单独成为一页（自动注册 ``image`` 窗口）。
+        """
+        parts = _split(req.path)
+        rest = parts[3:] if len(parts) > 3 else []
+        tab = rest[0] if rest else ""
+        tab = tab or str(req.query.get("tab") or "")
+        if req.method == "GET":
+            if not self._read_ok(req):
+                return Response.error("密钥/token 不对", 401)
+            got = await asyncio.to_thread(self.dash.images, tab)
+            for doc in got:
+                doc["url"] = "/files/bundles/%s/%s" % (doc.get("tab"),
+                                                       doc.get("name"))
+            return Response.json({"ok": True, "tab": tab, "images": got,
+                                  "count": len(got)})
+        if not self._write_ok(req):
+            return Response.error("写接口需要 token（X-Dashboard-Token）", 401)
+        if not tab:
+            return Response.error("缺少 tab", 400)
+        if req.method == "DELETE":
+            name = ("/".join(rest[1:]) if len(rest) > 1
+                    else str(req.query.get("name") or ""))
+            if not name:
+                return Response.error("缺少图片名", 400)
+            ok = await asyncio.to_thread(self.dash.delete_image, tab, name)
+            return Response.json({"ok": True, "deleted": bool(ok)})
+        if req.method != "POST":
+            return Response.error("只支持 GET/POST/DELETE", 405)
+        title = str(req.query.get("title") or "")
+        files = []
+        if "json" in (req.header("content-type") or "").lower():
+            payload = req.json() if isinstance(req.json(), dict) else {}
+            title = str(payload.get("title") or title)
+            raw_items = payload.get("images")
+            if raw_items is None and payload.get("name"):
+                raw_items = [payload]
+            if not isinstance(raw_items, list):
+                return Response.error("JSON 需要 images: [{name, b64}]", 400)
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    return Response.error("images 里每项都要是对象", 400)
+                name = str(item.get("name") or "")
+                val = str(item.get("b64") or item.get("base64") or item.get("data")
+                          or item.get("image_b64") or item.get("content_b64") or "")
+                try:
+                    data = base64.b64decode(val + "=" * (-len(val) % 4))
+                except (ValueError, TypeError):
+                    return Response.error("图片 %s 的 base64 解不开" % name, 400)
+                files.append((name, data))
+        else:
+            name = str(req.query.get("name") or "")
+            if not name:
+                return Response.error("原始图片需要 ?name=文件名", 400)
+            files.append((name, req.body or b""))
+        try:
+            got = await asyncio.to_thread(self.dash.put_images, tab, files,
+                                          title=title)
+        except BundleError as e:
+            return Response.error(str(e), 400)
+        return Response.json({"ok": True, "tab": got["tab"], "count": got["count"],
+                              "images": got["images"], "panels": got["panels"]})
 
     async def _bundle_file(self, req: Request) -> Response:
         """解包后的静态文件：/files/bundles/<tab>/<path>。"""
