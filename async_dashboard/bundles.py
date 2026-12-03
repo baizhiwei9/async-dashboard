@@ -181,30 +181,59 @@ class BundleStore:
         except OSError:
             pass
 
-    # ── 写 ──
-    def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
-            machine: str = "") -> Dict[str, Any]:
-        """收 HTML 内容：**zip 字节 / base64（转义）/ 单个 HTML** 自动识别。
+    # ── 目录：K1=tab，K2=页面里的嵌入窗口 ──
+    def _dir(self, tab: str, key2: str = "") -> str:
+        """解包目录：K2 为空时仍是 ``<root>/<tab>``（老数据不动）；有 K2 就再下一层。
 
-        value 不该把裸 HTML 直接塞进 JSON，所以这里三种形态都收：
-        真 zip 最省事；base64 适合走 JSON；单个 HTML 原文（含被转义过的）也行。
+        两级 key 必须落到磁盘上：同一个 tab 下「沪深300 波动率曲面」和
+        「沪深300 持仓分布」是两个网页包，只按 tab 建目录会互相删掉对方的文件。
         """
         tab = str(tab or "").strip()
         if not TAB_RE.match(tab):
             raise BundleError("tab 名不合法（字母数字开头，≤64，允许 ._-）")
+        key2 = str(key2 or "").strip()
+        if not key2:
+            return os.path.join(self.root, tab)
+        if not TAB_RE.match(key2):
+            raise BundleError("窗口 key 不合法（字母数字开头，≤64，允许 ._-）：%s" % key2)
+        return os.path.join(self.root, tab, key2)
+
+    @staticmethod
+    def _doc_key(tab: str, key2: str = "") -> str:
+        """存储里的主键：无 K2 时就是 tab（兼容老数据），有 K2 时 ``tab/key2``。"""
+        tab = str(tab or "").strip()
+        key2 = str(key2 or "").strip()
+        return "%s/%s" % (tab, key2) if key2 else tab
+
+    # ── 写 ──
+    def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
+            machine: str = "", key2: str = "") -> Dict[str, Any]:
+        """收 HTML 内容：**zip 字节 / base64（转义）/ 单个 HTML** 自动识别。
+
+        value 不该把裸 HTML 直接塞进 JSON，所以这里三种形态都收：
+        真 zip 最省事；base64 适合走 JSON；单个 HTML 原文（含被转义过的）也行。
+
+        ``key2`` 是嵌在 tab 页里的那个窗口（K2），分目录存，互不覆盖。
+        """
+        tab = str(tab or "").strip()
+        if not TAB_RE.match(tab):
+            raise BundleError("tab 名不合法（字母数字开头，≤64，允许 ._-）")
+        key2 = str(key2 or "").strip()
+        if key2 and not TAB_RE.match(key2):
+            raise BundleError("窗口 key 不合法（字母数字开头，≤64，允许 ._-）：%s" % key2)
         data, kind = _decode_value(value)
         if not data:
             raise BundleError("空内容")
         if len(data) > self.max_zip:
             raise BundleError("内容太大：%d > %d 字节" % (len(data), self.max_zip))
         if kind != "zip":
-            return self._put_html(tab, data, entry, machine)
+            return self._put_html(tab, data, entry, machine, key2=key2)
         try:
             zf = zipfile.ZipFile(io.BytesIO(data))
         except (zipfile.BadZipFile, OSError) as e:
             raise BundleError("不是合法 zip：%s" % e)
 
-        out = os.path.join(self.root, tab)
+        out = self._dir(tab, key2)
         tmp = out + ".tmp.%d" % os.getpid()
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp, exist_ok=True)
@@ -246,18 +275,18 @@ class BundleStore:
             except Exception:                                     # noqa: BLE001
                 pass
 
-        return self._save(tab, data, entry, files, machine, "zip")
+        return self._save(tab, data, entry, files, machine, "zip", key2=key2)
 
     def _put_html(self, tab: str, data: bytes, entry: str,
-                  machine: str) -> Dict[str, Any]:
-        """单个 HTML（可能已转义）：直接写成 ``<tab>/<entry>``，不打包。"""
+                  machine: str, key2: str = "") -> Dict[str, Any]:
+        """单个 HTML（可能已转义）：直接写成 ``<tab>[/<key2>]/<entry>``，不打包。"""
         entry = _safe_rel(entry or ENTRY_DEFAULT)
         if os.path.splitext(entry)[1].lower() not in (".html", ".htm"):
             raise BundleError("单文件内容必须是 HTML（entry=%s）" % entry)
         head = data[:8192]
         if b"<" not in head or b">" not in head:
             raise BundleError("内容既不是 zip，也不像 HTML")
-        out = os.path.join(self.root, tab)
+        out = self._dir(tab, key2)
         tmp = out + ".tmp.%d" % os.getpid()
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp, exist_ok=True)
@@ -271,16 +300,18 @@ class BundleStore:
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
-        return self._save(tab, data, entry, 1, machine, "html")
+        return self._save(tab, data, entry, 1, machine, "html", key2=key2)
 
     def _save(self, tab: str, data: bytes, entry: str, files: int,
-              machine: str, kind: str) -> Dict[str, Any]:
-        doc = {"tab": tab, "entry": entry, "size": len(data), "files": files,
+              machine: str, kind: str, key2: str = "") -> Dict[str, Any]:
+        key2 = str(key2 or "").strip()
+        doc = {"tab": tab, "key2": key2, "entry": entry, "size": len(data),
+               "files": files,
                "kind": kind, "sha256": hashlib.sha256(data).hexdigest(),
                "zip_b64": base64.b64encode(data).decode("ascii"),
                "machine": str(machine or ""), "uploaded_at": _now()}
-        self.storage.put(NS_BUNDLE, tab, doc)
-        return self.info(tab) or {}
+        self.storage.put(NS_BUNDLE, self._doc_key(tab, key2), doc)
+        return self.info(tab, key2) or {}
 
     # ── 图片：不要求 HTML 入口，直接落盘、登记 ──
     def put_images(self, tab: str, items, *, title: str = "",
@@ -422,14 +453,27 @@ class BundleStore:
                 "failed": failed}
 
     # ── 读 ──
-    def info(self, tab: str) -> Optional[Dict[str, Any]]:
-        doc = self.storage.get(NS_BUNDLE, str(tab or ""))
+    def info(self, tab: str, key2: str = "") -> Optional[Dict[str, Any]]:
+        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
         if not doc:
             return None
         return {k: v for k, v in doc.items() if k != "zip_b64"}
 
-    def data(self, tab: str) -> Optional[bytes]:
-        doc = self.storage.get(NS_BUNDLE, str(tab or ""))
+    def has(self, tab: str, key2: str = "") -> bool:
+        """这个 K1（或 K1+K2）有没有内容：判重与回告只看 key，不看标题。
+
+        ``key2`` 为空时看的是「这个 tab 下有没有任何窗口」（含各 K2 子项），
+        因为一个 tab 可以有多个 K2，判断 K1 是否已有时不能只查 tab 主键。
+        """
+        if key2:
+            return bool(self.storage.get(NS_BUNDLE, self._doc_key(tab, key2)))
+        tab = str(tab or "")
+        if self.storage.get(NS_BUNDLE, tab):
+            return True
+        return bool(self.storage.list(NS_BUNDLE, "%s/" % tab))
+
+    def data(self, tab: str, key2: str = "") -> Optional[bytes]:
+        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
         if not doc or not doc.get("zip_b64"):
             return None
         try:
@@ -444,13 +488,20 @@ class BundleStore:
         out.sort(key=lambda d: str(d.get("uploaded_at") or ""), reverse=True)
         return out
 
-    def file(self, tab: str, rel: str) -> Tuple[str, str]:
-        """解包后的某个文件：返回 (绝对路径, 错误)。路径穿越一律拒绝。"""
+    def file(self, tab: str, rel: str, key2: str = "") -> Tuple[str, str]:
+        """解包后的某个文件：返回 (绝对路径, 错误)。路径穿越一律拒绝。
+
+        ``key2`` 为空就是 ``<root>/<tab>/<rel>``（老路径），有 K2 就是
+        ``<root>/<tab>/<key2>/<rel>``。
+        """
         try:
             safe = _safe_rel(rel)
         except BundleError as e:
             return "", str(e)
-        base = os.path.join(self.root, str(tab or ""))
+        try:
+            base = self._dir(tab, key2)
+        except BundleError as e:
+            return "", str(e)
         full = os.path.realpath(os.path.join(base, safe))
         if not full.startswith(os.path.realpath(base) + os.sep):
             return "", "路径不合法"
@@ -458,9 +509,19 @@ class BundleStore:
             return "", "文件不存在"
         return full, ""
 
-    def delete(self, tab: str) -> bool:
+    def delete(self, tab: str, key2: str = "") -> bool:
+        """删一个 K2 窗口；不给 K2 就是删整个 tab（含它下面的所有窗口目录）。"""
         tab = str(tab or "")
+        key2 = str(key2 or "").strip()
+        if key2:
+            try:
+                shutil.rmtree(self._dir(tab, key2), ignore_errors=True)
+            except BundleError:
+                return False
+            return bool(self.storage.delete(NS_BUNDLE, self._doc_key(tab, key2)))
         shutil.rmtree(os.path.join(self.root, tab), ignore_errors=True)
         for doc in self.storage.list(NS_IMAGE, "%s/" % tab):
             self.storage.delete(NS_IMAGE, "%s/%s" % (tab, doc.get("name") or ""))
+        for doc in self.storage.list(NS_BUNDLE, "%s/" % tab):
+            self.storage.delete(NS_BUNDLE, self._doc_key(tab, doc.get("key2") or ""))
         return bool(self.storage.delete(NS_BUNDLE, tab))

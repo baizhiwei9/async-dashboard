@@ -393,6 +393,110 @@ python -m async_dashboard image list --url http://nas:8790 --tab sec_stock
 
 扩展名白名单：`.png .jpg .jpeg .webp .svg .gif .ico`；单张 ≤16MB，但没有 HTML 入口页要求。
 
+### 两级 key：K1 是 tab 页，K2 是里面的窗口
+
+上传不止一个 key。**K1** 是标签页（tab），**K2** 是嵌在标签页里的那个窗口：
+
+```
+股票（K1=stock）
+├── 沪深300 波动率曲面（K2=hs300_vol）
+└── 沪深300 持仓分布（K2=hs300_pos）
+```
+
+同名的 tab 可以有很多（不同机器、不同算法算同一只股票），所以判重只认 key：
+**K1 相同、K2 不同 → 两个独立窗口，可以一直往下加；K1、K2 都相同 → 只覆盖那一个窗口。**
+
+```bash
+# 同一个 tab 下放两个窗口
+python -m async_dashboard image push --url $BASE --token $TOKEN --tab stock     --panel hs300_vol --file vol_surface.png --image-title 沪深300 波动率曲面
+python -m async_dashboard image push --url $BASE --token $TOKEN --tab stock     --panel hs300_pos --file pos.png --image-title 沪深300 持仓分布
+
+python -m async_dashboard bundle push --url $BASE --token $TOKEN --tab stock     --panel hs300_report --file report.zip --entry index.html
+```
+
+HTTP 上就是多一个 query 参数 `panel=`（JSON 里叫 `panel` / `panel_key`）：
+
+```
+POST /api/v1/images/<tab>?name=a.png&panel=hs300_vol
+POST /api/v1/bundles/<tab>?entry=index.html&panel=hs300_report
+```
+
+响应回显两级 key：`{"key": "stock", "key2": "hs300_vol", "exists": true, "panel_exists": true}`。
+不传 `panel` 时沿用老行为（网页包固定 `bundle__<tab>`，图片按文件名生成窗口 key）。
+一次上传多张图不能共用一个 K2（一个窗口一个 key），请逐张推或让框架自动生成。
+
+**K2 落盘也分开**：解包目录是 `<bundle 根>/<K1>/<K2>/`，页面路径
+`/files/bundles/<K1>/<K2>/<入口页>`。否则同 tab 的第二个网页包会把第一个的目录
+整个替换掉，前一个窗口直接 404。老的单 key 路径 `/files/bundles/<tab>/<文件>`
+继续可用（没有 K2 时仍解析到 `<根>/<tab>/`）。
+
+### 上传的第二种：嵌入式标签（K2 窗口）
+
+不是每个窗口都是「一个网页包」或「一张图」——有的就是一个外链页面或一小段 HTML。
+这类走 `embed`：
+
+```bash
+# iframe：直接嵌一个地址（http(s):// 或站内 / 开头）
+python -m async_dashboard embed push --url $BASE --token $TOKEN \
+    --tab stock --panel hs300_vol --src https://example.com/vol --embed-title "沪深300 波动率曲面"
+
+# 内联 HTML 片段
+python -m async_dashboard embed push --url $BASE --token $TOKEN \
+    --tab stock --panel hs300_pos --html "<b>持仓分布</b>"
+```
+
+```
+POST   /api/v1/embeds/<tab>/<K2>    JSON {"url"} 或 {"html"}，可带 kind/title/height
+GET    /api/v1/embeds[?tab=<K1>]    列出所有嵌入窗口
+GET    /api/v1/embeds/<tab>/<K2>    单条
+DELETE /api/v1/embeds/<tab>/<K2>    删掉这一个窗口
+```
+
+`kind` 支持 `iframe` / `html` / `markdown` / `image`；不传就按内容推断（有 html 走
+`html`，有 `image_url` 走 `image`，否则 `iframe`）。URL 只允许 `http(s)://` 或站内
+`/` 开头，挡住 `javascript:` 这类。K1+K2 都相同时回 `exists: true` 并照常覆盖。
+
+### 兼容「只存 blob」的媒体服务（X-Token）
+
+有些远端不是 Async Dashboard，而是一个只负责存文件的媒体服务（例如
+`precious-server`：`POST /api/v1/images/{task_key}`）。client 对它也能直接用：
+
+- token 一次发三个 header：`X-Dashboard-Token` / `X-Ingest-Token` / `X-Token`，
+  谁认哪个都行；我们自己的 Server 只读自己认识的那个，多带一个没影响。
+- 响应自动映射成我们的口径：它回 `{id, task_key, filename, sha256, url_path}`，
+  client 给你 `{ok: true, key, key2: "", count: 1, images: [...], url_path, sha256}`；
+  列表 `{task_key, items}` → `{ok: true, key, count, images}`。
+- 错误可判定：401 → `auth_failed`，404 → `unsupported`（bundle/embed 会附
+  `message`：该服务不解包网页包），400 提到文件名 → `bad_filename`（远端只收 ASCII 名）。
+
+```bash
+# 直接把图推到这个媒体服务（tab 就是它的 task_key；文件名请用 ASCII）
+python -m async_dashboard image push --url https://precious.coze.site --token *** \
+    --tab factor_rotation --file factor_board.png
+python -m async_dashboard image list --url https://precious.coze.site --token *** --tab factor_rotation
+```
+
+它没有 `/api/v1/bundles`、`/api/v1/embeds`，所以网页包和嵌入窗口这类仍要走
+Async Dashboard 主站。但**网页可以传**——先在本地拍平成自包含单 HTML 再当 blob 上：
+
+```bash
+# zip / 报告目录 / 单 HTML 都行；css、js、图片、css url() 全部内联成 data URI
+python -m async_dashboard web push --url https://precious.coze.site --token *** \
+    --tab factor_rotation --file /tmp/factor_page.zip --name factor_page.html
+# 读回校验（给 --expect-sha256 就核摘要；宿主注入会被标注，不当失败）
+python -m async_dashboard web get --url https://precious.coze.site --token *** \
+    --tab factor_rotation --name factor_page.html --out page.html --check
+```
+
+`web push` 回 `{ok, url_path, sha256, size_bytes, webpage:{entry, flattened,
+inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源（保留原引用，
+不中断）。取回时 `content_type` 为 `text/html`，可直接 iframe。
+
+注意：有的宿主（如 `coze.site`）在**取回 HTML 时**会注入分析脚本并重排格式，字节数会
+变大（实测 320,737 → 323,809），摘要也对不上。这不是上传坏了：客户端会标
+`injected_by_host: true` 并给 `hint`，主体内容不变；要按原文核验请比对二进制资源
+（图片/zip 这类不会被注入，md5 一致）。
+
 ### tab key 已存在：回告「本地已有」+ 飞书提醒
 
 写 bundle / 图片 / 标签时，服务端只看 **tab key**（不看标题）判断是否已有：

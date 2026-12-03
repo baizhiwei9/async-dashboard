@@ -20,6 +20,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from .model import Message
+from .webpage import flatten, flatten_path
 
 
 class DashboardClient:
@@ -33,11 +34,16 @@ class DashboardClient:
         self.client_secret = str(client_secret or "")
 
     # ── 同步底座 ──
+    # token 一次发三个 header：我们自己的 Server 认 X-Dashboard-Token，
+    # PR237 旧服务认 X-Ingest-Token，precious-server 这类只认 X-Token。
+    # 多带一个 header 对我们自己的服务没有任何影响（它只读自己认识的那个）。
+    TOKEN_HEADERS = ("X-Dashboard-Token", "X-Ingest-Token", "X-Token")
+
     def _headers(self) -> Dict[str, str]:
         h = {"Content-Type": "application/json"}
         if self.token:
-            h["X-Dashboard-Token"] = self.token
-            h["X-Ingest-Token"] = self.token  # PR237 旧字段兼容
+            for name in self.TOKEN_HEADERS:
+                h[name] = self.token
         if self.client_id and self.client_secret:
             h["X-Dashboard-Client"] = self.client_id
             h["X-Dashboard-Secret"] = self.client_secret
@@ -46,9 +52,40 @@ class DashboardClient:
             h["X-Dashboard-Server"] = self.server_id
         return h
 
+    @staticmethod
+    def _normalize(got: Any, kind: str = "") -> Dict[str, Any]:
+        """把「只存 blob 的媒体服务」的响应映射成我们的口径。
+
+        我们自己的 Server 一直带 ``ok``，原样返回。没有 ``ok`` 的 JSON 就按形态认：
+
+        - 上传成功（带回地址/摘要）：``{id, task_key, filename, sha256, url_path}``
+          → ``{ok:true, key, key2:"", count:1, images:[...], url_path, sha256}``
+        - 列表：``{task_key, items:[...]}`` → ``{ok:true, key, tab, count, images}``
+
+        ``kind`` 只用于错误提示（bundle/embed/image）。
+        """
+        if not isinstance(got, dict):
+            return {"ok": False, "error": "响应不是 JSON 对象"}
+        if "ok" in got:
+            return got
+        items = got.get("items")
+        if isinstance(items, list):
+            key = str(got.get("task_key") or "")
+            return {"ok": True, "remote": "media-server", "key": key, "tab": key,
+                    "count": len(items), "images": items, "items": items}
+        if got.get("url_path") or got.get("sha256"):
+            key = str(got.get("task_key") or "")
+            item = dict(got)
+            item.setdefault("name", str(got.get("filename") or ""))
+            return {"ok": True, "remote": "media-server", "key": key, "key2": "",
+                    "count": 1, "images": [item],
+                    "url_path": got.get("url_path"), "sha256": got.get("sha256"),
+                    "size_bytes": got.get("size_bytes")}
+        return {"ok": True, **got}
+
     def _request(self, method: str, path: str,
                  params: Optional[Dict[str, Any]] = None,
-                 body: Any = None) -> Dict[str, Any]:
+                 body: Any = None, kind: str = "") -> Dict[str, Any]:
         url = self.base + path
         if params:
             url += "?" + urllib.parse.urlencode({k: v for k, v in params.items()
@@ -62,17 +99,22 @@ class DashboardClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 raw = r.read().decode("utf-8", "replace")
             try:
-                return json.loads(raw)
+                return self._normalize(json.loads(raw), kind)
             except ValueError:
                 return {"ok": True, "raw": raw[:500]}
         except urllib.error.HTTPError as e:
-            return self._http_error(e)
+            return self._http_error(e, kind)
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
     @staticmethod
-    def _http_error(e) -> Dict[str, Any]:
-        """HTTPError → 统一结果；429 额外给 ``busy`` / ``retry_after``。"""
+    def _http_error(e, kind: str = "") -> Dict[str, Any]:
+        """HTTPError → 统一结果；除 429 的 ``busy/retry_after`` 外，给可判定的标记。
+
+        - 401 → ``auth_failed``：token 不对（或目标只认另一种 header）
+        - 404 → ``unsupported``：目标服务没有这个接口（precious-server 就没有 bundles/embeds）
+        - 400 且提到文件名 → ``bad_filename``：远端文件名字符白名单只收 ASCII
+        """
         detail = ""
         try:
             detail = e.read().decode("utf-8", "replace")
@@ -81,13 +123,15 @@ class DashboardClient:
         code = int(getattr(e, "code", 0) or 0)
         got: Dict[str, Any] = {"ok": False, "error": "HTTP %s" % code,
                                "detail": detail[:300], "http_status": code}
+        body: Dict[str, Any] = {}
+        if detail.strip().startswith("{"):
+            try:
+                body = json.loads(detail)
+            except ValueError:
+                body = {}
+        if isinstance(body, dict) and isinstance(body.get("detail"), str):
+            got["detail"] = body["detail"][:300]
         if code == 429:
-            body = {}
-            if detail.strip().startswith("{"):
-                try:
-                    body = json.loads(detail)
-                except ValueError:
-                    body = {}
             wait = 0
             try:
                 wait = int((getattr(e, "headers", {}) or {}).get("Retry-After") or 0)
@@ -103,11 +147,29 @@ class DashboardClient:
                 except (TypeError, ValueError):
                     wait = 0
             got.update(busy=True, retry_after=int(wait or 300))
+        elif code == 401:
+            got.update(auth_failed=True,
+                       message=str(got.get("detail") or "token 不对"),
+                       hint="确认 --token；只认 X-Token 的服务也能收，client 会同时发 "
+                            "X-Dashboard-Token / X-Ingest-Token / X-Token")
+        elif code == 404:
+            got.update(unsupported=True, message="目标服务没有这个接口")
+            if kind == "bundle":
+                got["hint"] = ("该服务只存 blob、不解包网页包：请推自包含单 HTML，"
+                               "或换 Async Dashboard 主站（/api/v1/bundles）")
+            elif kind == "embed":
+                got["hint"] = "该服务没有嵌入式窗口接口（/api/v1/embeds）"
+            elif kind == "image":
+                got["hint"] = "该服务没有图片接口，或路径应为 /api/v1/images/<task_key>"
+        elif code == 400 and "文件名" in str(got.get("detail") or ""):
+            got.update(bad_filename=True,
+                       hint="远端文件名只收 字母数字 . _ -（≤120），请换成 ASCII 名")
         return got
 
     def _request_raw(self, path: str, data: bytes,
-                     content_type: str = "application/zip") -> Dict[str, Any]:
-        """二进制 POST（上传压缩包用），错误语义与 ``_request`` 一致。"""
+                     content_type: str = "application/zip",
+                     kind: str = "") -> Dict[str, Any]:
+        """二进制 POST（上传压缩包/图片用），错误语义与 ``_request`` 一致。"""
         req = urllib.request.Request(self.base + path, data=data, method="POST",
                                      headers={**self._headers(),
                                               "Content-Type": content_type})
@@ -115,11 +177,11 @@ class DashboardClient:
             with urllib.request.urlopen(req, timeout=max(self.timeout, 15.0)) as r:
                 raw = r.read().decode("utf-8", "replace")
             try:
-                return json.loads(raw)
+                return self._normalize(json.loads(raw), kind)
             except ValueError:
                 return {"ok": True, "raw": raw[:500]}
         except urllib.error.HTTPError as e:
-            return self._http_error(e)
+            return self._http_error(e, kind)
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
@@ -195,53 +257,183 @@ class DashboardClient:
 
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def push_bundle_sync(self, tab: str, data: bytes, *, entry: str = "index.html",
-                         title: str = "") -> Dict[str, Any]:
+                         title: str = "", panel: str = "") -> Dict[str, Any]:
+        """推一个网页包；``panel`` 是嵌在标签页里的窗口 key（K2）。
+
+        目标若是只存 blob 的媒体服务（没有 /api/v1/bundles），回 ``unsupported``
+        并带上提示——网页包需要解包，这类服务接不了。
+        """
         if not self.base:
             return {"ok": False, "skipped": "no url"}
         query = urllib.parse.urlencode({"entry": entry or "index.html",
-                                        "title": title or ""})
+                                        "title": title or "",
+                                        "panel": panel or ""})
         path = "/api/v1/bundles/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                           query)
-        return self._request_raw(path, bytes(data or b""))
+        got = self._request_raw(path, bytes(data or b""), kind="bundle")
+        if got.get("unsupported"):
+            got["message"] = ("目标服务没有网页包接口（不解包 zip）："
+                              "请推自包含单 HTML，或用 Async Dashboard 主站")
+        return got
 
     async def push_bundle(self, tab: str, data: bytes, *, entry: str = "index.html",
-                          title: str = "") -> Dict[str, Any]:
+                          title: str = "", panel: str = "") -> Dict[str, Any]:
         return await asyncio.to_thread(self.push_bundle_sync, tab, data,
-                                       entry=entry, title=title)
+                                       entry=entry, title=title, panel=panel)
+
+    # ── 嵌入式标签：K2 窗口（iframe / 内联 HTML / 图片 URL）──
+    def push_embed_sync(self, tab: str, key2: str, *, kind: str = "iframe",
+                        url: str = "", html: str = "", title: str = "",
+                        height: str = "", width: str = "") -> Dict[str, Any]:
+        """往某个 tab 页里放一个窗口（K2）：上传的第二种，与整页上传并列。"""
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        path = "/api/v1/embeds/%s/%s" % (
+            urllib.parse.quote(str(tab or ""), safe=""),
+            urllib.parse.quote(str(key2 or ""), safe=""))
+        payload = {"kind": kind or "iframe", "url": url or "", "html": html or "",
+                   "title": title or "", "height": height or "", "width": width or ""}
+        got = self._request("POST", path, None, payload, kind="embed")
+        if got.get("unsupported"):
+            got["message"] = "目标服务没有嵌入式窗口接口（/api/v1/embeds）"
+        return got
+
+    async def push_embed(self, tab: str, key2: str, **kw) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.push_embed_sync, tab, key2, **kw)
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def push_image_sync(self, tab: str, name: str, data: bytes, *,
-                        title: str = "") -> Dict[str, Any]:
-        """推单张图片：body 为原始字节，文件名走 query。"""
+                        title: str = "", panel: str = "") -> Dict[str, Any]:
+        """推单张图片：body 为原始字节，文件名走 query；``panel`` 是窗口 key（K2）。
+
+        两种服务都能收：我们的 Server 走 ``/api/v1/images/<tab>?name=``，
+        precious-server 走同一路径（它的 ``<task_key>`` 就是 tab），响应由
+        :meth:`_normalize` 映射成 ``{ok, key, key2, images, url_path}``。
+        """
         if not self.base:
             return {"ok": False, "skipped": "no url"}
         import mimetypes
         ctype = mimetypes.guess_type(str(name))[0] or "application/octet-stream"
         query = urllib.parse.urlencode({"name": str(name or ""),
-                                        "title": str(title or "")})
+                                        "title": str(title or ""),
+                                        "panel": panel or ""})
         path = "/api/v1/images/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                          query)
-        return self._request_raw(path, bytes(data or b""), content_type=ctype)
+        return self._request_raw(path, bytes(data or b""), content_type=ctype,
+                                 kind="image")
+
+    def list_images(self, tab: str = "") -> Dict[str, Any]:
+        """列图片：先问我们的 Server（``/api/v1/images?tab=``），没有这个接口
+        就退到媒体服务的 ``/api/v1/images/<task_key>``，两种结果都归一成
+        ``{ok, key, count, images}``。"""
+        got = self._request("GET", "/api/v1/images",
+                            {"tab": tab} if tab else None, None, kind="image")
+        if got.get("unsupported") and tab:
+            got = self._request("GET", "/api/v1/images/%s"
+                                % urllib.parse.quote(str(tab), safe=""), None,
+                                None, kind="image")
+        return got
+
+    # ── 网页：拍平成自包含单 HTML，再当 text/html 的 blob 传 ──
+    def push_web_sync(self, tab: str, value=None, *, name: str = "page.html",
+                      title: str = "", path: str = "") -> Dict[str, Any]:
+        """zip / 目录 / 单 HTML → 自包含单 HTML → ``POST /api/v1/images/<tab>?name=``。
+
+        远端只存 blob、不解包 zip 时，网页只能这样上：
+        先把 css/js/图片内联成 data URI，再当 ``text/html`` 传。回读就是能直接 iframe
+        的页面。``report`` 里给出内联数量与缺失资源（缺失不中断，保留原引用）。
+
+        ``path`` 给了就按目录或文件读（报告目录直接丢进来），否则用 ``value`` 的字节。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        try:
+            body, report = flatten_path(path) if path else flatten(value)
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "flatten_failed": True,
+                    "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+        fname = str(name or "page.html")
+        if not fname.lower().endswith((".html", ".htm")):
+            fname += ".html"
+        got = self.push_image_sync(tab, fname, body, title=title)
+        got["webpage"] = report
+        got["name"] = fname
+        if got.get("ok"):
+            got.setdefault("url_path", "/api/v1/images/%s/%s" % (tab, fname))
+            got["content_type"] = "text/html"
+        return got
+
+    def fetch_web_sync(self, tab: str, name: str, timeout: float = 60.0,
+                       expect_sha256: str = "") -> Dict[str, Any]:
+        """读回网页 blob：确认是 html，给长度与摘要；给了 ``expect_sha256`` 就核。
+
+        注意：有的宿主（如 coze.site）在取回 HTML 时会往里注入分析脚本并重排格式，
+        字节数/摘要与上传原文不同。这种情况标 ``injected_by_host``，不当作失败——
+        页面主体没变，仍然可以直接 iframe。非 HTML 资源（图片/二进制）不受影响。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        import hashlib
+        path = "/api/v1/images/%s/%s" % (urllib.parse.quote(str(tab), safe=""),
+                                         urllib.parse.quote(str(name), safe=""))
+        req = urllib.request.Request(self.base + path, method="GET",
+                                     headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=max(timeout, 15.0)) as r:
+                data = r.read()
+                ctype = str(r.headers.get("Content-Type") or "")
+        except urllib.error.HTTPError as e:
+            return self._http_error(e, "image")
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+        sha = hashlib.sha256(data).hexdigest()
+        injected = b"Coze Coding Analytics" in data or b"code.coze.cn" in data
+        out: Dict[str, Any] = {"ok": True, "key": tab, "name": name,
+                               "bytes": len(data), "content_type": ctype,
+                               "is_html": "html" in ctype.lower(),
+                               "sha256": sha, "injected_by_host": bool(injected),
+                               "html": data}
+        if expect_sha256:
+            out["expect_sha256"] = expect_sha256
+            out["sha256_match"] = (sha == expect_sha256)
+            if not out["sha256_match"]:
+                out["hint"] = ("宿主会在取回 HTML 时注入分析脚本/重排格式，字节会变；"
+                               "主体内容不变，可直接 iframe。要按原文核验请比对二进制资源。")
+        return out
 
     def push_images_sync(self, tab: str, files, *,
-                         title: str = "") -> Dict[str, Any]:
-        """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。"""
+                         title: str = "", panel: str = "") -> Dict[str, Any]:
+        """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。
+
+        ``panel``（K2）只对单张有意义：多张图共用一个窗口 key 会被服务端拒绝。
+        """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         results, pushed, failed, busy, retry_after = [], 0, 0, False, 0
+        hint = ""
         for name, data in items:
-            got = self.push_image_sync(tab, name, data, title=title)
+            got = self.push_image_sync(tab, name, data, title=title, panel=panel)
             ok = bool(got.get("ok"))
             pushed += int(ok)
             failed += int(not ok)
             if got.get("busy"):
                 busy = True
                 retry_after = max(retry_after, int(got.get("retry_after") or 0))
-            results.append({"name": name, "ok": ok,
-                            "busy": bool(got.get("busy")),
-                            "error": "" if ok else str(got.get("error")
-                                                       or got.get("detail") or "")[:200]})
-        return {"ok": failed == 0, "pushed": pushed, "failed": failed,
+            row = {"name": name, "ok": ok,
+                   "busy": bool(got.get("busy")),
+                   "error": "" if ok else str(got.get("error")
+                                              or got.get("detail") or "")[:200]}
+            # 逐张保留可判定的原因，别让汇总把「文件名非法 / token 不对」吞成 HTTP 400
+            for key in ("bad_filename", "auth_failed", "unsupported", "http_status"):
+                if got.get(key):
+                    row[key] = got[key]
+            if not ok and got.get("hint") and not hint:
+                hint = str(got["hint"])
+            results.append(row)
+        body = {"ok": failed == 0, "pushed": pushed, "failed": failed,
                 "busy": busy, "retry_after": retry_after, "results": results}
+        if hint:
+            body["hint"] = hint
+        return body
 
     async def push_image(self, tab: str, name: str, data: bytes, *,
                          title: str = "") -> Dict[str, Any]:

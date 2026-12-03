@@ -182,6 +182,8 @@ def main(argv=None) -> int:
     sp.add_argument("--name", default="", help="单张时覆盖服务端文件名")
     sp.add_argument("--image-title", dest="image_title", default="",
                     help="图片窗口标题（默认用文件名）")
+    sp.add_argument("--panel", default="",
+                    help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
 
     sp = sub.add_parser("bundle", help="HTML 压缩包：tab 是 key，zip 是 value")
     add_common(sp)
@@ -193,6 +195,36 @@ def main(argv=None) -> int:
     sp.add_argument("--entry", default="index.html", help="入口页（默认 index.html）")
     sp.add_argument("--bundle-title", dest="bundle_title", default="",
                     help="面板标题（默认用 tab 名）")
+    sp.add_argument("--panel", default="",
+                    help="嵌入窗口 key（K2）：同一个 tab 下可放多个不同 K2 的窗口")
+
+    sp = sub.add_parser("embed", help="嵌入式标签：K2 窗口（iframe / 内联 HTML）")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "list", "get", "delete"])
+    sp.add_argument("--url", default="", help="服务端地址（默认 center.url）")
+    sp.add_argument("--tab", default="", help="标签页 key（K1）")
+    sp.add_argument("--panel", default="", help="窗口 key（K2）")
+    sp.add_argument("--src", default="", help="iframe/图片地址（http(s):// 或站内路径）")
+    sp.add_argument("--html", default="", help="内联 HTML 片段")
+    sp.add_argument("--kind", default="", help="iframe/html/markdown/image（默认按内容推断）")
+    sp.add_argument("--embed-title", dest="embed_title", default="")
+    sp.add_argument("--height", default="")
+
+    sp = sub.add_parser("web", help="网页：拍平成自包含单 HTML 再当 blob 传")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "get", "list"])
+    sp.add_argument("--url", default="", help="服务端地址（默认 center.url）")
+    sp.add_argument("--tab", default="", help="task_key / tab（K1）")
+    sp.add_argument("--file", default="", help="push 时：zip、报告目录或单 HTML")
+    sp.add_argument("--name", default="page.html", help="远端文件名（默认 page.html）")
+    sp.add_argument("--web-title", dest="web_title", default="")
+    sp.add_argument("--out", default="", help="get 时把读回的 HTML 存到本地")
+    sp.add_argument("--check", action="store_true",
+                    help="get 时顺带核对 content-type 与摘要")
+    sp.add_argument("--expect-sha256", dest="expect_sha256", default="",
+                    help="get 时按上传返回的 sha256 核对（宿主注入会不等，会标注）")
 
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
@@ -261,7 +293,8 @@ def main(argv=None) -> int:
                 with open(full, "rb") as f:
                     data = f.read()
                 files.append((args.name or os.path.basename(full), data))
-            got = client.push_images_sync(args.tab, files, title=args.image_title)
+            got = client.push_images_sync(args.tab, files, title=args.image_title,
+                                          panel=args.panel)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 got["retry_ids"] = [
@@ -276,8 +309,8 @@ def main(argv=None) -> int:
         elif act == "purge":
             got = client._request("POST", "/api/v1/images/purge", None, None)
         elif act == "list":
-            query = ("?tab=%s" % urllib.parse.quote(args.tab)) if args.tab else ""
-            got = client._request("GET", "/api/v1/images%s" % query, None, None)
+            # 两种服务都试：我们的 Server 走 ?tab=，媒体服务走 /api/v1/images/<task_key>
+            got = client.list_images(args.tab)
         else:
             if not args.tab or not args.name:
                 print("delete 需要 --tab 与 --name", file=sys.stderr)
@@ -309,7 +342,8 @@ def main(argv=None) -> int:
             with open(os.path.expanduser(args.file), "rb") as f:
                 got = client.push_bundle_sync(args.tab, f.read(),
                                               entry=args.entry,
-                                              title=args.bundle_title)
+                                              title=args.bundle_title,
+                                              panel=args.panel)
             if got.get("busy"):
                 dash = build_dashboard(args)
                 rid = dash.enqueue_retry("bundle", tab=args.tab,
@@ -339,6 +373,92 @@ def main(argv=None) -> int:
                 got = {"ok": True, "saved": args.file}
             except Exception as e:                            # noqa: BLE001
                 got = {"ok": False, "error": str(e)[:200]}
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
+    if args.cmd == "embed":
+        # 上传的第二种：K1 页里的 K2 窗口（iframe / 内联 HTML）
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "")
+        if not url:
+            print("embed 需要 --url（或 center.url / ASYNC_DASHBOARD_URL）",
+                  file=sys.stderr)
+            return 2
+        client = DashboardClient(url, args.token or sec.get("token", ""),
+                                 timeout=30.0, server_id=args.server_id or "",
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
+        act = args.action or "push"
+        if act == "push":
+            if not args.tab or not args.panel:
+                print("push 需要 --tab（K1）与 --panel（K2）", file=sys.stderr)
+                return 2
+            kind = args.kind or ("html" if args.html else "iframe")
+            got = client.push_embed_sync(args.tab, args.panel, kind=kind,
+                                         url=args.src, html=args.html,
+                                         title=args.embed_title, height=args.height)
+        elif act == "list":
+            params = {"tab": args.tab} if args.tab else None
+            got = client._request("GET", "/api/v1/embeds", params, None)
+        elif act == "get":
+            if not args.tab or not args.panel:
+                print("get 需要 --tab 与 --panel", file=sys.stderr)
+                return 2
+            got = client._request("GET", "/api/v1/embeds/%s/%s" % (
+                urllib.parse.quote(args.tab, safe=""),
+                urllib.parse.quote(args.panel, safe="")), None, None)
+        else:
+            if not args.tab or not args.panel:
+                print("delete 需要 --tab 与 --panel", file=sys.stderr)
+                return 2
+            got = client._request("DELETE", "/api/v1/embeds/%s/%s" % (
+                urllib.parse.quote(args.tab, safe=""),
+                urllib.parse.quote(args.panel, safe="")), None, None)
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
+    if args.cmd == "web":
+        # 网页的第二种落法：远端只存 blob 时，先在本地拍平成单 HTML 再传
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "")
+        if not url:
+            print("web 需要 --url（或 center.url / ASYNC_DASHBOARD_URL）",
+                  file=sys.stderr)
+            return 2
+        client = DashboardClient(url, args.token or sec.get("token", ""),
+                                 timeout=60.0, server_id=args.server_id or "",
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
+        act = args.action or "push"
+        if act == "push":
+            if not args.tab or not args.file:
+                print("push 需要 --tab 与 --file", file=sys.stderr)
+                return 2
+            got = client.push_web_sync(args.tab, path=os.path.expanduser(args.file),
+                                       name=args.name, title=args.web_title)
+        elif act == "get":
+            if not args.tab or not args.name:
+                print("get 需要 --tab 与 --name", file=sys.stderr)
+                return 2
+            got = client.fetch_web_sync(args.tab, args.name,
+                                        expect_sha256=args.expect_sha256)
+            body = got.pop("html", b"") or b""
+            if got.get("ok") and args.out:
+                out = os.path.expanduser(args.out)
+                with open(out, "wb") as f:
+                    f.write(body)
+                got["saved"] = out
+            if args.check:
+                got["html_head"] = body[:80].decode("utf-8", "replace")
+        else:
+            got = client.list_images(args.tab)
+            rows = [i for i in (got.get("images") or [])
+                    if ".htm" in str(i.get("filename") or "").lower()
+                    or "html" in str(i.get("mime") or "").lower()]
+            got = {"ok": got.get("ok", True), "key": args.tab, "count": len(rows),
+                   "pages": rows}
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
 

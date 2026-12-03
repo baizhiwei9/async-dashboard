@@ -196,6 +196,65 @@ python -m async_dashboard retry clear       # 清空队列
 **判重只看 key，不按标题判同**：同一只股票在不同机器、不同算法下算出来的结果，标题
 一样是正常的，它们各自是独立 key，允许往下加、不合并、不退回。
 
+## 八、两级 key：K1 tab 页，K2 内嵌窗口
+
+一个标签页底下可以有多个窗口，各自有 key：
+
+| key | 是什么 | 例子 |
+|---|---|---|
+| K1 | tab 页 key | `stock` |
+| K2 | 嵌在 tab 里的窗口 key（可选） | `hs300_vol`、`hs300_pos` |
+
+- K1 相同、K2 不同：两个独立窗口，允许一直往下加（同名 tab 不合并）；
+- K1、K2 都相同：只覆盖那一个窗口，别的窗口不动；
+- 不传 K2：沿用老行为（网页包 `bundle__<tab>`，图片按文件名生成）；
+- 一次上传多张图不能共用一个 K2，会被拒（400）。
+
+```
+POST /api/v1/images/<tab>?name=a.png&panel=<K2>
+POST /api/v1/bundles/<tab>?entry=index.html&panel=<K2>
+POST /api/v1/embeds/<tab>/<K2>     {"url": "https://..."} 或 {"html": "..."}
+```
+
+响应带 `key` / `key2` / `exists` / `panel_exists`，飞书提醒里也会带窗口 key。
+
+网页包按 K2 分目录存：`<bundle 根>/<K1>/<K2>/`，页面路径
+`/files/bundles/<K1>/<K2>/<入口页>`；没有 K2 时仍是 `<根>/<tab>/`（老路径不变）。
+不这样分，同 tab 的第二个包会把第一个的目录替换掉，前一个窗口 404。
+
+`embeds` 是「上传的第二种」：只往页里放一个窗口（iframe / 内联 HTML / 图片 URL），
+不动整页。`kind` 支持 `iframe|html|markdown|image`；URL 必须是 `http(s)://` 或站内
+`/` 开头。
+
+## 九、对接只认 X-Token 的媒体服务
+
+远端若不是 Async Dashboard（例如 `precious-server`，路由
+`POST /api/v1/images/{task_key}`、`GET /api/v1/images/{task_key}`），client 可直接用：
+
+- token 同时发 `X-Dashboard-Token`、`X-Ingest-Token`、`X-Token` 三个 header；
+- 上传响应 `{id, task_key, filename, sha256, url_path}` 自动映射为
+  `{ok, key, key2, count, images, url_path, sha256}`；列表 `{task_key, items}` 同理；
+- 错误带标记：`auth_failed`（401）、`unsupported`（404，bundle/embed 附 `message`）、
+  `bad_filename`（400 且提示文件名非法，远端只收 `字母数字 . _ -`，≤120）；
+- `image list` 先问 `/api/v1/images?tab=`，遇到 404 自动退到 `/api/v1/images/<task_key>`。
+
+这类服务不解包 zip，也没有 tabs/panels：会话式看板仍需 Async Dashboard 主站。
+但**网页能上**——客户端先拍平成自包含单 HTML，再当 `text/html` 的 blob 传：
+
+```bash
+python -m async_dashboard web push --url https://precious.coze.site --token *** \
+    --tab factor_rotation --file /tmp/factor_page.zip --name factor_page.html
+python -m async_dashboard web get  --url https://precious.coze.site --token *** \
+    --tab factor_rotation --name factor_page.html --out page.html --check \
+    [--expect-sha256 <上传返回的 sha256>]
+```
+
+- `push` 回 `{ok, url_path, sha256, size_bytes, webpage:{entry, flattened,
+  inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 只记录、不中断；
+- `get` 回 `is_html` / `injected_by_host` / `sha256_match`（给了 expect 才有）：
+  **宿主注入**（coze.site 会在取回 HTML 时插分析脚本并重排，实测 320,737 → 323,809）
+  标 `injected_by_host: true`，不当作失败；二进制资源不受影响，md5 仍一致。
+
 通知出口：`feishu.webhook`（仓外 secrets，和 center 同一份文件）或
 `ASYNC_DASHBOARD_FEISHU_WEBHOOK`；同一个 (机器, key, 类型) 默认 **10 分钟**只提醒
 一次（`duplicate_throttle`），避免客户端重试把飞书刷爆。关掉提醒：

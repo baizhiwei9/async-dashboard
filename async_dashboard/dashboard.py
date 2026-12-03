@@ -191,42 +191,102 @@ class AsyncDashboard:
 
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def put_bundle(self, tab_id: str, data: bytes, *, entry: str = "index.html",
-                   title: str = "", height: str = "720px") -> Dict[str, Any]:
+                   title: str = "", height: str = "720px",
+                   panel: str = "") -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
+        两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
+        嵌在标签页里的那个窗口）。同一个 tab 下可以有多个 K2（比如股票 → 沪深300
+        的波动率曲面、再一个沪深300 的持仓分布）；K2 相同就是覆盖那一窗，不动别的。
+
+        不传 ``panel`` 时沿用老行为：一个 tab 只有一个 ``bundle__<tab>`` 窗口。
         同一个 tab 反复上传就是**覆盖**（报告每天更新，只留最新一版）。
         """
-        info = self.bundles.put(tab_id, data, entry=entry, machine=self.machine)
+        key2 = str(panel or "").strip()
+        # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
+        info = self.bundles.put(tab_id, data, entry=entry, machine=self.machine,
+                               key2=key2)
         old = self.storage.get(self.NS_LABEL, tab_id) or {}
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
                                       server_id=""))   # 全局标签：各机器都能看到
+        pid = key2 or ("bundle__%s" % info["tab"])
+        page = "/files/bundles/%s/%s" % (info["tab"], info["entry"]) if not key2 \
+            else "/files/bundles/%s/%s/%s" % (info["tab"], key2, info["entry"])
         self.register_panel(Panel(
-            id="bundle__%s" % info["tab"], label_id=info["tab"],
+            id=pid, label_id=info["tab"],
             title=title or old.get("title") or info["tab"],
             kind="htmlzip",
-            source="/files/bundles/%s/%s" % (info["tab"], info["entry"]),
+            source=page,
             height=height, order=5,
             meta={"bundle": info["tab"], "entry": info["entry"],
+                  "tab_key": info["tab"], "panel_key": pid,
                   "size": info.get("size"), "files": info.get("files")}))
+        info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page)
         return info
 
-    def bundle_file(self, tab_id: str, rel: str):
+    def bundle_file(self, tab_id: str, rel: str, key2: str = ""):
         """解包后的静态文件 (绝对路径, 错误)；路径穿越在 BundleStore 里拒绝。"""
-        return self.bundles.file(tab_id, rel)
+        return self.bundles.file(tab_id, rel, key2)
+
+    # ── 嵌入式标签：K2 = 页里的窗口，内容是一门 iframe / 内联 HTML ──
+    def put_embed(self, tab_id: str, key2: str, *, kind: str = "iframe",
+                  url: str = "", html: str = "", title: str = "",
+                  height: str = "", width: str = "") -> Dict[str, Any]:
+        """写一个嵌入窗口：``kind=iframe`` 收 URL，``kind=html`` 收片段。
+
+        这是「上传」的第二种：第一种是 K1（整页，bundle/图片），这一种是
+        K2（嵌在页里的那个窗口）。同 K1 下不同 K2 各自独立；K1+K2 都相同才覆盖。
+        """
+        key2 = str(key2 or "").strip()
+        if not key2:
+            raise ValueError("缺少窗口 key（K2）")
+        kind = str(kind or "iframe").strip().lower()
+        if kind not in ("iframe", "html", "markdown", "image"):
+            raise ValueError("嵌入类型只支持 iframe/html/markdown/image：%s" % kind)
+        url = str(url or "").strip()
+        if kind in ("iframe", "image"):
+            if not url:
+                raise ValueError("%s 需要 url" % kind)
+            if not url.startswith(("http://", "https://", "/")):
+                raise ValueError("url 只允许 http(s):// 或站内路径：%s" % url[:80])
+        if kind in ("html", "markdown") and not str(html or "").strip():
+            raise ValueError("%s 需要 html 内容" % kind)
+        label = self.storage.get(self.NS_LABEL, tab_id) or {}
+        if not label:
+            self.register_label(Label(id=tab_id, title=title or tab_id, server_id=""))
+        panel = self.register_panel(Panel(
+            id=key2, label_id=tab_id,
+            title=title or key2, kind=kind,
+            source=url if kind in ("iframe", "image") else "",
+            content=str(html or "") if kind in ("html", "markdown") else "",
+            height=height, width=width, order=100,
+            meta={"tab_key": tab_id, "panel_key": key2, "embed": True}))
+        return {"tab": tab_id, "key": tab_id, "key2": key2, "panel": panel.to_row()}
+
+    def delete_embed(self, tab_id: str, key2: str) -> bool:
+        return bool(self.storage.delete(self.NS_PANEL,
+                                        self.panel_key(tab_id, key2)))
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
-                   height: str = "") -> Dict[str, Any]:
+                   height: str = "", panel: str = "") -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
         的客户端。窗口 source 指向 ``/files/bundles/<tab>/<name>``；分布式节点执行
         ``sync`` / ``sync-worker`` 时会先把本机图片推上主 Server（``sync_images_once``），
         主站就不会出现裂图。``register=False`` 时只落盘+登记，窗口由调用方自己注册。
+
+        两级 key 同 :meth:`put_bundle`：``panel`` 是嵌在标签页里的小 key（K2）。
+        **一次上传多张图时不能指定同一个 K2**（一个 K2 对应一个窗口），请逐张推，
+        或让框架自动生成窗口 key（不传 ``panel``）。
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
+        if panel and len(items) > 1:
+            raise ValueError("一次上传多张图不能共用一个 panel key（K2）："
+                             "请逐张推，或去掉 panel 让框架生成")
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=self.machine,
                                        server_id=self.server_id)
@@ -238,17 +298,20 @@ class AsyncDashboard:
             for n, item in enumerate(info["images"]):
                 digest = hashlib.sha1(item["name"].encode("utf-8")).hexdigest()[:8]
                 stem = slug(os.path.splitext(item["name"])[0].replace("/", "_"))[:20]
-                panel = self.register_panel(Panel(
-                    id="img__%s__%s_%s" % (tab_id[:24], stem, digest),
+                pid = str(panel or "").strip() or ("img__%s__%s_%s"
+                                                   % (tab_id[:24], stem, digest))
+                panel_obj = self.register_panel(Panel(
+                    id=pid,
                     label_id=tab_id,
                     title=item.get("title") or item["name"],
                     kind="image",
                     source="/files/bundles/%s/%s" % (tab_id, item["name"]),
                     height=height, order=order + n,
                     meta={"image_tab": tab_id, "image": item["name"],
+                          "tab_key": tab_id, "panel_key": pid,
                           "size": item.get("size"),
                           "sha256": item.get("sha256")}))
-                panels.append(panel.to_row())
+                panels.append(panel_obj.to_row())
         return {"tab": tab_id, "images": info["images"], "panels": panels,
                 "count": info["count"]}
 
@@ -260,6 +323,13 @@ class AsyncDashboard:
 
     def delete_image(self, tab_id: str, name: str) -> bool:
         return self.bundles.delete_image(tab_id, name)
+
+    def panel_exists(self, tab_id: str, panel_id: str) -> bool:
+        """小 key（K2）是否已经存在：``label_id + panel id`` 二级定位。"""
+        if not (tab_id and panel_id):
+            return False
+        return bool(self.storage.get(self.NS_PANEL,
+                                     self.panel_key(str(tab_id), str(panel_id))))
 
     # ── tab key 重复写入：回告 + 飞书 ──
     def tab_exists(self, tab_id: str, kind: str = "") -> bool:
@@ -282,7 +352,8 @@ class AsyncDashboard:
         return False
 
     def note_duplicate_write(self, machine: str, key: str, kind: str,
-                             exists: bool, title: str = "") -> Dict[str, Any]:
+                             exists: bool, title: str = "",
+                             key2: str = "") -> Dict[str, Any]:
         """写的是已有 key：回告结果（响应里带 exists）+ 发飞书（节流）。"""
         if not exists or not self.duplicate_notify:
             return {"ok": False, "skipped": "not duplicate" if not exists else "disabled"}
@@ -290,9 +361,9 @@ class AsyncDashboard:
                                          key=str(key or ""),
                                          kind=str(kind or ""),
                                          title=str(title or ""),
-                                         exists=True)
+                                         exists=True, key2=str(key2 or ""))
         return {**got, "exists": True, "key": str(key or ""),
-                "kind": str(kind or "")}
+                "key2": str(key2 or ""), "kind": str(kind or "")}
 
     # ── 写文件忙/重试 ──
     def write_busy(self) -> Dict[str, Any]:
