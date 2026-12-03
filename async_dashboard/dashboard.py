@@ -202,27 +202,71 @@ class AsyncDashboard:
         不传 ``panel`` 时沿用老行为：一个 tab 只有一个 ``bundle__<tab>`` 窗口。
         同一个 tab 反复上传就是**覆盖**（报告每天更新，只留最新一版）。
         """
-        info = self.bundles.put(tab_id, data, entry=entry, machine=self.machine)
+        key2 = str(panel or "").strip()
+        # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
+        info = self.bundles.put(tab_id, data, entry=entry, machine=self.machine,
+                               key2=key2)
         old = self.storage.get(self.NS_LABEL, tab_id) or {}
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
                                       server_id=""))   # 全局标签：各机器都能看到
-        pid = str(panel or "").strip() or ("bundle__%s" % info["tab"])
+        pid = key2 or ("bundle__%s" % info["tab"])
+        page = "/files/bundles/%s/%s" % (info["tab"], info["entry"]) if not key2 \
+            else "/files/bundles/%s/%s/%s" % (info["tab"], key2, info["entry"])
         self.register_panel(Panel(
             id=pid, label_id=info["tab"],
             title=title or old.get("title") or info["tab"],
             kind="htmlzip",
-            source="/files/bundles/%s/%s" % (info["tab"], info["entry"]),
+            source=page,
             height=height, order=5,
             meta={"bundle": info["tab"], "entry": info["entry"],
                   "tab_key": info["tab"], "panel_key": pid,
                   "size": info.get("size"), "files": info.get("files")}))
-        info = dict(info, key=info["tab"], key2=pid, panel=pid)
+        info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page)
         return info
 
-    def bundle_file(self, tab_id: str, rel: str):
+    def bundle_file(self, tab_id: str, rel: str, key2: str = ""):
         """解包后的静态文件 (绝对路径, 错误)；路径穿越在 BundleStore 里拒绝。"""
-        return self.bundles.file(tab_id, rel)
+        return self.bundles.file(tab_id, rel, key2)
+
+    # ── 嵌入式标签：K2 = 页里的窗口，内容是一门 iframe / 内联 HTML ──
+    def put_embed(self, tab_id: str, key2: str, *, kind: str = "iframe",
+                  url: str = "", html: str = "", title: str = "",
+                  height: str = "", width: str = "") -> Dict[str, Any]:
+        """写一个嵌入窗口：``kind=iframe`` 收 URL，``kind=html`` 收片段。
+
+        这是「上传」的第二种：第一种是 K1（整页，bundle/图片），这一种是
+        K2（嵌在页里的那个窗口）。同 K1 下不同 K2 各自独立；K1+K2 都相同才覆盖。
+        """
+        key2 = str(key2 or "").strip()
+        if not key2:
+            raise ValueError("缺少窗口 key（K2）")
+        kind = str(kind or "iframe").strip().lower()
+        if kind not in ("iframe", "html", "markdown", "image"):
+            raise ValueError("嵌入类型只支持 iframe/html/markdown/image：%s" % kind)
+        url = str(url or "").strip()
+        if kind in ("iframe", "image"):
+            if not url:
+                raise ValueError("%s 需要 url" % kind)
+            if not url.startswith(("http://", "https://", "/")):
+                raise ValueError("url 只允许 http(s):// 或站内路径：%s" % url[:80])
+        if kind in ("html", "markdown") and not str(html or "").strip():
+            raise ValueError("%s 需要 html 内容" % kind)
+        label = self.storage.get(self.NS_LABEL, tab_id) or {}
+        if not label:
+            self.register_label(Label(id=tab_id, title=title or tab_id, server_id=""))
+        panel = self.register_panel(Panel(
+            id=key2, label_id=tab_id,
+            title=title or key2, kind=kind,
+            source=url if kind in ("iframe", "image") else "",
+            content=str(html or "") if kind in ("html", "markdown") else "",
+            height=height, width=width, order=100,
+            meta={"tab_key": tab_id, "panel_key": key2, "embed": True}))
+        return {"tab": tab_id, "key": tab_id, "key2": key2, "panel": panel.to_row()}
+
+    def delete_embed(self, tab_id: str, key2: str) -> bool:
+        return bool(self.storage.delete(self.NS_PANEL,
+                                        self.panel_key(tab_id, key2)))
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def put_images(self, tab_id: str, files, *, title: str = "",

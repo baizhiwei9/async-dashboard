@@ -213,9 +213,18 @@ python -m async_dashboard retry clear       # 清空队列
 ```
 POST /api/v1/images/<tab>?name=a.png&panel=<K2>
 POST /api/v1/bundles/<tab>?entry=index.html&panel=<K2>
+POST /api/v1/embeds/<tab>/<K2>     {"url": "https://..."} 或 {"html": "..."}
 ```
 
 响应带 `key` / `key2` / `exists` / `panel_exists`，飞书提醒里也会带窗口 key。
+
+网页包按 K2 分目录存：`<bundle 根>/<K1>/<K2>/`，页面路径
+`/files/bundles/<K1>/<K2>/<入口页>`；没有 K2 时仍是 `<根>/<tab>/`（老路径不变）。
+不这样分，同 tab 的第二个包会把第一个的目录替换掉，前一个窗口 404。
+
+`embeds` 是「上传的第二种」：只往页里放一个窗口（iframe / 内联 HTML / 图片 URL），
+不动整页。`kind` 支持 `iframe|html|markdown|image`；URL 必须是 `http(s)://` 或站内
+`/` 开头。
 
 通知出口：`feishu.webhook`（仓外 secrets，和 center 同一份文件）或
 `ASYNC_DASHBOARD_FEISHU_WEBHOOK`；同一个 (机器, key, 类型) 默认 **10 分钟**只提醒

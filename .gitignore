@@ -19,6 +19,10 @@ htmlcov/
 
 # 本地配置与数据（真实配置不入库，仓内只留 *.example.json）
 secrets.json
+secrets.local.json
 *.db
 *.sqlite3
 *.log
+
+# 本地产物（报告/解包目录/存储快照）
+demo.html
