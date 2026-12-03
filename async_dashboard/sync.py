@@ -45,6 +45,41 @@ def _today() -> str:
 
 
 @dataclass
+class SyncPolicy:
+    """同步配额与重试策略：**按成功次数限，不按尝试次数限**。
+
+    规则（对应总服务器的口径）：
+
+    - 总服务器**当天已有**这个任务的数据 → 最多成功 ``daily_limit`` 次（默认 2），
+      再推就是覆盖更新，再多也没意义；
+    - 总服务器**当天还没有**这个任务的数据 → 允许多次尝试（``empty_attempts``），
+      直到成功送达一次。这样超时、网络抖动、对端重启都不会把当天的数据卡死。
+
+    失败不计成功次数，所以「还没成功过」时可以一直重试；一旦成功过
+    ``daily_limit`` 次就停手，回 ``skipped="daily_limit"``。
+    """
+
+    daily_limit: int = 2
+    empty_attempts: int = 30       # 一次都没成功时，最多试这么多次（防死循环）
+    filled_attempts: int = 8       # 已成功过，再覆盖更新的尝试上限
+    backoff: tuple = (0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0)
+
+    def allow(self, success_today: int, attempts_today: int):
+        """返回 (能不能推, 原因)。原因取值：empty / filled / daily_limit / attempts_cap。"""
+        limit = max(1, int(self.daily_limit or 2))
+        if int(success_today or 0) >= limit:
+            return False, "daily_limit"
+        cap = self.empty_attempts if not success_today else self.filled_attempts
+        if int(attempts_today or 0) >= max(1, int(cap)):
+            return False, "attempts_cap"
+        return True, ("empty" if not success_today else "filled")
+
+    def delay(self, attempts: int) -> float:
+        b = list(self.backoff or (1.0,))
+        return float(b[min(max(0, int(attempts)), len(b) - 1)])
+
+
+@dataclass
 class SyncTarget:
     """一个同步目的地。``main`` 走整包 sync；其它 url 走 PR237 的 publish payload。"""
     name: str = "main"
@@ -90,6 +125,7 @@ class LedgerEntry:
     synced: bool = False
     rows: int = 0
     attempts: int = 0
+    ok_count: int = 0            # 当天成功推送到该目标的次数（配额按它算）
     synced_at: str = ""
     last_error: str = ""
     detail: str = ""
@@ -106,6 +142,7 @@ class LedgerEntry:
             "domain": self.domain, "date": self.date,
             "target": self.target, "status": self.status, "synced": self.synced,
             "rows": self.rows, "attempts": self.attempts,
+            "ok_count": self.ok_count,
             "synced_at": self.synced_at, "last_error": self.last_error,
             "detail": self.detail, "updated_at": self.updated_at,
         }
@@ -127,8 +164,9 @@ class LedgerEntry:
         try:
             self.rows = int(self.rows or 0)
             self.attempts = int(self.attempts or 0)
+            self.ok_count = int(self.ok_count or 0)
         except (TypeError, ValueError):
-            self.rows, self.attempts = 0, 0
+            self.rows, self.attempts, self.ok_count = 0, 0, 0
         self.last_error = str(self.last_error or "")[:500]
         self.detail = str(self.detail or "")[:500]
         self.updated_at = self.updated_at or now_iso()
@@ -154,6 +192,7 @@ class SyncLedger:
         if old:
             prev = LedgerEntry.from_doc(old)
             e.attempts = prev.attempts
+            e.ok_count = prev.ok_count
             e.synced_at = prev.synced_at
         self.storage.put(NS_SYNC, e.key, e.to_doc())
         return e
@@ -170,6 +209,13 @@ class SyncLedger:
         return self._update(domain, date, target, "failed", False, error, "", rows,
                             server=server, machine=machine)
 
+    def skip(self, domain: str, date: str, target: str = "main",
+             reason: str = "", rows: Optional[int] = None,
+             server: str = "", machine: str = "") -> LedgerEntry:
+        """当天成功次数已满：标 ``skipped``。不算失败，也不增加尝试次数。"""
+        return self._update(domain, date, target, "skipped", False, "", reason, rows,
+                            server=server, machine=machine)
+
     def _update(self, domain: str, date: str, target: str, status: str,
                 synced: bool, error: str, detail: str,
                 rows: Optional[int], server: str = "",
@@ -184,6 +230,7 @@ class SyncLedger:
         if status in ("failed", "synced"):
             e.attempts += 1
         if synced:
+            e.ok_count += 1
             e.synced_at = now_iso()
             e.last_error = ""
         else:

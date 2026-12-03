@@ -177,6 +177,25 @@ dash = AsyncDashboard(..., sync_targets=[
     {"name": "backup", "url": "http://backup:8790/api", "token": "***"}])
 ```
 
+### 同步配额与重试（`SyncPolicy`）
+
+配额**按成功次数算，不按尝试次数算**：
+
+| 场景 | 行为 |
+|---|---|
+| 总服务器当天**还没有**这个任务的数据 | 允许多次尝试（默认 30 次），直到成功送达一次；超时/在忙/对端重启都不会把当天卡死 |
+| 总服务器当天**已有**数据 | 最多成功 `daily_limit` 次（默认 2），再推标 `skipped=daily_limit` |
+| 失败 | 记 `failed` + `attempts+1`，不计成功次数；worker 按退避重试 |
+
+```python
+from async_dashboard.sync import SyncPolicy
+dash = AsyncDashboard(..., sync_policy=SyncPolicy(daily_limit=2, empty_attempts=30))
+print(dash.sync_pending(domain="clearance_cycle"))   # {"skipped": "...", "quota": {...}, "today_ok": {...}}
+```
+
+账本 `ok_count` 记当天成功推送到该目标的次数；`status="skipped"` 表示配额用完、
+**不是失败**。`sync-worker` 遇到失败按 `0.5s→1s→2s→…` 退避，全部成功才回到正常轮询间隔。
+
 ## 多进程读写锁
 
 ```python
@@ -262,3 +281,22 @@ GET /api/v1/machines/<name>
 GET /api/v1/tabs?machine=nas
 POST /api/v1/sync/retry?machine=nas
 ```
+
+## 页面口令
+
+给看板加一道「输入密码才能看」的门（只挡读，写接口仍走 token / 客户端密钥）：
+
+```python
+dash = MyDashboard(password="654321")       # 或 ASYNC_DASHBOARD_PASSWORD / serve --password
+dash.serve()
+```
+
+| 点 | 行为 |
+|---|---|
+| 没配口令 | 门是透明的，行为与以前完全一致 |
+| 未登录访问 `/`、`/files/*` | `401` + 登录页（表单 `POST /login`） |
+| 口令对 | `302` 回看板，种 `ad_session` Cookie（HttpOnly、7 天） |
+| 本机回环 | **也要登录**（浏览器在本机看同样受管）；脚本可用 `X-Dashboard-Token` 或客户端密钥绕过 |
+| 探活 | `GET /api/v1/health` 始终放行 |
+
+Cookie 里放的是 `hmac_sha256(password, ts)`，不存明文、不落库。

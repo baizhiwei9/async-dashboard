@@ -30,7 +30,8 @@ from .client import DashboardClient
 from .http import run_server
 from .model import (Fact, Label, Message, Panel, as_id, facts_from_pr237_payload,
                     load_json, now_iso)
-from .sync import DistributedTask, SyncLedger, SyncTarget, _today
+from .sync import (DistributedTask, LedgerEntry, SyncLedger, SyncPolicy,
+                   SyncTarget, _today)
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
@@ -56,7 +57,8 @@ class AsyncDashboard:
                  host: str = "127.0.0.1", port: int = 8790,
                  sync_timeout: float = 5.0, files_roots=None,
                  sync_targets=None, max_sync_attempts: int = 5,
-                 machine: str = "", client_id: str = "", client_secret: str = ""):
+                 machine: str = "", client_id: str = "", client_secret: str = "",
+                 password: str = "", sync_policy=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -76,6 +78,9 @@ class AsyncDashboard:
         self.port = int(port)
         self.sync_timeout = float(sync_timeout)
         self.max_sync_attempts = max(1, int(max_sync_attempts or 5))
+        self.password = str(password or os.environ.get("ASYNC_DASHBOARD_PASSWORD") or "")
+        self.sync_policy = sync_policy if isinstance(sync_policy, SyncPolicy) else (
+            SyncPolicy(**(sync_policy or {})) if isinstance(sync_policy, dict) else SyncPolicy())
         self.files_roots = [os.path.abspath(os.path.expanduser(p))
                             for p in (files_roots or [])]
         targets = sync_targets or []
@@ -455,13 +460,33 @@ class AsyncDashboard:
         """
         entries = self.ledger.entries(server=self.server_id, date=date, domain=domain,
                                       machine=machine)
-        todo = [e for e in entries if e.status in ("pending", "failed")
-                and (force or e.attempts < self.max_sync_attempts)]
+        # 当天每个 domain 已经成功推过几次：决定「还能不能再推」
+        ok_by_domain: Dict[str, int] = {}
+        for e in entries:
+            ok_by_domain[e.domain] = ok_by_domain.get(e.domain, 0) + int(e.ok_count or 0)
+        todo: List[LedgerEntry] = []
+        quota: Dict[str, str] = {}
+        for e in entries:
+            if e.status not in ("pending", "failed"):
+                continue
+            if force:
+                todo.append(e)
+                continue
+            allowed, why = self.sync_policy.allow(ok_by_domain.get(e.domain, 0), e.attempts)
+            if allowed:
+                todo.append(e)
+                continue
+            quota[e.domain] = why
+            if why == "daily_limit":
+                # 今天已经成功够次数了：标 skipped，不再占用尝试次数
+                self.ledger.skip(e.domain, e.date, e.target, reason=why,
+                                 machine=e.machine)
         todo.sort(key=lambda e: (e.status != "pending", e.date, e.domain))
         todo = todo[:max(1, limit)]
         if not todo:
             return {"ok": True, "synced": 0, "failed": 0, "pending": 0,
-                    "skipped": "nothing to sync"}
+                    "skipped": ("daily_limit" if quota else "nothing to sync"),
+                    "quota": quota, "today_ok": ok_by_domain}
         has_target = bool(self.client) or any(
             t.enabled and t.url for t in self.sync_targets if t.name != "main")
         if not has_target:
@@ -531,13 +556,20 @@ class AsyncDashboard:
 
     def sync_worker(self, interval: float = 60.0, once: bool = False,
                     date: str = "") -> Dict[str, Any]:
-        """常驻补同步：一轮一轮扫 pending/failed，直到都 synced。"""
+        """常驻补同步：一轮一轮扫 pending/failed，直到都 synced。
+
+        失败不放弃：当天还没成功过的任务会按退避尽快重试（可能正忙、可能超时），
+        成功次数用满 ``sync_policy.daily_limit`` 之后才停手。
+        """
         while True:
             got = self.sync_pending(date=date, force=False)
             if once:
                 return got
+            # 还有失败的就按退避快重试；全推成功了就按 interval 慢轮询
+            failed = int(got.get("failed") or 0)
+            wait = self.sync_policy.delay(failed) if failed else float(interval)
             try:
-                time.sleep(max(1.0, float(interval)))
+                time.sleep(max(1.0, min(float(interval), wait)))
             except KeyboardInterrupt:
                 return got
 
@@ -597,7 +629,7 @@ class AsyncDashboard:
 
     def api(self):
         from .api import DashboardAPI
-        return DashboardAPI(self, token=self.token)
+        return DashboardAPI(self, token=self.token, password=self.password)
 
     def serve(self, sync_every: float = 0) -> None:
         self.bootstrap()

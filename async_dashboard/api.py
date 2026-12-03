@@ -70,10 +70,12 @@ def _match(path: str) -> tuple:
 
 
 class DashboardAPI:
-    def __init__(self, dashboard, *, token: str = ""):
+    def __init__(self, dashboard, *, token: str = "", password: str = ""):
         self.dash = dashboard
         self.store = dashboard.storage
         self.token = str(token or "")
+        from .gate import PageGate
+        self.gate = PageGate(password)
         self.role = dashboard.role
         self.server_id = dashboard.server_id
         self.started = time.time()
@@ -121,6 +123,20 @@ class DashboardAPI:
         if req.method == "OPTIONS":
             return Response(status=204)
         path = req.path
+        if path == "/login":
+            return await self._login(req)
+        if path.rstrip("/") in ("/api/v1/health", "/api/health"):
+            return await self._health()
+        # 口令门：只挡「看」；本机回环也要登录（脚本可用 token / 客户端密钥绕过）
+        if self.gate.enabled and not self.gate.check(req):
+            tok = req.header("x-dashboard-token") or req.header("x-ingest-token")
+            authed = (bool(tok) and bool(self.token)
+                      and hmac.compare_digest(tok, self.token)) or bool(self._client_of(req))
+            if not authed:
+                if req.method == "GET" and (path in ("/", "/dashboard", "/index.html")
+                                            or path.startswith("/files/")):
+                    return Response.html(self.gate.login_page(), 401)
+                return Response.error("需要口令：先 POST /login 拿 Cookie", 401)
         if path in ("/", "/dashboard", "/index.html"):
             return await self._render(req)
         if path.startswith("/files/"):
@@ -280,6 +296,25 @@ class DashboardAPI:
                                 headers={"Content-Type": ctype,
                                          "Cache-Control": "no-cache"})
         return Response.error("文件不存在", 404)
+
+    async def _login(self, req: Request) -> Response:
+        """口令登录：POST password=<口令> → 种 Cookie，302 回看板。"""
+        if not self.gate.enabled:
+            return Response(status=302, headers={"Location": "/"})
+        if req.method != "POST":
+            return self.gate.login_response()
+        given = ""
+        body = req.body.decode("utf-8", "replace")
+        if "application/x-www-form-urlencoded" in (req.header("content-type") or ""):
+            from urllib.parse import parse_qs
+            given = (parse_qs(body).get("password") or [""])[0]
+        else:
+            payload = req.json()
+            given = str((payload if isinstance(payload, dict) else {}).get("password") or "")
+        if not self.gate.ok_password(given):
+            return self.gate.login_response("口令不对")
+        headers = {"Location": "/", **self.gate.cookie_header()}
+        return Response(status=302, headers=headers)
 
     async def _render(self, req: Request) -> Response:
         scope = self._scope(req)

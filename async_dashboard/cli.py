@@ -28,7 +28,8 @@ from .model import Label, Message, Panel
 from .storage import backend_from_spec
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
-               "title", "sync_timeout", "machine", "client_id", "client_secret")
+               "title", "sync_timeout", "machine", "client_id", "client_secret",
+               "password")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -101,6 +102,8 @@ def main(argv=None) -> int:
         sp.add_argument("--machine", default=None)
         sp.add_argument("--client-id", dest="client_id", default=None)
         sp.add_argument("--client-secret", dest="client_secret", default=None)
+        sp.add_argument("--password", default=None,
+                        help="看板口令（配了就要登录才能看，读接口也要 Cookie）")
 
     sp = sub.add_parser("serve", help="起 API + 看板")
     add_common(sp)
