@@ -110,8 +110,10 @@ def test_purge_removes_expired_only(tmp_path):
     assert ("daily", "") in got["removed_items"]
     assert d.bundles.info("daily") is None
     assert d.bundles.info("report") is not None             # 永久包不受影响
-    tabs = {t["id"] for t in d.state("all")["tabs"]}
-    assert "daily" not in tabs and "report" in tabs
+    tabs = {t["id"]: t for t in d.state("all")["tabs"]}
+    # K1 标签页保留（地产页这类明天还要传新 K2），只撤掉过期的窗口
+    assert "daily" in tabs and tabs["daily"]["panels"] == []
+    assert "report" in tabs and tabs["report"]["panels"]
     assert not d.panel_exists("daily", "bundle__daily")     # 窗口也撤了
 
 
@@ -136,7 +138,9 @@ def test_api_purge_needs_token_and_clears_tab(tmp_path):
                  headers={"x-dashboard-token": "tkn"})
     assert done.status == 200, done.body
     assert json.loads(done.body.decode())["removed"] == 1
-    assert "api_blob" not in {t["id"] for t in d.state("all")["tabs"]}
+    tabs = {t["id"]: t for t in d.state("all")["tabs"]}
+    # 同上：K1 保留，窗口撤掉
+    assert "api_blob" in tabs and tabs["api_blob"]["panels"] == []
 
 
 # ── 3. 同步时把保留期一起带给主站 ───────────────────────────

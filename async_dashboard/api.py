@@ -735,8 +735,13 @@ class DashboardAPI:
     async def _file(self, req: Request) -> Response:
         """只读静态产物：限于子类配置的 files_roots，防止读到仓库里的密钥。"""
         rel = unquote(req.path[len("/files/"):]).lstrip("/")
-        rel = os.path.normpath(rel).lstrip("./")
+        # 先判穿越再 normpath：``normpath("../../x")`` 仍是 ``../../x``，
+        # 但接着 ``lstrip("./")`` 会把它剥成 ``x``，等于把越界请求悄悄降级成
+        # 根内同名文件。所以顺序必须是「先拒，再规范化，再拒一次」。
         if not rel or rel.startswith("..") or os.path.isabs(rel):
+            return Response.error("路径不合法", 400)
+        rel = os.path.normpath(rel)
+        if not rel or rel in (".", "..") or rel.startswith("..") or os.path.isabs(rel):
             return Response.error("路径不合法", 400)
         allow = {".html", ".htm", ".png", ".jpg", ".jpeg", ".webp", ".svg",
                  ".json", ".csv", ".pdf", ".md", ".txt"}

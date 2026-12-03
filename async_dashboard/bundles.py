@@ -49,7 +49,7 @@ MAX_IMAGE_RETENTION_DAYS = 7         # 上限：最多留一周
 PURGE_INTERVAL = 3600                # 自动清理扫描间隔（秒）
 EXTRACT_META = ".extract-meta.json"  # 解包落盘标记：记 sha，判断磁盘是否还是这一版
 DEFAULT_BLOB_RETENTION_DAYS = 1      # 一次性 Blob（每天重传）建议保留 1 天
-MAX_BUNDLE_RETENTION_DAYS = 30       # 网页包保留天数上限
+MAX_BUNDLE_RETENTION_DAYS = 7        # 网页包保留天数上限：一次性 Blob 最多留一周
 
 
 class BundleError(ValueError):
