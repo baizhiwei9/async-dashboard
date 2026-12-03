@@ -188,3 +188,90 @@ def test_single_day_still_shows_datebar():
     html = render_dashboard(_state(tabs))
     assert 'class="datesel"' in html and 'data-date="%s"' % iso in html
     assert "保留最近" in html
+
+
+# ── 远端机器窗口不能被本机任务清单误删；待产出占位不挡历史 ──
+
+def test_foreign_machine_panels_survive_owner_task_filter():
+    """p_stock 的 meta.tasks 是本机声明，不能把 DockerMate 推来的窗口滤掉。"""
+    tabs = [{
+        "id": "p_stock", "title": "股票", "machine": "coze", "server_id": "coze",
+        "meta": {"tasks": ["longxia"]},
+        "panels": [
+            _htmlzip("longxia__report", "龙虾", "2026-12-03 16:33"),
+            {"id": "tda_spd__report", "title": "TDA", "kind": "htmlzip",
+             "source": "/files/bundles/p_stock/tda/index.html",
+             "machine": "domate", "meta": {"data_time": "2026-12-03 09:00"}},
+        ],
+    }]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-tda_spd__report"' in html
+    assert "src: domate" in html
+    assert "domate" in html
+
+
+def test_retired_private_kept_for_foreign_split_group():
+    """p_stock 里混进的远端窗口不能证明远端已升级，远端 p_private 要留着。"""
+    tabs = [
+        {"id": "p_stock", "title": "股票", "machine": "coze", "server_id": "coze",
+         "meta": {"tasks": ["longxia"]},
+         "panels": [_htmlzip("longxia__report", "龙虾", "2026-12-03 16:33"),
+                    {"id": "tda_spd__report", "title": "TDA", "kind": "htmlzip",
+                     "source": "/files/bundles/p_stock/tda/index.html",
+                     "machine": "domate", "meta": {"data_time": "2026-12-03 09:00"}}]},
+        {"id": "p_private", "title": "私有任务", "machine": "domate",
+         "server_id": "", "panels": [
+             {"id": "ot_unified__report", "title": "期权", "kind": "htmlzip",
+              "source": "/files/bundles/p_private/ot/index.html",
+              "machine": "domate", "meta": {"data_time": "2026-12-03 09:30"}}]},
+    ]
+    html = render_dashboard(_state(tabs))
+    assert 'data-tab="p_private"' in html
+    assert 'id="panel-ot_unified__report"' in html
+
+
+def test_pending_placeholder_hidden_when_real_report_exists():
+    """按日模板占位不能在日期下拉框里造出「今天」空页、挡住昨天报告。"""
+    from async_dashboard.render import _cst_today
+    today = _cst_today()
+    y = _day(today, -1)
+    t = _day(today, 0)
+    iso_y = "%s-%s-%s" % (y[:4], y[4:6], y[6:])
+    tabs = [{"id": "p_realestate", "title": "地产", "machine": "coze",
+             "server_id": "coze", "panels": [
+                 _htmlzip("house_page__report__%s" % y, "京沪二手房",
+                          iso_y + " 16:03"),
+                 {"id": "house_page__report__%s" % t, "title": "京沪二手房",
+                  "kind": "template", "server_id": "coze",
+                  "sample": "<div>任务还没图片产出（模板样例）</div>",
+                  "data": {"task": "house_page"},
+                  "meta": {"task": "house_page", "artifact": "pending"}},
+             ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-house_page__report__%s"' % t not in html
+    assert 'id="panel-house_page__report__%s"' % y in html
+    assert 'data-date="%s"' % iso_y in html
+    assert "模板样例" not in html
+
+
+def test_data_time_fallback_marks_ingest_time():
+    """老客户端没带数据时间：显示入库时间，并把 UTC 换算成东八区。"""
+    tab = {"id": "m", "title": "远程", "machine": "domate", "server_id": "",
+           "panels": [{"id": "x1", "title": "旧窗口", "kind": "image",
+                       "source": "/a.png", "updated_at": "2026-12-03T18:09:11+0000",
+                       "meta": {}}]}
+    html = render_dashboard(_state([tab]))
+    assert "入库时间 2026-12-04 02:09" in html
+
+
+def test_tab_note_shows_latest_data_time():
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "machine": "coze",
+             "server_id": "coze", "panels": [
+                 _htmlzip("a__report__%s" % d, "A", iso + " 16:03"),
+                 _htmlzip("b__report__%s" % d, "B", iso + " 18:47"),
+             ]}]
+    html = render_dashboard(_state(tabs))
+    assert "最新数据时间 %s 18:47" % iso in html
