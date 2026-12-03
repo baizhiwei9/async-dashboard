@@ -272,10 +272,14 @@ python -m async_dashboard keys revoke --client-id c_xxx
 
 client 只能写/同步自己 `machine` 的数据，跨机器写直接 403。
 
-## 机器名（只管理，不渲染）
+## 机器名（分组展示，可查询）
 
-tab / panel / 事实行都带 `machine`，写入时由框架自动填（`ASYNC_DASHBOARD_MACHINE`
-或主机名）。**页面 HTML 不输出机器名**，但可以查：
+tab / panel / 事实行都带 `machine`，写入时由框架自动填（`ASYNC_DASHBOARD_MACHINE`、
+客户端密钥绑定的机器名，或 `X-Dashboard-Server`）
+
+看板把 **本机标签放最前**，其它机器的标签单独分组（顶部一排机器切换）。
+机器名只在分组标签里显示给人看；DOM 里用不透明的分组号（`data-machine="m0"`），
+不把主机名写进属性。也可以直接查：
 
 ```bash
 python -m async_dashboard machines            # 有多少台、每台多少 tab/panel/同步状态
@@ -284,6 +288,16 @@ GET /api/v1/machines/<name>
 GET /api/v1/tabs?machine=nas
 POST /api/v1/sync/retry?machine=nas
 ```
+
+### 多级看板：机器 → K1 标签 → K2 窗口
+
+- **第一级（机器）**：只有多台机器都有内容时才出现切换条，本机默认选中；
+- **第二级（K1）**：每台机器一条标签栏（`tab`）；
+- **第三级（K2）**：同一个标签下若有 **≥2 个独立窗口**（网页包 / iframe / 图片 /
+  嵌入），自动摊成二级子标签，点一下切一个子项目；内联内容（html/markdown/图例 /
+  模板）仍按原来的纵向堆叠显示。
+
+例：股票（本机）→ 沪深300 波动率曲面 / 沪深300 持仓分布，各是一个 K2 子标签。
 
 ## 配置：仓外一份 secrets.json（与飞书同文件）
 
@@ -353,7 +367,21 @@ value 不一定是压缩包，三种形态都收（自动识别，不用调用�
 | GET | `/api/v1/bundles/<tab>` | 单个元信息 |
 | GET | `/api/v1/bundles/<tab>/download` | 下载原始 value |
 | GET | `/files/bundles/<tab>/<path>` | 解包后的静态文件（页面 iframe 用） |
+| GET | `/assets/private/<tab>/<path>` | 老页面引图路径兼容（见下） |
 | DELETE | `/api/v1/bundles/<tab>` | 删掉 |
+
+**内容落库、可从库恢复**：解包后的 zip 本体以 `zip_b64` 存进存储（SQLite/快照），
+磁盘上另写 `.extract-meta.json` 记 sha。容器重启、临时盘被清后，`/files/bundles/...`
+第一次访问会按库里的这一份自动重新解包，tab 页不会变成 404。
+
+**老页面引图路径**：业务页常写 `assets/private/<task_key>/<文件名>`（如
+`house_watch_chart/house_watch_latest-2.png`）。两种写法都兼容：
+
+- 根-相对 `/assets/private/<task_key>/<文件>` → 在该 task 的包（含各 K2 子目录）里找；
+- 相对 `assets/private/<task_key>/<文件>` → 浏览器拼成 `/files/bundles/<当前tab>/...`，
+  在当前包里找不到时回落到那个 task 的目录里找。
+
+所以老页面搬过来不用改图片路径。
 
 上传后自动注册一个 `htmlzip` 面板，`source=/files/bundles/<tab>/<entry>`，页面直接 iframe 打开：
 
@@ -546,6 +574,11 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 `sync`、`sync-worker` 或 `serve --sync-every N` 时会把本机图片先推到主 Server
 （同一 sha256 不重复推），然后才推 panel —— 主站收到 `source=/files/bundles/...`
 时文件已经在，不会裂图。Python 客户端直接用 `DashboardClient.push_images_sync()`。
+
+**网页包同理**：`sync_bundles_once()` 每轮把本机登记的 bundle（含各 K2）按
+`tab?panel=<K2>` 推到主 Server，推成功后在库里记 `synced_sha`，内容没变就不重推。
+没有这一步，distributed 节点虽然同步了 panel，主站却拿不到 zip，非本机的 tab 页
+打开就是「文件不存在」；有了它，主站按机器分组也能把别家的网页包正常显示。
 
 > 走 HTTP 时受服务端 `MAX_BODY`（默认 8MB）限制：单张图片走原始字节最省；多张
 > 走 JSON base64 时注意总大小。
