@@ -92,3 +92,55 @@ def test_displayable_state_keeps_working_bundle():
     d.put_bundle("rep", "<html><body><h1>日报</h1></body></html>".encode("utf-8"))
     state = d.displayable_state(d.state("all"))
     assert any(t["id"] == "rep" for t in state["tabs"])
+
+
+# ── 4. 拿到新数据后，过期的自检报错不再显示 ───────────────────
+def _center_panel(pid, title, stamp, *, content="", role=None):
+    meta = {"artifact": "center"}
+    if role:
+        meta["role"] = role
+    return {"id": pid, "label_id": "center", "title": title, "kind": "html",
+            "content": content, "order": 1, "server_id": "main",
+            "machine": "main", "updated_at": stamp, "meta": meta}
+
+
+def _center_tab(panels):
+    return {"id": "center", "title": "中心 · 接入机器", "order": 1,
+            "server_id": "main", "machine": "main", "panels": panels}
+
+
+def test_render_hides_stale_error_after_healthy_panel():
+    html = render_dashboard(_state([_center_tab([
+        _center_panel("center__err", "中心不可达",
+                      "2026-12-04T06:37:49+0800"),
+        _center_panel("center__stats", "机器清单",
+                      "2026-12-04T08:11:33+0800",
+                      content="MACHINE_LIST_MARK")])]))
+    assert "MACHINE_LIST_MARK" in html
+    assert "中心不可达" not in html
+
+
+def test_render_keeps_error_when_it_is_newer():
+    html = render_dashboard(_state([_center_tab([
+        _center_panel("center__err", "中心不可达",
+                      "2026-12-04T08:11:33+0800",
+                      content="CENTER_DOWN_MARK"),
+        _center_panel("center__stats", "机器清单",
+                      "2026-12-04T06:37:49+0800")])]))
+    assert "CENTER_DOWN_MARK" in html
+
+
+def test_render_keeps_error_when_no_healthy_panel():
+    html = render_dashboard(_state([_center_tab([
+        _center_panel("center__err", "中心不可达",
+                      "2026-12-04T06:37:49+0800",
+                      content="CENTER_DOWN_MARK")])]))
+    assert "CENTER_DOWN_MARK" in html
+
+
+def test_render_hides_error_marked_by_role():
+    err = _center_panel("probe", "读取失败", "2026-12-04T06:37:49+0800",
+                        content="PROBE_FAILED_MARK", role="error")
+    ok = _center_panel("probe__ok", "读取正常", "2026-12-04T08:11:33+0800")
+    html = render_dashboard(_state([_center_tab([err, ok])]))
+    assert "PROBE_FAILED_MARK" not in html
