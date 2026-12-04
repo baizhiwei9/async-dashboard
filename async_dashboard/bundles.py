@@ -725,13 +725,19 @@ class BundleStore:
             self.storage.put(NS_IMAGE, key, doc)
 
     def delete_image(self, tab: str, name: str) -> bool:
+        """删一张图；``tab`` 与 ``name`` 都来自 URL，两个都要校验。
+
+        只校验文件名不校验 tab 的话，``DELETE /api/v1/images/..`` 会去删 root
+        上一级的同名文件（issue #41 / #23）。
+        """
         tab = str(tab or "")
         try:
             rel = _safe_rel(name)
+            base = self._dir(tab)          # tab 也过 TAB_RE，越界抛 BundleError
         except BundleError:
             return False
         try:
-            os.remove(os.path.join(self.root, tab, rel))
+            os.remove(os.path.join(base, rel))
         except OSError:
             pass
         return self.storage.delete(NS_IMAGE, "%s/%s" % (tab, rel))
@@ -896,16 +902,23 @@ class BundleStore:
         return full, ""
 
     def delete(self, tab: str, key2: str = "") -> bool:
-        """删一个 K2 窗口；不给 K2 就是删整个 tab（含它下面的所有窗口目录）。"""
+        """删一个 K2 窗口；不给 K2 就是删整个 tab（含它下面的所有窗口目录）。
+
+        **两条分支都必须先过 ``_dir()`` 校验**：``tab`` 是 URL 里来的，不校验
+        就能用 ``DELETE /api/v1/bundles/..`` 把 root 的上一级整棵删掉
+        （issue #41 / #23 实测）。``_dir()`` 用 ``TAB_RE`` 挡住空名、``..``、
+        绝对路径，越界直接抛 BundleError → 这里返回 False，不动磁盘。
+        """
         tab = str(tab or "")
         key2 = str(key2 or "").strip()
+        try:
+            target = self._dir(tab, key2)
+        except BundleError:
+            return False
         if key2:
-            try:
-                shutil.rmtree(self._dir(tab, key2), ignore_errors=True)
-            except BundleError:
-                return False
+            shutil.rmtree(target, ignore_errors=True)
             return bool(self.storage.delete(NS_BUNDLE, self._doc_key(tab, key2)))
-        shutil.rmtree(os.path.join(self.root, tab), ignore_errors=True)
+        shutil.rmtree(target, ignore_errors=True)
         for doc in self.storage.list(NS_IMAGE, "%s/" % tab):
             self.storage.delete(NS_IMAGE, "%s/%s" % (tab, doc.get("name") or ""))
         for doc in self.storage.list(NS_BUNDLE, "%s/" % tab):

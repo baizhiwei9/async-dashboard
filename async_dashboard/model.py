@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -40,10 +41,17 @@ def now_iso() -> str:
 
 
 def slug(value: Any, *, fallback: str = "item", maxlen: int = 64) -> str:
-    """把任意字符串规范化成稳定 id；纯中文会被压成空，回落到 fallback。"""
-    s = _SLUG_RE.sub("_", str(value or "").strip()).strip("_.-")
+    """把任意字符串规范化成稳定 id；纯中文会被压成空，回落到 fallback。
+
+    回落**不能**用内置 ``hash()``：它按进程随机化（PYTHONHASHSEED），同一台
+    机器重启后同一个中文标题会换 id，接着就是重复标签、重复窗口（issue #41
+    / #29）。这里用 sha1 取固定 8 位，跨进程、跨机器都稳定。
+    """
+    raw = str(value or "")
+    s = _SLUG_RE.sub("_", raw.strip()).strip("_.-")
     if not s or not re.search(r"[a-zA-Z0-9]", s):
-        s = "%s_%s" % (fallback, str(abs(hash(str(value))) % 10 ** 8))
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+        s = "%s_%s" % (fallback, digest)
     return s[:maxlen]
 
 

@@ -21,7 +21,9 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Union
 from urllib.parse import parse_qs, urlsplit
 
 MAX_HEAD = 64 * 1024
-MAX_BODY = 8 * 1024 * 1024
+# 与 bundles.MAX_ZIP / MAX_IMAGE / webpage.MAX_PACK_FILE（16MB）对齐：8MB 时
+# 16MB 的网页包从 HTTP 层就被 413，接口层再放宽也没用（issue #41 / #34）。
+MAX_BODY = 16 * 1024 * 1024
 
 
 @dataclass
@@ -49,6 +51,34 @@ class Request:
     def loopback(self) -> bool:
         host = (self.remote or "").split(":")[0]
         return host in ("127.0.0.1", "::1", "localhost")
+
+    @property
+    def proxied(self) -> bool:
+        """这一跳是不是反代转进来的。
+
+        反代（nginx/caddy/traefik，或 Cloudflare/coze 网关）把请求转给本机，
+        对端地址永远是 127.0.0.1，但它带来 ``X-Forwarded-For`` / ``X-Real-IP``
+        / ``Forwarded`` 之一。只按 ``remote`` 判「本机」时，任何人只要访问反代
+        就等于本机，``_admin_ok`` 在没配 token 时直接放行（issue #41 / #24）。
+        """
+        for name in ("x-forwarded-for", "x-real-ip", "forwarded",
+                     "x-forwarded-host", "cf-connecting-ip"):
+            if (self.headers.get(name) or "").strip():
+                return True
+        return False
+
+    @property
+    def local_trusted(self) -> bool:
+        """可以当「本机直连」信任：真回环，且不是反代转进来的。
+
+        页内渲染、本机脚本走 127.0.0.1 且不带代理头 → 可信；反代来的
+        必须给 token / 密钥。要显式信任反代后的环回，设
+        ``ASYNC_DASHBOARD_TRUST_PROXY=1``（由调用方判断反代已做鉴权）。
+        """
+        import os
+        if (os.environ.get("ASYNC_DASHBOARD_TRUST_PROXY") or "").strip() in ("1", "true", "yes"):
+            return self.loopback
+        return self.loopback and not self.proxied
 
 
 @dataclass

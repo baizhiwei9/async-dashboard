@@ -102,7 +102,9 @@ class DashboardAPI:
 
     def _admin_ok(self, req: Request) -> bool:
         if not self.token:
-            return req.loopback
+            # 没配 token 时只信任「真本机直连」：反代转进来的 loopback 也算远端
+            # （issue #41 / #24）。
+            return req.local_trusted
         got = self._token_given(req)
         return bool(got) and hmac.compare_digest(got, self.token)
 
@@ -153,9 +155,10 @@ class DashboardAPI:
                 or bool(self._machine_of(req)[0]))
 
     def _read_ok(self, req: Request) -> bool:
-        # 本机回环永远可信（页面渲染、本机脚本）；完全没配密钥时自托管内部
+        # 本机直连永远可信（页面渲染、本机脚本）；完全没配密钥时自托管内部
         # 用也保持开放。一旦配了 admin token 或机器密钥，远程拉数据就必须带。
-        if req.loopback:
+        # 反代转进来的 127.0.0.1 不算本机（issue #41 / #24）。
+        if req.local_trusted:
             return True
         if not self.token and not self.machine_tokens:
             return True
@@ -165,7 +168,7 @@ class DashboardAPI:
     def _writer_name(self, req: Request) -> str:
         """谁在写：客户端密钥 > 机器密钥 > X-Dashboard-Server > 本机/远端 IP。
 
-        本机回环且没带机器头时用 dashboard 自己的机器名，否则本机上传的
+        本机直连且没带机器头时用 dashboard 自己的机器名，否则本机上传的
         tab 会分到一个 "127.0.0.1" 组，和「本机」对不上。
         """
         client = self._client_of(req)
@@ -177,7 +180,7 @@ class DashboardAPI:
         given = str(req.header("x-dashboard-server") or "")
         if given:
             return given
-        if req.loopback:
+        if req.local_trusted:
             return str(self.dash.machine or self.dash.server_id)
         return str(req.remote or "")
 
@@ -1019,16 +1022,21 @@ class DashboardAPI:
                   if isinstance(payload.get("server"), dict)
                   else payload.get("server"))
         server = server or req.header("x-dashboard-server") or "distributed"
+        # 身份以「认证结果」为准，不以 payload 里自称的 server_id 为准：
+        # 节点 server_id 常常和密钥表里的机器名不一致（如 server_id=nas01、
+        # 密钥名叫 NAS），严格比对会把同步永久 403 卡死（issue #41 / #25）。
+        # 只有在「冒用另一台**已知**机器」时才拒，这样既不打结也不放冒充。
+        known = set(self.machine_tokens or {})
         client = self._client_of(req)
         if client:
             machine = str(client.get("machine") or client.get("id"))
-            if server and server != machine:
+            if server and server != machine and server in known:
                 return Response.error("client 只能同步自己的机器：%s" % machine, 403)
             server = machine
         else:
             bound = self._machine_of(req)[0]
             if bound:
-                if server and server != bound:
+                if server and server != bound and server in known:
                     return Response.error("这把密钥只能同步自己的机器：%s" % bound, 403)
                 server = bound
         got = await asyncio.to_thread(self.dash.ingest_sync, payload, server)
