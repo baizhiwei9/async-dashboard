@@ -189,3 +189,65 @@ def test_expired_image_purge_removes_panel_and_writes_tombstone():
     tombs = [t for t in d.storage.list(d.NS_TOMB)
              if t.get("kind") == "image" and t.get("key") == "stock/a.png"]
     assert tombs and tombs[0]["origin"] == "A"
+
+
+# ── 升级路径：老的无 origin 外机文档（issue #48）────────────────
+def _legacy_panel(main, origin="A"):
+    main.storage.put(main.NS_PANEL, "stock/hs300",
+                     {"id": "hs300", "label_id": "stock", "title": "老窗口",
+                      "kind": "html", "content": "old", "machine": origin,
+                      "server_id": origin, "updated_at": "2026-12-01T00:00:00+0800"})
+
+
+def test_legacy_unscoped_doc_migrates_without_duplicate():
+    main = _dash()
+    _legacy_panel(main)
+    main.ingest_sync(_payload("A", value=2), "A")
+    panels = [p for p in main.storage.list(main.NS_PANEL)
+              if p.get("id") == "hs300"]
+    assert len(panels) == 1
+    assert panels[0]["content"] == "A"          # _payload 的 content=machine
+    assert main.storage.get(main.NS_PANEL, "stock/hs300") is None
+    assert main.storage.get(main.NS_PANEL, "A/stock/hs300")
+
+
+def test_legacy_unscoped_doc_deleted_by_tombstone():
+    main = _dash()
+    _legacy_panel(main)
+    main.ingest_sync({
+        "server": {"id": "A", "machine": "A"},
+        "tombstones": [{"kind": "panel", "key": "stock/hs300",
+                        "origin": "A", "seq": 9}]}, "A")
+    assert main.storage.get(main.NS_PANEL, "stock/hs300") is None
+    assert main.panels_of("stock", origin="A") == []
+
+
+def test_local_delete_removes_legacy_foreign_doc():
+    main = _dash()
+    _legacy_panel(main)
+    old = main.storage.get(main.NS_PANEL, "stock/hs300")
+    assert main._delete_with_tombstone(main.NS_PANEL, old, "panel",
+                                       "stock/hs300") is True
+    assert main.storage.get(main.NS_PANEL, "stock/hs300") is None
+
+
+# ── origin 不能由 rows 自称（issue #49）──────────────────────────
+def test_push_origin_is_forced_to_authenticated_machine():
+    main = _dash(machine_tokens={"A": "tokA", "B": "tokB"})
+    payload = _payload("B")
+    payload["panels"][0]["origin"] = "B"
+    main.ingest_sync(payload, "A")
+    assert main.panels_of("stock", origin="B") == []
+    assert [p["id"] for p in main.panels_of("stock", origin="A")] == ["hs300"]
+
+
+def test_push_tombstone_cannot_delete_other_origin():
+    main = _dash()
+    main.ingest_sync(_payload("B"), "B")
+    # A 的 push 带 origin=B 的墓碑：必须被改写成 A，不能删 B
+    main.ingest_sync({
+        "server": {"id": "A", "machine": "A"},
+        "tombstones": [{"kind": "panel", "key": "stock/hs300",
+                        "origin": "B", "seq": 99}]}, "A")
+    assert [p["id"] for p in main.panels_of("stock", origin="B")] == ["hs300"]
+    assert main.panels_of("stock", origin="A") == []

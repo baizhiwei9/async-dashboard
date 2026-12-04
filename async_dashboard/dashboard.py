@@ -291,7 +291,16 @@ class AsyncDashboard:
         if not doc:
             return False
         origin = self.origin_of(doc, self.machine)
-        ok = bool(self.storage.delete(ns, self._scoped_key(base, origin)))
+        # 同时尝试 scoped key 和老的无前缀 key：升级前写入的外机文档没有 origin
+        # 前缀，只删 scoped key 会留下幽灵（issue #48）。
+        keys = [self._scoped_key(base, origin)]
+        if base not in keys:
+            keys.append(base)
+        ok = False
+        for key in keys:
+            got = self.storage.get(ns, key)
+            if got and self.origin_of(got) == origin:
+                ok = bool(self.storage.delete(ns, key)) or ok
         self._tombstone(kind, base, origin, **extra)
         return ok
 
@@ -1516,6 +1525,15 @@ class AsyncDashboard:
         if tomb and int(tomb.get("seq") or 0) >= seq:
             return False
         existing = self.storage.get(ns, self._scoped_key(base, origin))
+        legacy = None
+        if origin != self.machine:
+            # 升级前的外机文档是无前缀 key（没有 origin/seq/key）。不清理就会
+            # 和新 scoped 文档并存：页面出现两份、墓碑也只删得掉新的（issue #48）。
+            cand = self.storage.get(ns, base)
+            if cand and self.origin_of(cand) == origin:
+                legacy = cand
+                if not existing:
+                    existing = cand
         if not existing:
             existing = self._find_doc(ns, lambda d: self.origin_of(d) == origin
                                       and str(d.get("key") or "") == str(base))
@@ -1525,6 +1543,8 @@ class AsyncDashboard:
         out["origin"] = origin
         out["seq"] = seq
         out["key"] = str(base)
+        if legacy is not None and int(legacy.get("seq") or 0) <= seq:
+            self.storage.delete(ns, base)
         self.storage.put(ns, self._scoped_key(base, origin), out)
         return True
 
@@ -1546,21 +1566,28 @@ class AsyncDashboard:
         self.storage.put(self.NS_TOMB, "%s/%s/%s" % (origin, kind, base),
                          dict(raw, kind=kind, key=base, origin=origin, seq=seq))
         ns = self._KIND_NS[kind]
-        doc = self.storage.get(ns, self._scoped_key(base, origin))
-        if not doc:
-            doc = self._find_doc(ns, lambda d: self.origin_of(d) == origin
-                                 and str(d.get("key") or "") == base)
-        if doc and int(doc.get("seq") or 0) <= seq:
-            return bool(self.storage.delete(ns, self._scoped_key(base, origin)))
-        return False
+        # 老的无前缀 key 也要能删：升级前的外机文档没 origin 前缀（issue #48）。
+        keys = [self._scoped_key(base, origin)]
+        if base not in keys:
+            keys.append(base)
+        deleted = False
+        for key in keys:
+            doc = self.storage.get(ns, key)
+            if (doc and self.origin_of(doc) == origin
+                    and int(doc.get("seq") or 0) <= seq):
+                deleted = bool(self.storage.delete(ns, key)) or deleted
+        return deleted
 
     def ingest_sync(self, payload: Dict[str, Any], server: str,
                     pulled: bool = False) -> Dict[str, Any]:
         """接收一包同步数据（push 或 pull 共用）：按 origin + seq 合并，应用墓碑。"""
         payload = dict(payload or {})
         server = as_id(server, fallback="distributed")
+        # 认证身份是唯一可信的归属：push 时 rows 里的 origin/machine 一律覆盖，
+        # 避免 A 的密钥写 origin=B（issue #49）；pull 时 server 就是被拉的 origin。
+        auth = str(server)
         srv = payload.get("server") if isinstance(payload.get("server"), dict) else {}
-        machine = str(srv.get("machine") or "") or server
+        machine = str(srv.get("machine") or "") or auth
         counts = {"labels": 0, "panels": 0, "facts": 0, "messages": 0,
                   "tombstones": 0, "stale": 0}
         groups: Dict[tuple, int] = {}
@@ -1570,9 +1597,9 @@ class AsyncDashboard:
             if not isinstance(raw, dict):
                 continue
             lab = Label(**{k: raw[k] for k in raw if k in Label.__dataclass_fields__})
-            lab.server_id = lab.server_id or server
-            lab.machine = lab.machine or machine
-            origin = str(raw.get("origin") or lab.machine)
+            lab.server_id = auth
+            lab.machine = lab.machine or auth
+            origin = auth
             if self._merge_doc("label", lab.id, lab.to_row(), origin,
                                raw.get("seq")):
                 counts["labels"] += 1
@@ -1582,17 +1609,17 @@ class AsyncDashboard:
             if not isinstance(raw, dict):
                 continue
             p = Panel(**{k: raw[k] for k in raw if k in Panel.__dataclass_fields__})
-            p.server_id = p.server_id or server
-            p.machine = p.machine or machine
-            origin = str(raw.get("origin") or p.machine)
+            p.server_id = auth
+            p.machine = p.machine or auth
+            origin = auth
             base = "%s/%s" % (p.label_id, p.id)
             ok = self._merge_doc("panel", base, p.to_row(), origin, raw.get("seq"))
             counts["panels" if ok else "stale"] += 1
         for raw in payload.get("messages") or []:
             msg = Message.from_dict(raw)
             if msg.tab_id:
-                msg.server_id = msg.server_id or server
-                msg.machine = msg.machine or machine
+                msg.server_id = auth
+                msg.machine = auth
                 self.write_message(msg)
                 counts["messages"] += 1
         for raw in payload.get("facts") or []:
@@ -1601,9 +1628,9 @@ class AsyncDashboard:
             f = Fact(**{k: raw[k] for k in raw if k in Fact.__dataclass_fields__}).clean()
             if f is None:
                 continue
-            f.server_id = f.server_id or server
-            f.machine = f.machine or machine
-            origin = str(raw.get("origin") or f.machine)
+            f.server_id = auth
+            f.machine = f.machine or auth
+            origin = auth
             base = "/".join((f.date, f.domain, f.entity, f.metric))
             ok = self._merge_doc("fact", base, f.to_row(), origin, raw.get("seq"))
             counts["facts" if ok else "stale"] += 1
@@ -1612,7 +1639,9 @@ class AsyncDashboard:
         for raw in payload.get("images") or []:
             if isinstance(raw, dict) and raw.get("tab") and raw.get("name"):
                 base = "%s/%s" % (raw.get("tab"), raw.get("name"))
-                origin = str(raw.get("origin") or machine)
+                origin = auth
+                raw = dict(raw, origin=auth)
+                raw.setdefault("machine", auth)
                 if self._merge_doc("image", base, raw, origin, raw.get("seq")):
                     counts["images"] = counts.get("images", 0) + 1
         for raw in payload.get("bundles") or []:
@@ -1620,10 +1649,14 @@ class AsyncDashboard:
                 base = str(raw.get("key") or "").strip("/") or (
                     "%s/%s" % (raw.get("tab"), raw.get("key2"))
                     if raw.get("key2") else str(raw.get("tab")))
-                origin = str(raw.get("origin") or machine)
+                origin = auth
+                raw = dict(raw, origin=auth)
+                raw.setdefault("machine", auth)
                 if self._merge_doc("bundle", base, raw, origin, raw.get("seq")):
                     counts["bundles"] = counts.get("bundles", 0) + 1
         for raw in payload.get("tombstones") or []:
+            if isinstance(raw, dict):
+                raw = dict(raw, origin=auth)
             if self._apply_tombstone(raw):
                 counts["tombstones"] += 1
         if not pulled:
