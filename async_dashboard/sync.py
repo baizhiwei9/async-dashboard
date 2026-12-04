@@ -65,14 +65,22 @@ class SyncPolicy:
     backoff: tuple = (0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0)
 
     def allow(self, success_today: int, attempts_today: int):
-        """返回 (能不能推, 原因)。原因取值：empty / filled / daily_limit / attempts_cap。"""
-        limit = max(1, int(self.daily_limit or 2))
-        if int(success_today or 0) >= limit:
-            return False, "daily_limit"
-        cap = self.empty_attempts if not success_today else self.filled_attempts
+        """返回 (能不能推, 原因)。原因取值：empty / filled / unlimited / daily_limit / attempts_cap。
+
+        ``daily_limit <= 0`` 表示**不限成功次数**（只保留尝试上限兜底）：
+        每天两次的硬配额会让第三次之后的数据永久停在 pending，主站看到的是
+        白天的旧快照（issue #41 / #27）。需要严格配额时显式给正数即可。
+        """
+        ok_today = int(success_today or 0)
+        cap = self.empty_attempts if not ok_today else self.filled_attempts
         if int(attempts_today or 0) >= max(1, int(cap)):
             return False, "attempts_cap"
-        return True, ("empty" if not success_today else "filled")
+        limit = int(self.daily_limit or 0)
+        if limit <= 0:
+            return True, ("empty" if not ok_today else "unlimited")
+        if ok_today >= max(1, limit):
+            return False, "daily_limit"
+        return True, ("empty" if not ok_today else "filled")
 
     def delay(self, attempts: int) -> float:
         b = list(self.backoff or (1.0,))

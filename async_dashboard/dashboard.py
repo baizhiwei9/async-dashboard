@@ -109,6 +109,15 @@ class AsyncDashboard:
         self.password = str(password or os.environ.get("ASYNC_DASHBOARD_PASSWORD") or "")
         self.sync_policy = sync_policy if isinstance(sync_policy, SyncPolicy) else (
             SyncPolicy(**(sync_policy or {})) if isinstance(sync_policy, dict) else SyncPolicy())
+        # 每天成功几次的配额可调：默认 2；设 0 或负数表示不限（只留尝试上限）。
+        # 定时任务一天推好几次时，硬配额会让第三次之后的数据永远停在 pending
+        # （issue #41 / #27）。
+        _limit = (os.environ.get("ASYNC_DASHBOARD_SYNC_DAILY_LIMIT") or "").strip()
+        if _limit:
+            try:
+                self.sync_policy.daily_limit = int(_limit)
+            except ValueError:
+                pass
         self.files_roots = [os.path.abspath(os.path.expanduser(p))
                             for p in (files_roots or [])]
         targets = sync_targets or []
@@ -875,7 +884,7 @@ class AsyncDashboard:
                 continue
             if machine and str(doc.get("machine") or doc.get("server_id") or "") != machine:
                 continue
-            if since and str(doc.get("updated_at") or "") < since:
+            if since and _ts_of(doc.get("updated_at")) < _ts_of(since):
                 continue
             rows.append(doc)
         rows.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("metric") or "")))
@@ -1380,3 +1389,35 @@ class AsyncDashboard:
             asyncio.create_task(self._bundle_purge_loop())
         srv = AsyncHTTPServer(self.host, self.port, self.api().handle)
         await srv.serve_forever()
+
+
+def _ts_of(value: Any) -> float:
+    """把时间戳统一成 epoch 秒，用于 ``since`` 比较。
+
+    以前直接拿字符串比：``2026-12-03T18:00:00+0800`` 和
+    ``2026-12-03T11:00:00+0000`` 是同一时刻，字符串比却判成「前 > 后」，
+    跨时区的增量拉取会漏数据（issue #41 / #31）。认 ISO（带/不带时区）、
+    ``YYYY-MM-DD HH:MM[:SS]``、纯数字 epoch；认不出来返回 0.0。
+    """
+    s = str(value or "").strip()
+    if not s:
+        return 0.0
+    if s.replace(".", "", 1).isdigit():
+        try:
+            return float(s)
+        except ValueError:
+            return 0.0
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(s[:len(fmt) + 2], fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return 0.0
+    if dt.tzinfo is None:
+        dt = dt.astimezone()          # 无时区按本机时区解释（与 now_iso 一致）
+    return dt.timestamp()
