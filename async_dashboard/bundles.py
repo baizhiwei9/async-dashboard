@@ -633,12 +633,29 @@ class BundleStore:
         return self.info(tab, key2, origin=owner) or {}
 
     # ── 从库恢复解包目录（容器重启/临时盘被清后仍能打开网页） ──
+    def extracted_sha(self, tab: str, key2: str = "", origin: str = "") -> str:
+        """磁盘上解包目录当前是哪一版（``.extract-meta.json`` 里的 sha）。
+
+        没解过或目录不在返回 ``""``。pull 端判断「本体到了没有」要按这个比，
+        不能只看入口文件在不在：新版本换了内容、旧目录还在，只看文件存在会把
+        新版本当成已同步（issue #55）。
+        """
+        try:
+            out = self._dir(tab, key2, origin)
+        except BundleError:
+            return ""
+        return str(self._read_meta(out).get("sha256") or "")
+
     def restore(self, tab: str, key2: str = "", *, force: bool = False,
-                origin: str = "") -> bool:
+                origin: str = "", replace: bool = False) -> bool:
         """按存储里的 zip_b64 把解包目录补回来；返回是否真的重建过。
 
         磁盘上 ``.extract-meta.json`` 的 sha 与库里一致时直接跳过，所以正常请求
         不会反复解包；只有目录丢了（重启/换容器）才恢复一次。
+
+        ``replace`` 默认 False 是恢复语义（只补文件，不动同目录其它产出）；
+        pull 更新同 ``tab/key2`` 的新版本时要传 True：整目录替换，否则旧版本
+        独有的资源文件会留在磁盘上继续可访问（issue #55）。
         """
         key2 = str(key2 or "").strip()
         owner = self._origin(origin)
@@ -666,10 +683,10 @@ class BundleStore:
             if not force and current():
                 return False
             if str(doc.get("kind") or "") == "html":
-                self._write_html_entry(tab, key2, data, entry, replace=False,
+                self._write_html_entry(tab, key2, data, entry, replace=replace,
                                        origin=owner)
             else:
-                self._extract_zip(tab, key2, data, entry, replace=False,
+                self._extract_zip(tab, key2, data, entry, replace=replace,
                                   origin=owner)
         return True
 
@@ -1010,7 +1027,10 @@ class BundleStore:
         doc = dict(doc, sha256=sha, size=len(body),
                    zip_b64=base64.b64encode(body).decode("ascii"))
         self.storage.put(NS_BUNDLE, key, doc)
-        self.restore(tab, key2, force=True, origin=self._origin(origin))
+        # pull 是「整版替换」语义：旧版本独有、新版本没有的文件必须清掉，
+        # 否则更新后旧资源仍可访问（issue #55）。push 的恢复语义不动。
+        self.restore(tab, key2, force=True, origin=self._origin(origin),
+                     replace=True)
         return True
 
     def adopt_image(self, tab: str, name: str, data: bytes, *,

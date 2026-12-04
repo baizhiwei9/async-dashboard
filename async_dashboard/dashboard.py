@@ -82,9 +82,15 @@ class AsyncDashboard:
     NS_BUNDLE = "bundles"
     NS_META = "meta"          # 每 origin 的单调 seq、pull 游标
     NS_TOMB = "tombstones"    # 删除墓碑：{kind,key,origin,seq,deleted_at}
+    NS_PENDING = "pull_pending"   # pull 方向还没取到本体的 blob（issue #55）
 
     #: pull 方向一次最多拉多少条
     PULL_LIMIT = 500
+
+    #: 单个 blob 连续失败上限；到上限标 degraded、不再自动重试（issue #55）
+    BLOB_MAX_ATTEMPTS = 5
+    #: 失败退避（秒）：第 1/2/3/4 次失败后各等多久再试
+    BLOB_BACKOFF = (30, 120, 600, 1800)
 
     def __init__(self, storage=None, *, role: str = "main", server_id: str = "",
                  upstream: str = "", token: str = "", title: str = "Async Dashboard",
@@ -1242,6 +1248,8 @@ class AsyncDashboard:
             "revision": self.storage.revision(),
             "generated_at": now_iso(),
             "tabs": tabs,
+            # 没取到本体的文件：数量、degraded 数、前几条明细（issue #55）
+            "pull_pending": self._pending_view(),
         }
 
     def facts(self, domain: str = "", since: str = "", limit: int = 500,
@@ -1767,7 +1775,19 @@ class AsyncDashboard:
         total = 0
         pages = 0
         blob_fetched = 0
+        blob_failed = 0
+        channel = ""
+        # 跨页共享的 sha → 字节缓存：同一份内容分布在两页时也只请求一次（#55）
+        cache: Dict[str, bytes] = {}
         with self._pull_lock:
+            # 先把上一轮没取到、且已到重试时间的 blob 补一遍（issue #55）。
+            # 不补的话「结构早到、文件后到」会永远缺那几个文件。
+            due = self._due_pending(origin)
+            if due:
+                retried = self._fetch_blobs(origin, due, cache)
+                blob_fetched += int(retried.get("fetched") or 0)
+                blob_failed += len(retried.get("failed") or [])
+                channel = str(retried.get("channel") or channel)
             while pages < max(1, int(max_pages)):
                 got = fetch(origin, since, limit)
                 if not got.get("ok"):
@@ -1785,25 +1805,30 @@ class AsyncDashboard:
                 total += int(got.get("count") or 0)
                 pages += 1
                 cursor = int(got.get("cursor") or since)
-                # 结构到了还得把本体拿下来（issue #53）：只同步元数据的话，对端
-                # 页面一律裂图。本体没取全就不推进游标，下一轮重试同一页。
-                files = self._pull_blobs(origin, got)
-                if not files.get("ok"):
-                    return {"ok": False, "origin": origin, "since": since,
-                            "cursor": since, "pulled": total, "pages": pages,
-                            "blobs": files, "last": got,
-                            "error": files.get("error")
-                            or "文件本体没取全，游标未推进（下一轮重试）"}
+                # 结构到了还得把本体拿下来（issue #53）。拿不到的进 pending 表并
+                # 标 degraded，但**照常推进游标**：一个坏文件不能把整条 pull 方向
+                # 停摆（issue #55 的 head-of-line blocking）。
+                files = self._pull_blobs(origin, got, cache)
                 blob_fetched += int(files.get("fetched") or 0)
+                blob_failed += len(files.get("failed") or [])
+                channel = str(files.get("channel") or channel)
                 since = cursor
                 self.storage.put(self.NS_META, cursor_key,
                                  {"origin": origin, "seq": since,
                                   "updated_at": now_iso()})
                 if not got.get("has_more"):
                     break
-        return {"ok": True, "origin": origin, "cursor": since,
-                "pulled": total, "pages": pages,
-                "blobs": {"fetched": blob_fetched}}
+        pending = self.pending_blobs(origin)
+        out = {"ok": True, "origin": origin, "cursor": since,
+               "pulled": total, "pages": pages,
+               "blobs": {"fetched": blob_fetched, "failed": blob_failed},
+               "degraded": bool(blob_failed or pending),
+               "pending": {"count": len(pending),
+                           "degraded": sum(1 for p in pending
+                                           if p.get("degraded"))}}
+        if channel:
+            out["blob_channel"] = channel
+        return out
 
     def _missing_blobs(self, origin: str,
                        page: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1829,9 +1854,9 @@ class AsyncDashboard:
                 continue
             if doc.get("zip_b64"):         # 本机自己产出的，本来就有本体
                 continue
-            entry = str(doc.get("entry") or "index.html")
-            _full, err = self.bundles.file(tab, entry, key2, origin=origin)
-            if not err:                    # 磁盘上已经解包好了
+            # 按「磁盘上是哪一版」判断，而不是「入口文件在不在」：新版本换了
+            # 内容时旧目录还在，只看文件存在会误判成已同步（issue #55）。
+            if self.bundles.extracted_sha(tab, key2, origin) == sha:
                 continue
             out.append({"kind": "bundle", "tab": tab, "key2": key2, "sha": sha})
         for raw in page.get("images") or []:
@@ -1862,46 +1887,166 @@ class AsyncDashboard:
         return self.bundles.adopt_image(item["tab"], item["name"], data,
                                         origin=origin)
 
-    def _pull_blobs(self, origin: str, page: Dict[str, Any]) -> Dict[str, Any]:
-        """把这一页缺的网页包/图片按 sha256 拉回来（内容寻址，issue #53）。
+    def _blob_doc_gone(self, item: Dict[str, Any], origin: str) -> bool:
+        """这个 blob 对应的元数据行还在不在（被墓碑删掉的不再值得重试）。"""
+        tab = str(item.get("tab") or "")
+        if item.get("kind") == "bundle":
+            ns = self.NS_BUNDLE
+            key2 = str(item.get("key2") or "")
+            keys = (self.bundles._doc_key(tab, key2, origin),
+                    self.bundles._doc_key(tab, key2))
+        else:
+            ns = self.NS_IMAGE
+            name = str(item.get("name") or "")
+            keys = (self.bundles._doc_key(tab, name, origin),
+                    self.bundles._doc_key(tab, name))
+        return not any(self.storage.get(ns, k) for k in set(keys))
 
-        同一 sha 只请求一次（多窗口引同一份内容、同页多行都去重）；拉回来先
-        核 sha 再落盘，核不过的不写、也不推进游标，下一轮同一页重试。
+    def _fetch_blobs(self, origin: str, items: List[Dict[str, Any]],
+                     cache: Dict[str, bytes]) -> Dict[str, Any]:
+        """按 sha256 取本体并落盘；失败进 pending 表，不再掐断整轮 pull（#55）。
+
+        ``cache`` 由调用方跨页共享：同一 sha 只请求一次，但每处引用都要落盘。
         """
-        need = self._missing_blobs(origin, page)
-        if not need:
-            return {"ok": True, "fetched": 0, "failed": [], "pending": 0}
         fetch = getattr(self.client, "fetch_blob_sync", None)
         if not fetch:
-            return {"ok": False, "fetched": 0, "pending": len(need),
-                    "failed": [], "error": "client 缺少 fetch_blob_sync：对端可能还是"
-                                            "旧版，没有 /api/v1/blobs"}
+            reason = ("client 缺少 fetch_blob_sync：对端没有 /api/v1/blobs，"
+                      "只能同步结构")
+            for item in items:
+                self._mark_blob_failure(item, origin, reason)
+            return {"fetched": 0, "channel": "unsupported", "error": reason,
+                    "failed": [dict(i, error=reason) for i in items]}
         fetched = 0
-        cache: Dict[str, bytes] = {}
         failed: List[Dict[str, Any]] = []
-        for item in need:
-            sha = item["sha"]
+        bad = set()                        # 本轮已失败的 sha，同一个不再重试
+        for item in items:
+            sha = str(item.get("sha") or "")
+            if not sha:
+                continue
+            if sha in bad:
+                err = "同一 sha 本轮已失败"
+                failed.append(dict(item, error=err))
+                self._mark_blob_failure(item, origin, err)
+                continue
             data = cache.get(sha)
             if data is None:
                 got = fetch(sha)
                 if not got.get("ok"):
-                    failed.append(dict(item, error=str(got.get("error")
-                                                       or got.get("detail")
-                                                       or "拉取失败")))
+                    err = str(got.get("error") or got.get("detail") or "拉取失败")
+                    failed.append(dict(item, error=err))
+                    bad.add(sha)
+                    self._mark_blob_failure(item, origin, err)
                     continue
                 data = got.get("data") or b""
                 got_sha = hashlib.sha256(data).hexdigest()
                 if got_sha != sha:
-                    failed.append(dict(item, error="sha256 不符（截断或串包）",
-                                       got_sha=got_sha))
+                    err = "sha256 不符（截断或串包）"
+                    failed.append(dict(item, error=err, got_sha=got_sha))
+                    bad.add(sha)
+                    self._mark_blob_failure(item, origin, err)
                     continue
-                cache[sha] = data          # 同一份内容只请求一次，但每处引用都要落盘
+                cache[sha] = data
             if not self._adopt_blob(item, data, origin):
+                if self._blob_doc_gone(item, origin):
+                    self._clear_blob_failure(origin, sha)   # 行已删，别再记着
+                    continue
                 failed.append(dict(item, error="落盘失败"))
+                self._mark_blob_failure(item, origin, "落盘失败")
                 continue
+            self._clear_blob_failure(origin, sha)
             fetched += 1
-        return {"ok": not failed, "fetched": fetched, "pending": len(failed),
-                "failed": failed[:20]}
+        return {"fetched": fetched, "failed": failed[:20]}
+
+    def _pull_blobs(self, origin: str, page: Dict[str, Any],
+                    cache: Optional[Dict[str, bytes]] = None) -> Dict[str, Any]:
+        """把这一页缺的网页包/图片按 sha256 拉回来（内容寻址，issue #53）。
+
+        ``cache`` 由 ``pull_once`` 跨页共享：同一个 sha 分布在两页时只请求一次
+        （issue #55）。失败不抛、不掐断，交给 ``_fetch_blobs`` 记 pending。
+        """
+        need = self._missing_blobs(origin, page)
+        if not need:
+            return {"ok": True, "fetched": 0, "failed": []}
+        got = self._fetch_blobs(origin, need,
+                                cache if cache is not None else {})
+        got["ok"] = not got.get("failed")
+        return got
+
+    # ── pending blob：没取到本体的记账（issue #55）──
+    @staticmethod
+    def _pend_key(origin: str, sha: str) -> str:
+        return "%s/%s" % (origin, sha)
+
+    def pending_blobs(self, origin: str = "") -> List[Dict[str, Any]]:
+        """还没取到本体的 blob 清单：``attempts`` / ``next_retry_at`` /
+        ``degraded`` 都在里面，运维和 ``/api/v1/state`` 看这里。"""
+        out = [dict(d) for d in self.storage.list(self.NS_PENDING)
+               if not origin or str(d.get("origin") or "") == origin]
+        out.sort(key=lambda d: str(d.get("updated_at") or ""), reverse=True)
+        return out
+
+    def _pending_view(self, origin: str = "", limit: int = 20) -> Dict[str, Any]:
+        """状态里的 pending 概要：数量、degraded 数、前几条明细（issue #55）。"""
+        rows = self.pending_blobs(origin)
+        return {"count": len(rows),
+                "degraded": sum(1 for r in rows if r.get("degraded")),
+                "items": rows[:limit]}
+
+    def _pending_retry_at(self, attempts: int) -> str:
+        waits = self.BLOB_BACKOFF
+        wait = waits[min(max(int(attempts or 1), 1), len(waits)) - 1]
+        return datetime.fromtimestamp(time.time() + wait).astimezone().strftime(
+            "%Y-%m-%dT%H:%M:%S%z")
+
+    def _mark_blob_failure(self, item: Dict[str, Any], origin: str,
+                           error: str) -> Dict[str, Any]:
+        """记一次失败：累加 attempts、排下次重试；到上限标 degraded 不再自动试。"""
+        sha = str(item.get("sha") or "")
+        key = self._pend_key(origin, sha)
+        cur = self.storage.get(self.NS_PENDING, key) or {}
+        attempts = int(cur.get("attempts") or 0) + 1
+        degraded = attempts >= self.BLOB_MAX_ATTEMPTS
+        row = dict(cur)
+        row.update({"origin": origin, "sha": sha,
+                    "kind": str(item.get("kind") or ""),
+                    "tab": str(item.get("tab") or ""),
+                    "key2": str(item.get("key2") or ""),
+                    "name": str(item.get("name") or ""),
+                    "attempts": attempts,
+                    "last_error": str(error)[:300],
+                    "first_at": cur.get("first_at") or now_iso(),
+                    "updated_at": now_iso(), "degraded": degraded,
+                    "next_retry_at": ("" if degraded
+                                      else self._pending_retry_at(attempts))})
+        self.storage.put(self.NS_PENDING, key, row)
+        return row
+
+    def _clear_blob_failure(self, origin: str, sha: str) -> None:
+        try:
+            self.storage.delete(self.NS_PENDING, self._pend_key(origin, sha))
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _due_pending(self, origin: str) -> List[Dict[str, Any]]:
+        """到期该补试的 pending；已 degraded 的不再自动试，等人看。"""
+        now = time.time()
+        out = []
+        for doc in self.storage.list(self.NS_PENDING):
+            if str(doc.get("origin") or "") != origin:
+                continue
+            if doc.get("degraded"):
+                continue
+            nrt = str(doc.get("next_retry_at") or "")
+            if nrt and _ts_of(nrt) > now:
+                continue
+            sha = str(doc.get("sha") or "")
+            if not sha:
+                continue
+            out.append({"kind": str(doc.get("kind") or ""),
+                        "tab": str(doc.get("tab") or ""),
+                        "key2": str(doc.get("key2") or ""),
+                        "name": str(doc.get("name") or ""), "sha": sha})
+        return out
 
     # ── 渲染与服务 ──
     def _locate_panel_file(self, panel: Dict[str, Any]) -> Tuple[str, str]:
