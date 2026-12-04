@@ -109,9 +109,10 @@ POST /api/v1/messages
 POST /api/v1/tabs
 POST /api/v1/panels
 POST /api/v1/publish
-POST /api/v1/sync
+POST /api/v1/sync          # allow_ingest=true 的节点都能收
 POST /api/v1/servers
 GET  /api/v1/drain?server=&since=
+GET  /api/v1/changes?origin=&since=<seq>&limit=500
 ```
 
 鉴权：`X-Dashboard-Token`（旧字段 `X-Ingest-Token` 仍兼容），也可以是

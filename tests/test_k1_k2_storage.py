@@ -86,7 +86,8 @@ def test_old_single_key_path_still_works(tmp_path):
     api = dash.api()
     got = json.loads(_push(api, "legacy", "", "<html><body>OLD</body></html>").body.decode())
     assert got["key2"] == "bundle__legacy"
-    assert got["page"] == "/files/bundles/legacy/index.html"
+    # 外机写入的包带 origin 段（多机同名 tab 不互相覆盖）；老 URL 仍能回退打开
+    assert got["page"] == "/files/bundles/nas-1/legacy/index.html"
     page = _call(api, path="/files/bundles/legacy/index.html")
     assert page.status == 200 and b"OLD" in page.body
 

@@ -22,11 +22,12 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .auth import KeyStore
 from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
@@ -65,6 +66,9 @@ def _expired(expires_at, ref=None) -> bool:
     return ts <= base
 
 
+_ORIGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+
+
 class AsyncDashboard:
     name = "async-dashboard"
     version = "1.0.0"
@@ -75,6 +79,12 @@ class AsyncDashboard:
     NS_FACT = "facts"
     NS_SERVER = "servers"
     NS_IMAGE = "images"
+    NS_BUNDLE = "bundles"
+    NS_META = "meta"          # 每 origin 的单调 seq、pull 游标
+    NS_TOMB = "tombstones"    # 删除墓碑：{kind,key,origin,seq,deleted_at}
+
+    #: pull 方向一次最多拉多少条
+    PULL_LIMIT = 500
 
     def __init__(self, storage=None, *, role: str = "main", server_id: str = "",
                  upstream: str = "", token: str = "", title: str = "Async Dashboard",
@@ -86,7 +96,8 @@ class AsyncDashboard:
                  image_retention_days=None, write_retry_after=None,
                  feishu_webhook=None, duplicate_notify=True,
                  duplicate_throttle=DEFAULT_THROTTLE, notify_sink=None,
-                 machine_tokens=None):
+                 machine_tokens=None, sync_mode: str = "push",
+                 allow_ingest: Optional[bool] = None, pull_origins=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -109,6 +120,27 @@ class AsyncDashboard:
         self.password = str(password or os.environ.get("ASYNC_DASHBOARD_PASSWORD") or "")
         self.sync_policy = sync_policy if isinstance(sync_policy, SyncPolicy) else (
             SyncPolicy(**(sync_policy or {})) if isinstance(sync_policy, dict) else SyncPolicy())
+        # push / pull / both：默认保持老行为（只推）；pull 需要显式开启，避免
+        # 每台机器自动把别家的数据再拉回来。
+        # 谁能接收 /sync：主站默认收；distributed 只有显式 allow_ingest=true 才收
+        _mode_env = str(os.environ.get("ASYNC_DASHBOARD_SYNC_MODE") or "").strip()
+        if sync_mode == "push" and _mode_env in ("push", "pull", "both"):
+            sync_mode = _mode_env
+        self.sync_mode = sync_mode if sync_mode in ("push", "pull", "both") else "push"
+        _ingest_env = str(os.environ.get("ASYNC_DASHBOARD_ALLOW_INGEST") or "").lower()
+        if allow_ingest is None and _ingest_env in ("1", "true", "yes", "on"):
+            allow_ingest = True
+        if isinstance(allow_ingest, str):
+            allow_ingest = allow_ingest.strip().lower() in ("1", "true", "yes", "on")
+        self.allow_ingest = (self.role == "main") if allow_ingest is None else bool(allow_ingest)
+        _origins_env = os.environ.get("ASYNC_DASHBOARD_PULL_ORIGINS") or ""
+        if isinstance(pull_origins, str):
+            pull_origins = pull_origins.split(",")
+        self.pull_origins = [str(x).strip() for x in
+                             ((pull_origins or []) or _origins_env.split(","))
+                             if str(x).strip()]
+        self._seq_lock = threading.RLock()
+        self._pull_lock = threading.RLock()
         # 每天成功几次的配额可调：默认 2；设 0 或负数表示不限（只留尝试上限）。
         # 定时任务一天推好几次时，硬配额会让第三次之后的数据永远停在 pending
         # （issue #41 / #27）。
@@ -135,7 +167,8 @@ class AsyncDashboard:
             image_retention_days = os.environ.get("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS")
         self.image_retention_days = normalize_retention_days(image_retention_days)
         self.bundles = BundleStore(self.storage, bundle_root,
-                                   image_retention_days=self.image_retention_days)
+                                   image_retention_days=self.image_retention_days,
+                                   local_machine=self.machine)
         # 写文件闸门 + 客户端重试队列：忙就回 429，客户端排进队列稍后再推
         if write_retry_after is None:
             write_retry_after = os.environ.get("ASYNC_DASHBOARD_WRITE_RETRY_AFTER")
@@ -181,12 +214,160 @@ class AsyncDashboard:
         """子类钩子：注册本机标签与窗口。"""
         return None
 
-    # ── key ──
-    def panel_key(self, tab_id: str, panel_id: str) -> str:
-        return "%s/%s" % (tab_id, panel_id)
+    # ── origin / seq / tombstone ──
+    @staticmethod
+    def origin_of(doc: Any, fallback: str = "") -> str:
+        """文档归属机器：优先 ``origin``，旧数据退回 ``machine`` / ``server_id``。"""
+        if isinstance(doc, str):
+            return doc
+        doc = doc if isinstance(doc, dict) else {}
+        return str(doc.get("origin") or doc.get("machine")
+                   or doc.get("server_id") or fallback or "")
 
-    def fact_key(self, f: Fact) -> str:
-        return "/".join((f.date, f.domain, f.entity, f.metric))
+    def _scoped_key(self, base: str, origin: str = "") -> str:
+        """本机 key 保持老格式；外机文档加 ``<origin>/`` 前缀，避免同名互相覆盖。
+
+        不把本机也改成 ``<machine>/<tab>/...``，是为了老库、老 URL、老测试都不用迁移：
+        读路径同时兼容两种 key，写路径只给「不是本机」的文档加前缀。
+        """
+        origin = str(origin or "").strip()
+        base = str(base or "")
+        if (not origin or origin == self.machine
+                or not _ORIGIN_RE.match(origin)):
+            return base
+        return "%s/%s" % (origin, base)
+
+    def _next_seq(self, origin: str = "") -> int:
+        """每个 origin 一条单调递增 seq；同一 origin 的写/删/墓碑都走它。"""
+        origin = str(origin or self.machine)
+        with self._seq_lock:
+            cur = int((self.storage.get(self.NS_META, "seq/%s" % origin) or {})
+                      .get("seq") or 0)
+            cur += 1
+            self.storage.put(self.NS_META, "seq/%s" % origin,
+                             {"origin": origin, "seq": cur, "updated_at": now_iso()})
+            return cur
+
+    def _stamp(self, row: Dict[str, Any], origin: str = "",
+               seq: Optional[int] = None) -> Dict[str, Any]:
+        out = dict(row or {})
+        origin = str(origin or out.get("origin") or out.get("machine") or self.machine)
+        out["origin"] = origin
+        out["seq"] = int(seq) if seq is not None else self._next_seq(origin)
+        return out
+
+    def _put_doc(self, ns: str, base: str, row: Dict[str, Any],
+                 origin: str = "", seq: Optional[int] = None):
+        row = self._stamp(row, origin, seq)
+        row.setdefault("key", str(base))
+        key = self._scoped_key(base, row["origin"])
+        self.storage.put(ns, key, row)
+        return key, row
+
+    def _find_doc(self, ns: str, pred) -> Optional[Dict[str, Any]]:
+        for doc in self.storage.list(ns):
+            try:
+                if pred(doc):
+                    return doc
+            except Exception:                                  # noqa: BLE001
+                continue
+        return None
+
+    def _tombstone(self, kind: str, base: str, origin: str = "",
+                   **extra) -> Dict[str, Any]:
+        """写墓碑（删除本身也要能同步）；key 按 origin+kind+base 唯一。"""
+        origin = str(origin or self.machine)
+        if not _ORIGIN_RE.match(origin):
+            origin = self.machine
+        seq = self._next_seq(origin)
+        row = {"kind": str(kind), "key": str(base), "origin": origin,
+               "seq": seq, "deleted_at": now_iso(), **extra}
+        self.storage.put(self.NS_TOMB,
+                         "%s/%s/%s" % (origin, kind, base), row)
+        return row
+
+    def _delete_with_tombstone(self, ns: str, doc: Optional[Dict[str, Any]],
+                               kind: str, base: str, **extra) -> bool:
+        if not doc:
+            return False
+        origin = self.origin_of(doc, self.machine)
+        ok = bool(self.storage.delete(ns, self._scoped_key(base, origin)))
+        self._tombstone(kind, base, origin, **extra)
+        return ok
+
+    def _label_for(self, tab_id: str, origin: str = "") -> Dict[str, Any]:
+        """按 tab id + 归属找标签；origin 为空时优先本机。"""
+        tab_id = str(tab_id or "")
+        origin = str(origin or "")
+        local = self.storage.get(self.NS_LABEL, tab_id) or {}
+        if local and (not origin or self.origin_of(local, self.machine) == origin):
+            return local
+        return self._find_doc(self.NS_LABEL,
+                              lambda d: str(d.get("id") or "") == tab_id
+                              and (not origin or self.origin_of(d) == origin)) or {}
+
+    def _panel_for(self, tab_id: str, panel_id: str,
+                   origin: str = "") -> Dict[str, Any]:
+        tab_id, panel_id = str(tab_id or ""), str(panel_id or "")
+        local_key = self.panel_key(tab_id, panel_id)
+        local = self.storage.get(self.NS_PANEL, local_key) or {}
+        if local and (not origin or self.origin_of(local, self.machine) == origin):
+            return local
+        return self._find_doc(self.NS_PANEL,
+                              lambda d: str(d.get("label_id") or "") == tab_id
+                              and str(d.get("id") or "") == panel_id
+                              and (not origin or self.origin_of(d) == origin)) or {}
+
+    def _local_tombstones(self) -> List[Dict[str, Any]]:
+        return [d for d in self.storage.list(self.NS_TOMB)
+                if self.origin_of(d, self.machine) == self.machine]
+
+    def changes(self, origin: str = "", since: int = 0,
+                limit: int = PULL_LIMIT) -> Dict[str, Any]:
+        """增量变更：某个 origin 在 ``seq > since`` 之后的标签/窗口/事实/图片/墓碑。
+
+        不做变更日志表：seq 直接落在每条文档上，墓碑也是文档。数据量在
+        「一个看板几千行」这个量级，扫一遍比维护双写日志更不容易漏。
+        """
+        origin = str(origin or "")
+        since = max(0, int(since or 0))
+        limit = max(1, min(int(limit or self.PULL_LIMIT), 5000))
+        items: List[tuple] = []
+        for ns, kind in ((self.NS_LABEL, "label"), (self.NS_PANEL, "panel"),
+                         (self.NS_FACT, "fact"), (self.NS_IMAGE, "image"),
+                         (self.NS_BUNDLE, "bundle"), (self.NS_TOMB, "tombstone")):
+            for doc in self.storage.list(ns):
+                try:
+                    seq = int(doc.get("seq") or 0)
+                except (TypeError, ValueError):
+                    seq = 0
+                if seq <= since:
+                    continue
+                if origin and self.origin_of(doc) != origin:
+                    continue
+                items.append((seq, kind, doc))
+        items.sort(key=lambda x: (x[0], x[1]))
+        page = items[:limit]
+        groups: Dict[str, List[Dict[str, Any]]] = {
+            "labels": [], "panels": [], "facts": [], "images": [],
+            "bundles": [], "tombstones": []}
+        key_of = {"label": "labels", "panel": "panels", "fact": "facts",
+                  "image": "images", "bundle": "bundles", "tombstone": "tombstones"}
+        for _seq, kind, doc in page:
+            if kind == "bundle":           # 变更流只带元信息，zip 本体走文件同步
+                doc = {k: v for k, v in doc.items() if k != "zip_b64"}
+            groups[key_of[kind]].append(doc)
+        cursor = page[-1][0] if page else since
+        return {"origin": origin, "since": since, "cursor": cursor,
+                "has_more": len(items) > len(page), "count": len(page), **groups}
+
+    # ── key ──
+    def panel_key(self, tab_id: str, panel_id: str, origin: str = "") -> str:
+        return self._scoped_key("%s/%s" % (tab_id, panel_id), origin)
+
+    def fact_key(self, f: Fact, origin: str = "") -> str:
+        base = "/".join((f.date, f.domain, f.entity, f.metric))
+        return self._scoped_key(base, origin or getattr(f, "machine", ""))
 
     # ── 注册 ──
     def register_label(self, label: Any) -> Label:
@@ -199,7 +380,8 @@ class AsyncDashboard:
         if not label.machine:
             label.machine = self.machine
         # server_id 留空 = 全局标签（所有服务器都展示）；子类显式给了才按机器隔离
-        self.storage.put(self.NS_LABEL, label.id, label.to_row())
+        self._put_doc(self.NS_LABEL, label.id, label.to_row(),
+                      origin=label.machine)
         return label
 
     def register_panel(self, panel: Any) -> Panel:
@@ -213,8 +395,9 @@ class AsyncDashboard:
             panel.server_id = self.server_id
         if not panel.machine:
             panel.machine = self.machine
-        self.storage.put(self.NS_PANEL, self.panel_key(panel.label_id, panel.id),
-                         panel.to_row())
+        self._put_doc(self.NS_PANEL,
+                      "%s/%s" % (panel.label_id, panel.id),
+                      panel.to_row(), origin=panel.machine)
         return panel
 
     def add_panel(self, tab_id: str, *, id: str, kind: str = "html", **kw) -> Panel:
@@ -246,14 +429,15 @@ class AsyncDashboard:
         info = self.bundles.put(tab_id, data, entry=entry, machine=owner,
                                key2=key2, server_id=self.server_id,
                                retention_days=retention_days,
-                               source=source, data_date=data_date)
-        old = self.storage.get(self.NS_LABEL, tab_id) or {}
+                               source=source, data_date=data_date,
+                               origin=owner)
+        old = self._label_for(tab_id, owner)
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
                                       server_id="", machine=owner))   # 全局标签：各机器都能看到
         pid = key2 or ("bundle__%s" % info["tab"])
-        page = "/files/bundles/%s/%s" % (info["tab"], info["entry"]) if not key2 \
-            else "/files/bundles/%s/%s/%s" % (info["tab"], key2, info["entry"])
+        url = self.bundle_url(owner, info["tab"], key2, info["entry"])
+        page = url
         # 数据产生时间由推送端带上；老客户端没带时退回包接收时间，至少不空着。
         given_time = str(data_time or "").strip()
         shown_time = given_time or str(info.get("updated_at") or "")
@@ -277,9 +461,48 @@ class AsyncDashboard:
         info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page)
         return info
 
-    def bundle_file(self, tab_id: str, rel: str, key2: str = ""):
-        """解包后的静态文件 (绝对路径, 错误)；路径穿越在 BundleStore 里拒绝。"""
-        return self.bundles.file(tab_id, rel, key2)
+    @staticmethod
+    def _bundle_url(origin: str, tab: str, key2: str, rel: str,
+                    local_machine: str = "") -> str:
+        """网页包可访问 URL：外机文档带 origin 段，本机保持老路径。"""
+        tab = str(tab or "")
+        key2 = str(key2 or "")
+        origin = str(origin or "")
+        head = ("%s/%s" % (origin, tab)) if origin else tab
+        if key2:
+            return "/files/bundles/%s/%s/%s" % (head, key2, rel)
+        return "/files/bundles/%s/%s" % (head, rel)
+
+    def bundle_url(self, origin: str, tab: str, key2: str, rel: str) -> str:
+        return self._bundle_url("" if origin in ("", self.machine) else origin,
+                                tab, key2, rel)
+
+    def origins(self) -> List[str]:
+        """库里出现过的 origin（不含本机），供老 URL 回退与路由识别。"""
+        out = set()
+        for ns in (self.NS_LABEL, self.NS_PANEL, self.NS_BUNDLE, self.NS_IMAGE):
+            for doc in self.storage.list(ns):
+                o = self.origin_of(doc)
+                if o and o != self.machine:
+                    out.add(o)
+        return sorted(out)
+
+    def bundle_file(self, tab_id: str, rel: str, key2: str = "",
+                    origin: str = ""):
+        """解包后的静态文件 (绝对路径, 错误)；路径穿越在 BundleStore 里拒绝。
+
+        本机不给 origin 时先走老路径；老路径没有，再按库里出现过的 origin
+        回退一层——这样「外机写入用带 origin 的 URL」和「老链接不带 origin」
+        都能打开。
+        """
+        full, err = self.bundles.file(tab_id, rel, key2, origin=origin)
+        if not err or origin:
+            return full, err
+        for other in self.origins():
+            full, err = self.bundles.file(tab_id, rel, key2, origin=other)
+            if not err:
+                return full, err
+        return full, err
 
     # ── 嵌入式标签：K2 = 页里的窗口，内容是一门 iframe / 内联 HTML ──
     def put_embed(self, tab_id: str, key2: str, *, kind: str = "iframe",
@@ -306,7 +529,7 @@ class AsyncDashboard:
         if kind in ("html", "markdown") and not str(html or "").strip():
             raise ValueError("%s 需要 html 内容" % kind)
         owner = str(machine or self.machine)
-        label = self.storage.get(self.NS_LABEL, tab_id) or {}
+        label = self._label_for(tab_id, owner)
         if not label:
             self.register_label(Label(id=tab_id, title=title or tab_id, server_id="",
                                       machine=owner))
@@ -319,9 +542,11 @@ class AsyncDashboard:
             meta={"tab_key": tab_id, "panel_key": key2, "embed": True}))
         return {"tab": tab_id, "key": tab_id, "key2": key2, "panel": panel.to_row()}
 
-    def delete_embed(self, tab_id: str, key2: str) -> bool:
-        return bool(self.storage.delete(self.NS_PANEL,
-                                        self.panel_key(tab_id, key2)))
+    def delete_embed(self, tab_id: str, key2: str, machine: str = "") -> bool:
+        doc = self._panel_for(tab_id, key2, machine)
+        return self._delete_with_tombstone(self.NS_PANEL, doc, "panel",
+                                           "%s/%s" % (tab_id, key2),
+                                           tab=tab_id, panel=key2)
 
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def put_images(self, tab_id: str, files, *, title: str = "",
@@ -346,8 +571,9 @@ class AsyncDashboard:
         owner = str(machine or self.machine)
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=owner,
-                                       server_id=self.server_id)
-        if not (self.storage.get(self.NS_LABEL, tab_id) or {}):
+                                       server_id=self.server_id,
+                                       origin=owner)
+        if not self._label_for(tab_id, owner):
             self.register_label(Label(id=tab_id, title=title or tab_id,
                                       server_id="", machine=owner))
         panels = []
@@ -362,31 +588,57 @@ class AsyncDashboard:
                     label_id=tab_id,
                     title=item.get("title") or item["name"],
                     kind="image",
-                    source="/files/bundles/%s/%s" % (tab_id, item["name"]),
+                    source=self.bundle_url(owner, tab_id, "", item["name"]),
                     height=height, order=order + n, machine=owner,
                     meta={"image_tab": tab_id, "image": item["name"],
                           "tab_key": tab_id, "panel_key": pid,
+                          "origin": "" if owner == self.machine else owner,
                           "size": item.get("size"),
                           "sha256": item.get("sha256")}))
                 panels.append(panel_obj.to_row())
         return {"tab": tab_id, "images": info["images"], "panels": panels,
                 "count": info["count"]}
 
-    def images(self, tab_id: str = "") -> List[Dict[str, Any]]:
-        return self.bundles.images(tab_id)
+    def images(self, tab_id: str = "", *, origin: str = "") -> List[Dict[str, Any]]:
+        return self.bundles.images(tab_id, origin=origin)
 
-    def image_file(self, tab_id: str, name: str):
-        return self.bundles.file(tab_id, name)
+    def image_file(self, tab_id: str, name: str, origin: str = ""):
+        return self.bundles.file(tab_id, name, origin=origin)
 
-    def delete_image(self, tab_id: str, name: str) -> bool:
-        return self.bundles.delete_image(tab_id, name)
+    def delete_image(self, tab_id: str, name: str, machine: str = "") -> bool:
+        doc = self._find_doc(self.NS_IMAGE,
+                             lambda d: str(d.get("tab") or "") == str(tab_id)
+                             and str(d.get("name") or "") == str(name)
+                             and (not machine or self.origin_of(d) == machine))
+        if not doc:
+            return False
+        origin = self.origin_of(doc)
+        ok = self.bundles.delete_image(tab_id, name, origin)
+        self._tombstone("image", "%s/%s" % (tab_id, name), origin,
+                        tab=tab_id, name=name)
+        self._delete_image_panel(tab_id, name, origin)
+        return bool(ok)
 
-    def panel_exists(self, tab_id: str, panel_id: str) -> bool:
+    def _delete_image_panel(self, tab_id: str, name: str, origin: str = "") -> int:
+        """图片被删/过期后，把页面上那张图窗口一起撤掉（否则页面裂图）。"""
+        removed = 0
+        for doc in list(self.storage.list(self.NS_PANEL)):
+            meta = _as_dict(doc.get("meta"))
+            if (str(doc.get("label_id") or "") == str(tab_id)
+                    and str(meta.get("image") or "") == str(name)
+                    and (not origin or self.origin_of(doc) == origin)):
+                self._delete_with_tombstone(self.NS_PANEL, doc, "panel",
+                                            "%s/%s" % (tab_id, doc.get("id")),
+                                            tab=tab_id, panel=doc.get("id"),
+                                            reason="image_removed")
+                removed += 1
+        return removed
+
+    def panel_exists(self, tab_id: str, panel_id: str, machine: str = "") -> bool:
         """小 key（K2）是否已经存在：``label_id + panel id`` 二级定位。"""
         if not (tab_id and panel_id):
             return False
-        return bool(self.storage.get(self.NS_PANEL,
-                                     self.panel_key(str(tab_id), str(panel_id))))
+        return bool(self._panel_for(str(tab_id), str(panel_id), machine))
 
     # ── tab key 重复写入：回告 + 飞书 ──
     def tab_exists(self, tab_id: str, kind: str = "") -> bool:
@@ -404,7 +656,7 @@ class AsyncDashboard:
                 return True
             if item == "image" and self.bundles.images(key):
                 return True
-            if item == "message" and self.storage.get(self.NS_LABEL, key):
+            if item == "message" and self._label_for(key):
                 return True
         return False
 
@@ -467,8 +719,7 @@ class AsyncDashboard:
                                                "error": "missing file"})
                         continue
                 panel_id = str(doc.get("panel") or ("bundle__%s" % tab))
-                panel_doc = self.storage.get(self.NS_PANEL,
-                                             self.panel_key(tab, panel_id)) or {}
+                panel_doc = self._panel_for(tab, panel_id) or {}
                 got = self.client.push_bundle_sync(
                     tab, data, entry=meta["entry"],
                     title=str(doc.get("title") or ""),
@@ -509,8 +760,20 @@ class AsyncDashboard:
 
     # ── 图片保留期：服务端到期自动删 ──
     def purge_images(self, days=None) -> Dict[str, Any]:
-        """立刻清理超过保留期的图片；``days`` 只用于临时覆盖默认值。"""
-        return self.bundles.purge_images(days)
+        """立刻清理超过保留期的图片；``days`` 只用于临时覆盖默认值。
+
+        删除要能传播：每张被清掉的图写一条 image 墓碑，主站/对端收到后一起撤。
+        """
+        got = self.bundles.purge_images(days)
+        for item in got.get("removed_items") or []:
+            tab = str(item.get("tab") or "")
+            name = str(item.get("name") or "")
+            if tab and name:
+                origin = str(item.get("origin") or self.machine)
+                self._tombstone("image", "%s/%s" % (tab, name), origin,
+                                tab=tab, name=name, reason="retention")
+                self._delete_image_panel(tab, name, origin)
+        return got
 
     # ── 网页包保留期：声明了 retention_days 的到期自动删 ──
     def purge_bundles(self, now=None) -> Dict[str, Any]:
@@ -522,9 +785,19 @@ class AsyncDashboard:
         渲染会给模板样例占位。
         """
         got = self.bundles.purge_bundles(now=now)
-        for tab, key2 in got.get("removed_items") or []:
+        scopes = {(str(x.get("tab") or ""), str(x.get("key2") or "")):
+                  str(x.get("origin") or "") for x in got.get("removed_scopes") or []}
+        for item in got.get("removed_items") or []:
+            tab, key2 = (item[0], item[1]) if isinstance(item, (tuple, list)) else (item, "")
             pid = str(key2 or ("bundle__%s" % tab))
-            self.storage.delete(self.NS_PANEL, self.panel_key(tab, pid))
+            doc = self._panel_for(tab, pid)
+            self._delete_with_tombstone(self.NS_PANEL, doc, "panel",
+                                        "%s/%s" % (tab, pid),
+                                        tab=tab, panel=pid, reason="retention")
+            base = "%s/%s" % (tab, key2) if key2 else tab
+            origin = scopes.get((tab, key2)) or (self.origin_of(doc) if doc else self.machine)
+            self._tombstone("bundle", base, origin, tab=tab, panel=key2,
+                            reason="retention")
         got["labels_kept"] = True
         return got
 
@@ -581,7 +854,8 @@ class AsyncDashboard:
             if sha and sha == str(doc.get("synced_sha") or ""):
                 unchanged += 1
                 continue
-            data = self.bundles.image_data(tab, name)
+            origin = self.origin_of(doc, self.machine)
+            data = self.bundles.image_data(tab, name, origin=origin)
             if not data:
                 failed += 1
                 results.append({"tab": tab, "name": name, "ok": False,
@@ -591,7 +865,7 @@ class AsyncDashboard:
                                               title=doc.get("title") or "")
             ok = bool(got.get("ok"))
             if ok:
-                self.bundles.mark_image_synced(tab, name, sha)
+                self.bundles.mark_image_synced(tab, name, sha, origin=origin)
                 pushed += 1
             else:
                 failed += 1
@@ -630,15 +904,15 @@ class AsyncDashboard:
             if sha and sha == str(doc.get("synced_sha") or ""):
                 unchanged += 1
                 continue
-            data = self.bundles.data(tab, key2)
+            origin = self.origin_of(doc, self.machine)
+            data = self.bundles.data(tab, key2, origin=origin)
             if not data:
                 failed += 1
                 results.append({"tab": tab, "key2": key2, "ok": False,
                                 "error": "local bundle missing"})
                 continue
-            title = str((self.storage.get(self.NS_LABEL, tab) or {}).get("title") or "")
-            panel_doc = self.storage.get(self.NS_PANEL,
-                                         self.panel_key(tab, key2 or ("bundle__%s" % tab))) or {}
+            title = str(self._label_for(tab).get("title") or "")
+            panel_doc = self._panel_for(tab, key2 or ("bundle__%s" % tab)) or {}
             got = self.client.push_bundle_sync(
                 tab, data, entry=str(doc.get("entry") or "index.html"),
                 title=title, panel=key2,
@@ -669,7 +943,7 @@ class AsyncDashboard:
             msg.server_id = self.server_id
         if not msg.machine:
             msg.machine = self.machine
-        old = self.storage.get(self.NS_LABEL, msg.tab_id) or {}
+        old = self._label_for(msg.tab_id, msg.machine)
         label = Label(
             id=msg.tab_id,
             title=msg.tab_title or old.get("title") or msg.tab_id,
@@ -685,10 +959,13 @@ class AsyncDashboard:
             label.meta["template"] = msg.template
         self.register_label(label)
 
-        existing = {p["id"]: p for p in self.panels_of(msg.tab_id)}
+        existing = {p["id"]: p for p in self.panels_of(msg.tab_id,
+                                                       origin=msg.machine)}
         if msg.mode == "replace":
-            for pid in existing:
-                self.storage.delete(self.NS_PANEL, self.panel_key(msg.tab_id, pid))
+            for pid, doc in existing.items():
+                self._delete_with_tombstone(self.NS_PANEL, doc, "panel",
+                                            "%s/%s" % (msg.tab_id, pid),
+                                            tab=msg.tab_id, panel=pid)
             existing = {}
 
         added = updated = 0
@@ -755,7 +1032,8 @@ class AsyncDashboard:
                 f.server_id = self.server_id
             if not f.machine:
                 f.machine = machine
-            self.storage.put(self.NS_FACT, self.fact_key(f), f.to_row())
+            base = "/".join((f.date, f.domain, f.entity, f.metric))
+            self._put_doc(self.NS_FACT, base, f.to_row(), origin=f.machine)
             written += 1
             groups[(f.domain, f.date)] = groups.get((f.domain, f.date), 0) + 1
 
@@ -813,26 +1091,30 @@ class AsyncDashboard:
                 continue
             out.append({k: doc.get(k) for k in
                         ("id", "title", "order", "server_id", "machine",
-                         "visibility", "updated_at")}
+                         "origin", "seq", "visibility", "updated_at")}
                        | {"meta": _as_dict(doc.get("meta"))})
         out.sort(key=lambda x: (int(x.get("order") or 100), str(x.get("id"))))
         return out
 
     def panels_of(self, tab_id: str, scope: str = "all",
-                  machine: str = "", include_expired: bool = False) -> List[Dict[str, Any]]:
+                  machine: str = "", include_expired: bool = False,
+                  origin: str = "") -> List[Dict[str, Any]]:
         """某个 tab 下的窗口；**默认不返回已过期的 K2**（页面因此看不到它）。
 
         到期时间记在面板 meta 的 ``expires_at``（上传时写入）。真正删文件/删行的是
         :meth:`purge_bundles`，这里只是读侧过滤：即使清理线程还没跑到，过期窗口
         也不会再出现在页面上。``include_expired=True`` 留给管理/排查接口。
         """
-        docs = self.storage.list(self.NS_PANEL, "%s/" % tab_id)
+        docs = [d for d in self.storage.list(self.NS_PANEL)
+                if str(d.get("label_id") or "") == str(tab_id)]
         ref = datetime.now().astimezone()
         out = []
         for d in docs:
             if not self._visible(d, scope):
                 continue
             if machine and str(d.get("machine") or d.get("server_id") or "") != machine:
+                continue
+            if origin and self.origin_of(d) != origin:
                 continue
             meta = _as_dict(d.get("meta"))
             if not include_expired and _expired(meta.get("expires_at"), ref):
@@ -844,12 +1126,13 @@ class AsyncDashboard:
 
     def tab(self, tab_id: str, scope: str = "all") -> Optional[Dict[str, Any]]:
         self.bootstrap()
-        doc = self.storage.get(self.NS_LABEL, tab_id)
+        doc = self._label_for(tab_id)
         if not doc or not self._visible(doc, scope):
             return None
         doc = dict(doc)
         doc["meta"] = _as_dict(doc.get("meta"))
-        doc["panels"] = self.panels_of(tab_id, scope)
+        doc["panels"] = self.panels_of(tab_id, scope,
+                                       origin=self.origin_of(doc))
         return doc
 
     def state(self, scope: str = "all", machine: str = "") -> Dict[str, Any]:
@@ -857,7 +1140,8 @@ class AsyncDashboard:
         tabs = []
         for t in self.tabs(scope, machine):
             t = dict(t)
-            t["panels"] = self.panels_of(t["id"], scope, machine)
+            t["panels"] = self.panels_of(t["id"], scope, machine,
+                                         origin=self.origin_of(t))
             tabs.append(t)
         return {
             "name": self.name,
@@ -899,6 +1183,9 @@ class AsyncDashboard:
         只剩窗口没有标签。外部机器同步进来的文档 server_id 已改成来源机器，
         不会被本机再转推出去。
         """
+        origin = self.origin_of(doc)
+        if origin:
+            return origin == self.machine
         sid = str(doc.get("server_id") or "")
         if sid not in ("", self.server_id):
             return False
@@ -919,6 +1206,7 @@ class AsyncDashboard:
             "labels": labels,
             "panels": panels,
             "facts": facts[-5000:],
+            "tombstones": self._local_tombstones(),
             "sent_at": now_iso(),
         }
 
@@ -928,12 +1216,14 @@ class AsyncDashboard:
         def slim(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             out = []
             for d in rows:
-                row = {k: v for k, v in d.items() if k != "updated_at"}
+                row = {k: v for k, v in d.items()
+                       if k not in ("updated_at", "seq")}
                 out.append(row)
             out.sort(key=lambda d: str(d.get("id") or ""))
             return out
         raw = {"labels": slim(bundle.get("labels") or []),
-               "panels": slim(bundle.get("panels") or [])}
+               "panels": slim(bundle.get("panels") or []),
+               "tombstones": slim(bundle.get("tombstones") or [])}
         return hashlib.sha1(json.dumps(raw, sort_keys=True, ensure_ascii=False,
                                        default=str).encode("utf-8")).hexdigest()
 
@@ -971,12 +1261,19 @@ class AsyncDashboard:
         try:
             # 先把网页包/图片推上去，再推 panels：主 Server 收到 panel 时
             # /files/bundles/... 已经能取到，非本机的 tab 页不会裂
-            bundles = self.sync_bundles_once()
-            images = self.sync_images_once()
-            pages = self.sync_pages_once(force=True)
-            return {"ok": bool(images.get("ok")) and bool(bundles.get("ok"))
-                    and bool(pages.get("ok")),
-                    "bundles": bundles, "images": images, "pages": pages}
+            out: Dict[str, Any] = {"ok": True}
+            if self.sync_mode in ("push", "both"):
+                bundles = self.sync_bundles_once()
+                images = self.sync_images_once()
+                pages = self.sync_pages_once(force=True)
+                out.update(bundles=bundles, images=images, pages=pages)
+                out["ok"] = (bool(images.get("ok")) and bool(bundles.get("ok"))
+                             and bool(pages.get("ok")))
+            if self.sync_mode in ("pull", "both"):
+                pulls = [self.pull_once(o) for o in (self.pull_origins or [])]
+                out["pulls"] = pulls
+                out["ok"] = bool(out["ok"]) and all(p.get("ok") for p in pulls)
+            return out
         except Exception as e:                                    # noqa: BLE001
             return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
 
@@ -1201,35 +1498,96 @@ class AsyncDashboard:
             except KeyboardInterrupt:
                 return got
 
-    def ingest_sync(self, payload: Dict[str, Any], server: str) -> Dict[str, Any]:
-        """主服务器侧：接收一个分布式节点的整包并落库。"""
+    # ── 合并 / 墓碑 / pull ──
+    _KIND_NS = {"label": "labels", "panel": "panels", "fact": "facts",
+                "image": "images", "bundle": "bundles"}
+
+    def _merge_doc(self, kind: str, base: str, row: Dict[str, Any],
+                   origin: str, seq: Optional[int] = None) -> bool:
+        """按 seq 合并一条外来文档：旧 seq 不覆盖新 seq，墓碑大的也不再复活。"""
+        ns = self._KIND_NS.get(kind)
+        if not ns:
+            return False
+        seq = int(seq if seq is not None else (row.get("seq") or 0))
+        if seq <= 0:                       # 老客户端不带 seq：主站补一条本 origin 的
+            seq = self._next_seq(origin)
+        tomb = self.storage.get(self.NS_TOMB,
+                                "%s/%s/%s" % (origin, kind, base)) or {}
+        if tomb and int(tomb.get("seq") or 0) >= seq:
+            return False
+        existing = self.storage.get(ns, self._scoped_key(base, origin))
+        if not existing:
+            existing = self._find_doc(ns, lambda d: self.origin_of(d) == origin
+                                      and str(d.get("key") or "") == str(base))
+        if existing and int(existing.get("seq") or 0) > seq:
+            return False
+        out = dict(row)
+        out["origin"] = origin
+        out["seq"] = seq
+        out["key"] = str(base)
+        self.storage.put(ns, self._scoped_key(base, origin), out)
+        return True
+
+    def _apply_tombstone(self, raw: Dict[str, Any]) -> bool:
+        """落墓碑，并按 seq 删除本机对应文档；返回是否真的删了东西。"""
+        if not isinstance(raw, dict):
+            return False
+        kind = str(raw.get("kind") or "")
+        base = str(raw.get("key") or "")
+        origin = str(raw.get("origin") or "")
+        if origin and not _ORIGIN_RE.match(origin):
+            return False
+        if not (kind in self._KIND_NS and base and origin):
+            return False
+        seq = int(raw.get("seq") or 0)
+        old = self.storage.get(self.NS_TOMB, "%s/%s/%s" % (origin, kind, base)) or {}
+        if int(old.get("seq") or 0) > seq:
+            return False
+        self.storage.put(self.NS_TOMB, "%s/%s/%s" % (origin, kind, base),
+                         dict(raw, kind=kind, key=base, origin=origin, seq=seq))
+        ns = self._KIND_NS[kind]
+        doc = self.storage.get(ns, self._scoped_key(base, origin))
+        if not doc:
+            doc = self._find_doc(ns, lambda d: self.origin_of(d) == origin
+                                 and str(d.get("key") or "") == base)
+        if doc and int(doc.get("seq") or 0) <= seq:
+            return bool(self.storage.delete(ns, self._scoped_key(base, origin)))
+        return False
+
+    def ingest_sync(self, payload: Dict[str, Any], server: str,
+                    pulled: bool = False) -> Dict[str, Any]:
+        """接收一包同步数据（push 或 pull 共用）：按 origin + seq 合并，应用墓碑。"""
         payload = dict(payload or {})
         server = as_id(server, fallback="distributed")
-        machine = ((payload.get("server") or {}).get("machine")
-                   if isinstance(payload.get("server"), dict) else "") or server
-        counts = {"labels": 0, "panels": 0, "facts": 0, "messages": 0}
+        srv = payload.get("server") if isinstance(payload.get("server"), dict) else {}
+        machine = str(srv.get("machine") or "") or server
+        counts = {"labels": 0, "panels": 0, "facts": 0, "messages": 0,
+                  "tombstones": 0, "stale": 0}
         groups: Dict[tuple, int] = {}
-        self.touch_server(payload.get("server") if isinstance(payload.get("server"), dict)
-                          else {"id": server})
+        self.touch_server(srv or {"id": server})
 
         for raw in payload.get("labels") or []:
             if not isinstance(raw, dict):
                 continue
             lab = Label(**{k: raw[k] for k in raw if k in Label.__dataclass_fields__})
             lab.server_id = lab.server_id or server
-            # 来源机器名也补上：渲染层靠它标「src: 机器名」。旧客户端没带
-            # machine 时退回 server id，至少能看出是哪台机器推的。
             lab.machine = lab.machine or machine
-            self.register_label(lab)
-            counts["labels"] += 1
+            origin = str(raw.get("origin") or lab.machine)
+            if self._merge_doc("label", lab.id, lab.to_row(), origin,
+                               raw.get("seq")):
+                counts["labels"] += 1
+            else:
+                counts["stale"] += 1
         for raw in payload.get("panels") or []:
             if not isinstance(raw, dict):
                 continue
             p = Panel(**{k: raw[k] for k in raw if k in Panel.__dataclass_fields__})
             p.server_id = p.server_id or server
             p.machine = p.machine or machine
-            self.register_panel(p)
-            counts["panels"] += 1
+            origin = str(raw.get("origin") or p.machine)
+            base = "%s/%s" % (p.label_id, p.id)
+            ok = self._merge_doc("panel", base, p.to_row(), origin, raw.get("seq"))
+            counts["panels" if ok else "stale"] += 1
         for raw in payload.get("messages") or []:
             msg = Message.from_dict(raw)
             if msg.tab_id:
@@ -1245,15 +1603,74 @@ class AsyncDashboard:
                 continue
             f.server_id = f.server_id or server
             f.machine = f.machine or machine
-            self.storage.put(self.NS_FACT, self.fact_key(f), f.to_row())
-            counts["facts"] += 1
-            groups[(f.domain, f.date)] = groups.get((f.domain, f.date), 0) + 1
-        # 收到即视为「该节点当天这组数据已到主 Server」，把账本标成 synced
-        for (domain, date), n in groups.items():
-            self.ledger.mark_synced(domain, date, "main",
-                                    detail="received from %s" % server,
-                                    rows=n, server=server, machine=machine)
+            origin = str(raw.get("origin") or f.machine)
+            base = "/".join((f.date, f.domain, f.entity, f.metric))
+            ok = self._merge_doc("fact", base, f.to_row(), origin, raw.get("seq"))
+            counts["facts" if ok else "stale"] += 1
+            if ok:
+                groups[(f.domain, f.date)] = groups.get((f.domain, f.date), 0) + 1
+        for raw in payload.get("images") or []:
+            if isinstance(raw, dict) and raw.get("tab") and raw.get("name"):
+                base = "%s/%s" % (raw.get("tab"), raw.get("name"))
+                origin = str(raw.get("origin") or machine)
+                if self._merge_doc("image", base, raw, origin, raw.get("seq")):
+                    counts["images"] = counts.get("images", 0) + 1
+        for raw in payload.get("bundles") or []:
+            if isinstance(raw, dict) and raw.get("tab") is not None:
+                base = str(raw.get("key") or "").strip("/") or (
+                    "%s/%s" % (raw.get("tab"), raw.get("key2"))
+                    if raw.get("key2") else str(raw.get("tab")))
+                origin = str(raw.get("origin") or machine)
+                if self._merge_doc("bundle", base, raw, origin, raw.get("seq")):
+                    counts["bundles"] = counts.get("bundles", 0) + 1
+        for raw in payload.get("tombstones") or []:
+            if self._apply_tombstone(raw):
+                counts["tombstones"] += 1
+        if not pulled:
+            for (domain, date), n in groups.items():
+                self.ledger.mark_synced(domain, date, "main",
+                                        detail="received from %s" % server,
+                                        rows=n, server=server, machine=machine)
         return counts
+
+    def pull_once(self, origin: str = "", limit: int = PULL_LIMIT,
+                  max_pages: int = 20) -> Dict[str, Any]:
+        """从上游按 ``seq`` 增量拉某个 origin 的变更并合并；游标落本机存储。"""
+        if not self.client:
+            return {"ok": False, "skipped": "no upstream", "pulled": 0}
+        if self.sync_mode not in ("pull", "both"):
+            return {"ok": False, "skipped": "sync_mode=%s" % self.sync_mode}
+        origin = str(origin or (self.pull_origins[0] if self.pull_origins
+                                else self.machine))
+        cursor_key = "pull_cursor/%s" % origin
+        since = int((self.storage.get(self.NS_META, cursor_key) or {}).get("seq") or 0)
+        total = 0
+        pages = 0
+        with self._pull_lock:
+            while pages < max(1, int(max_pages)):
+                got = self.client.pull_changes(origin, since, limit)
+                if not got.get("ok"):
+                    return {"ok": False, "origin": origin, "since": since,
+                            "pulled": total, "error": got.get("error")
+                            or got.get("detail") or "pull failed", "last": got}
+                payload = {"server": {"id": origin, "machine": origin},
+                           "labels": got.get("labels") or [],
+                           "panels": got.get("panels") or [],
+                           "facts": got.get("facts") or [],
+                           "images": got.get("images") or [],
+                           "bundles": got.get("bundles") or [],
+                           "tombstones": got.get("tombstones") or []}
+                self.ingest_sync(payload, origin, pulled=True)
+                total += int(got.get("count") or 0)
+                pages += 1
+                since = int(got.get("cursor") or since)
+                self.storage.put(self.NS_META, cursor_key,
+                                 {"origin": origin, "seq": since,
+                                  "updated_at": now_iso()})
+                if not got.get("has_more"):
+                    break
+        return {"ok": True, "origin": origin, "cursor": since,
+                "pulled": total, "pages": pages}
 
     # ── 渲染与服务 ──
     def _locate_panel_file(self, panel: Dict[str, Any]) -> Tuple[str, str]:
@@ -1264,18 +1681,23 @@ class AsyncDashboard:
         """
         meta = panel.get("meta") or {}
         kind = str(panel.get("kind") or "")
+        origin = self.origin_of(panel)
+        origin = "" if origin == self.machine else origin
         if kind == "image":
             tab = str(meta.get("image_tab") or meta.get("tab_key") or "")
             name = str(meta.get("image") or "")
             if tab and name:
-                full, err = self.bundle_file(tab, name)
+                full, err = self.bundle_file(tab, name, origin=origin)
                 if not err and full:
                     return full, ""
         src = str(panel.get("source") or "")
         prefix = "/files/bundles/"
         if not src.startswith(prefix):
             return "", "没有可定位的站内文件"
-        tab, _, tail = src[len(prefix):].partition("/")
+        rel = src[len(prefix):]
+        tab, _, tail = rel.partition("/")
+        if origin and tab == origin:
+            tab, _, tail = tail.partition("/")
         if not tab or not tail:
             return "", "路径不合法"
         keys: List[str] = []
@@ -1291,7 +1713,7 @@ class AsyncDashboard:
             if k2 and not tail.startswith(k2 + "/"):
                 continue
             rel = tail[len(k2) + 1:] if k2 else tail
-            full, err = self.bundle_file(tab, rel, k2)
+            full, err = self.bundle_file(tab, rel, k2, origin)
             if not err and full:
                 return full, ""
         return "", "文件不存在（可能已过期清理）"

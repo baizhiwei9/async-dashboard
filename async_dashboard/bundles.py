@@ -40,6 +40,7 @@ MAX_UNZIP = 64 * 1024 * 1024        # 解压后总大小上限
 MAX_FILES = 500
 MAX_IMAGE = 16 * 1024 * 1024        # 单张图片上限
 TAB_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}$")
+_ORIGIN_RE = TAB_RE
 ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
@@ -334,8 +335,10 @@ class BundleStore:
     def __init__(self, storage, root: str = "", *, max_zip: int = MAX_ZIP,
                  max_unzip: int = MAX_UNZIP, max_files: int = MAX_FILES,
                  max_image: int = MAX_IMAGE,
-                 image_retention_days: int = DEFAULT_IMAGE_RETENTION_DAYS):
+                 image_retention_days: int = DEFAULT_IMAGE_RETENTION_DAYS,
+                 local_machine: str = ""):
         self.storage = storage
+        self.local_machine = str(local_machine or "")
         self.image_retention_days = normalize_retention_days(image_retention_days)
         self.root = os.path.abspath(root or default_root(storage))
         self.max_zip = int(max_zip)
@@ -349,9 +352,16 @@ class BundleStore:
         except OSError:
             pass
 
-    def _lock_for(self, tab: str, key2: str = "") -> threading.Lock:
-        """同一个 (K1, K2) 的解包/恢复串行化，避免两个请求同时写同一个目录。"""
-        key = self._doc_key(tab, key2)
+    def _origin(self, origin: str = "") -> str:
+        origin = str(origin or "").strip()
+        if not origin or origin == self.local_machine:
+            return ""
+        # origin 会拼进磁盘路径；非法名一律当本机，避免 ../ 穿越
+        return origin if _ORIGIN_RE.match(origin) else ""
+
+    def _lock_for(self, tab: str, key2: str = "", origin: str = "") -> threading.Lock:
+        """同一个 (origin, K1, K2) 的解包/恢复串行化，避免两个请求同时写同一个目录。"""
+        key = self._doc_key(tab, key2, origin)
         with self._locks_guard:
             lock = self._locks.get(key)
             if lock is None:
@@ -381,7 +391,7 @@ class BundleStore:
             pass
 
     # ── 目录：K1=tab，K2=页面里的嵌入窗口 ──
-    def _dir(self, tab: str, key2: str = "") -> str:
+    def _dir(self, tab: str, key2: str = "", origin: str = "") -> str:
         """解包目录：K2 为空时仍是 ``<root>/<tab>``（老数据不动）；有 K2 就再下一层。
 
         两级 key 必须落到磁盘上：同一个 tab 下「沪深300 波动率曲面」和
@@ -390,25 +400,45 @@ class BundleStore:
         tab = str(tab or "").strip()
         if not TAB_RE.match(tab):
             raise BundleError("tab 名不合法（字母数字开头，≤64，允许 ._-）")
+        origin = self._origin(origin)
         key2 = str(key2 or "").strip()
         if not key2:
-            return os.path.join(self.root, tab)
+            return os.path.join(self.root, origin, tab) if origin \
+                else os.path.join(self.root, tab)
         if not TAB_RE.match(key2):
             raise BundleError("窗口 key 不合法（字母数字开头，≤64，允许 ._-）：%s" % key2)
-        return os.path.join(self.root, tab, key2)
+        base = os.path.join(self.root, origin) if origin else self.root
+        return os.path.join(base, tab, key2)
 
-    @staticmethod
-    def _doc_key(tab: str, key2: str = "") -> str:
-        """存储里的主键：无 K2 时就是 tab（兼容老数据），有 K2 时 ``tab/key2``。"""
+    def _doc_key(self, tab: str, key2: str = "", origin: str = "") -> str:
+        """存储主键：本机沿用 ``tab[/key2]`` 老格式；外机加 ``<origin>/`` 前缀。"""
         tab = str(tab or "").strip()
         key2 = str(key2 or "").strip()
-        return "%s/%s" % (tab, key2) if key2 else tab
+        base = "%s/%s" % (tab, key2) if key2 else tab
+        origin = self._origin(origin)
+        return "%s/%s" % (origin, base) if origin else base
+
+    def _find_bundle(self, tab: str, key2: str = "", origin: str = ""):
+        """按逻辑 key 找 bundle 文档：先本机，再任意 origin（老调用不带 origin）。"""
+        key2 = str(key2 or "").strip()
+        if origin:
+            doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2, origin))
+            if doc:
+                return doc, self._origin(origin)
+        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
+        if doc:
+            return doc, ""
+        for row in self.storage.list(NS_BUNDLE):
+            if (str(row.get("tab") or "") == str(tab)
+                    and str(row.get("key2") or "") == key2):
+                return row, self._origin(str(row.get("origin") or ""))
+        return None, ""
 
     # ── 写 ──
     def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
             machine: str = "", key2: str = "", server_id: str = "",
             retention_days: int = 0, source: str = "",
-            data_date: str = "") -> Dict[str, Any]:
+            data_date: str = "", origin: str = "") -> Dict[str, Any]:
         """收 HTML 内容：**zip 字节 / gzip / base64（转义）/ 单个 HTML** 自动识别。
 
         value 不该把裸 HTML 直接塞进 JSON，所以这里几种形态都收：
@@ -441,20 +471,21 @@ class BundleStore:
         if kind != "zip":
             # 单 HTML：注入「数据源 ｜ 数据日期」，inject 后的字节才是落盘/入库的那份
             data = inject_data_meta(data, source, data_date)
-        with self._lock_for(tab, key2):
+        owner = self._origin(origin or machine or "")
+        with self._lock_for(tab, key2, owner):
             if kind != "zip":
                 entry, files = self._write_html_entry(tab, key2, data, entry,
-                                                      replace=True)
+                                                      replace=True, origin=owner)
             else:
                 entry, files = self._extract_zip(tab, key2, data, entry,
-                                                 replace=True)
+                                                 replace=True, origin=owner)
         return self._save(tab, data, entry, files, machine, kind, key2=key2,
                           server_id=server_id,
                           retention_days=normalize_bundle_retention(retention_days),
-                          source=source, data_date=data_date)
+                          source=source, data_date=data_date, origin=owner)
 
     def _extract_zip(self, tab: str, key2: str, data: bytes, entry: str,
-                     *, replace: bool = True) -> Tuple[str, int]:
+                     *, replace: bool = True, origin: str = "") -> Tuple[str, int]:
         """解包到 ``<root>/<tab>[/<key2>]``；返回 (入口, 文件数)。
 
         ``replace=True`` 是上传语义：整目录替换。``False`` 是恢复语义：
@@ -465,7 +496,7 @@ class BundleStore:
         except (zipfile.BadZipFile, OSError) as e:
             raise BundleError("不是合法 zip：%s" % e)
 
-        out = self._dir(tab, key2)
+        out = self._dir(tab, key2, origin)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         tmp = tempfile.mkdtemp(prefix=".tmp-", dir=os.path.dirname(out))
         total = files = 0
@@ -515,7 +546,7 @@ class BundleStore:
         return entry, files
 
     def _write_html_entry(self, tab: str, key2: str, data: bytes, entry: str,
-                          *, replace: bool = True) -> Tuple[str, int]:
+                          *, replace: bool = True, origin: str = "") -> Tuple[str, int]:
         """单个 HTML（可能已转义）：直接写成 ``<tab>[/<key2>]/<entry>``，不打包。"""
         entry = _safe_rel(entry or ENTRY_DEFAULT)
         if os.path.splitext(entry)[1].lower() not in (".html", ".htm"):
@@ -523,7 +554,7 @@ class BundleStore:
         head = data[:8192]
         if b"<" not in head or b">" not in head:
             raise BundleError("内容既不是 zip，也不像 HTML")
-        out = self._dir(tab, key2)
+        out = self._dir(tab, key2, origin)
         os.makedirs(os.path.dirname(out), exist_ok=True)
         tmp = tempfile.mkdtemp(prefix=".tmp-", dir=os.path.dirname(out))
         try:
@@ -563,14 +594,17 @@ class BundleStore:
     def _save(self, tab: str, data: bytes, entry: str, files: int,
               machine: str, kind: str, key2: str = "",
               server_id: str = "", retention_days: int = 0,
-              source: str = "", data_date: str = "") -> Dict[str, Any]:
+              source: str = "", data_date: str = "", origin: str = "") -> Dict[str, Any]:
         key2 = str(key2 or "").strip()
+        owner = self._origin(origin or machine or "")
         uploaded_at = _now()
         doc = {"tab": tab, "key2": key2, "entry": entry, "size": len(data),
                "files": files,
                "kind": kind, "sha256": hashlib.sha256(data).hexdigest(),
                "zip_b64": base64.b64encode(data).decode("ascii"),
                "machine": str(machine or ""),
+               "origin": owner or self.local_machine,
+               "key": "%s/%s" % (tab, key2) if key2 else tab,
                "server_id": str(server_id or ""),
                "synced_sha": "", "uploaded_at": uploaded_at,
                "source": str(source or "").strip(),
@@ -580,22 +614,24 @@ class BundleStore:
             doc["expires_at"] = (datetime.now().astimezone()
                                  + timedelta(days=int(retention_days))
                                  ).strftime("%Y-%m-%dT%H:%M:%S%z")
-        self.storage.put(NS_BUNDLE, self._doc_key(tab, key2), doc)
-        return self.info(tab, key2) or {}
+        self.storage.put(NS_BUNDLE, self._doc_key(tab, key2, owner), doc)
+        return self.info(tab, key2, origin=owner) or {}
 
     # ── 从库恢复解包目录（容器重启/临时盘被清后仍能打开网页） ──
-    def restore(self, tab: str, key2: str = "", *, force: bool = False) -> bool:
+    def restore(self, tab: str, key2: str = "", *, force: bool = False,
+                origin: str = "") -> bool:
         """按存储里的 zip_b64 把解包目录补回来；返回是否真的重建过。
 
         磁盘上 ``.extract-meta.json`` 的 sha 与库里一致时直接跳过，所以正常请求
         不会反复解包；只有目录丢了（重启/换容器）才恢复一次。
         """
         key2 = str(key2 or "").strip()
-        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
+        owner = self._origin(origin)
+        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2, owner))
         if not doc or not doc.get("zip_b64"):
             return False
         try:
-            out = self._dir(tab, key2)
+            out = self._dir(tab, key2, owner)
         except BundleError:
             return False
         sha = str(doc.get("sha256") or "")
@@ -611,13 +647,15 @@ class BundleStore:
         except (ValueError, TypeError):
             return False
         entry = str(doc.get("entry") or ENTRY_DEFAULT)
-        with self._lock_for(tab, key2):
+        with self._lock_for(tab, key2, owner):
             if not force and current():
                 return False
             if str(doc.get("kind") or "") == "html":
-                self._write_html_entry(tab, key2, data, entry, replace=False)
+                self._write_html_entry(tab, key2, data, entry, replace=False,
+                                       origin=owner)
             else:
-                self._extract_zip(tab, key2, data, entry, replace=False)
+                self._extract_zip(tab, key2, data, entry, replace=False,
+                                  origin=owner)
         return True
 
     def keys_of(self, tab: str) -> List[str]:
@@ -634,9 +672,10 @@ class BundleStore:
                 out.append(k2)
         return out
 
-    def mark_bundle_synced(self, tab: str, key2: str, sha: str) -> None:
+    def mark_bundle_synced(self, tab: str, key2: str, sha: str,
+                           origin: str = "") -> None:
         """记下推给主站的 sha：内容没变就不重复推。"""
-        key = self._doc_key(tab, key2)
+        key = self._doc_key(tab, key2, origin)
         doc = self.storage.get(NS_BUNDLE, key)
         if doc and str(doc.get("sha256") or "") == str(sha or ""):
             doc["synced_sha"] = str(sha or "")
@@ -645,7 +684,8 @@ class BundleStore:
 
     # ── 图片：不要求 HTML 入口，直接落盘、登记 ──
     def put_images(self, tab: str, items, *, title: str = "",
-                   machine: str = "", server_id: str = "") -> Dict[str, Any]:
+                   machine: str = "", server_id: str = "",
+                   origin: str = "") -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<name>``。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
@@ -660,7 +700,8 @@ class BundleStore:
             items = list(items.items())
         if not items:
             raise BundleError("没有图片")
-        out = os.path.join(self.root, tab)
+        owner = self._origin(origin or machine)
+        out = os.path.join(self.root, owner, tab) if owner else os.path.join(self.root, tab)
         os.makedirs(out, exist_ok=True)
         saved: List[Dict[str, Any]] = []
         for raw_name, data in items:
@@ -680,33 +721,39 @@ class BundleStore:
             with open(tmp, "wb") as f:
                 f.write(body)
             os.replace(tmp, dest)
-            key = "%s/%s" % (tab, rel)
+            base = "%s/%s" % (tab, rel)
+            key = self._doc_key(tab, rel, owner)
             prev = self.storage.get(NS_IMAGE, key) or {}
             doc = {"tab": tab, "name": rel, "size": len(body),
+                   "key": base, "origin": owner or self.local_machine,
                    "sha256": hashlib.sha256(body).hexdigest(),
                    "title": (title or os.path.basename(rel))[:160],
                    "machine": str(machine or ""),
                    "server_id": str(server_id or ""),
                    "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
-            self.storage.put(NS_IMAGE, "%s/%s" % (tab, rel), doc)
+            self.storage.put(NS_IMAGE, key, doc)
             saved.append(doc)
         return {"tab": tab, "images": saved, "count": len(saved)}
 
-    def images(self, tab: str = "", *, server_id: str = "") -> List[Dict[str, Any]]:
-        """登记的图片行；``tab`` 为空就是全部，``server_id`` 用于只挑本机产出的。"""
-        prefix = ("%s/" % tab) if tab else ""
+    def images(self, tab: str = "", *, server_id: str = "",
+               origin: str = "") -> List[Dict[str, Any]]:
+        """登记的图片行；``tab`` 为空就是全部，``origin`` 用于只挑某台机器。"""
         out = []
-        for doc in self.storage.list(NS_IMAGE, prefix):
+        for doc in self.storage.list(NS_IMAGE):
+            if tab and str(doc.get("tab") or "") != str(tab):
+                continue
             if server_id and str(doc.get("server_id") or "") != server_id:
+                continue
+            if origin and self._origin(str(doc.get("origin") or "")) != self._origin(origin):
                 continue
             out.append(doc)
         out.sort(key=lambda d: (str(d.get("tab") or ""), str(d.get("name") or "")))
         return out
 
-    def image_data(self, tab: str, name: str) -> Optional[bytes]:
+    def image_data(self, tab: str, name: str, origin: str = "") -> Optional[bytes]:
         """读回图片原始字节；路径校验复用 :meth:`file`。"""
-        full, err = self.file(tab, name)
+        full, err = self.file(tab, name, origin=origin)
         if err or not full:
             return None
         try:
@@ -715,16 +762,17 @@ class BundleStore:
         except OSError:
             return None
 
-    def mark_image_synced(self, tab: str, name: str, sha: str) -> None:
+    def mark_image_synced(self, tab: str, name: str, sha: str,
+                          origin: str = "") -> None:
         """记下已同步的 sha：同一内容不重复推。"""
-        key = "%s/%s" % (tab, name)
+        key = self._doc_key(tab, name, origin)
         doc = self.storage.get(NS_IMAGE, key)
         if doc and str(doc.get("sha256") or "") == str(sha or ""):
             doc["synced_sha"] = str(sha or "")
             doc["synced_at"] = _now()
             self.storage.put(NS_IMAGE, key, doc)
 
-    def delete_image(self, tab: str, name: str) -> bool:
+    def delete_image(self, tab: str, name: str, origin: str = "") -> bool:
         """删一张图；``tab`` 与 ``name`` 都来自 URL，两个都要校验。
 
         只校验文件名不校验 tab 的话，``DELETE /api/v1/images/..`` 会去删 root
@@ -733,14 +781,14 @@ class BundleStore:
         tab = str(tab or "")
         try:
             rel = _safe_rel(name)
-            base = self._dir(tab)          # tab 也过 TAB_RE，越界抛 BundleError
+            base = self._dir(tab, origin=origin)   # tab 也过 TAB_RE，越界抛 BundleError
         except BundleError:
             return False
         try:
             os.remove(os.path.join(base, rel))
         except OSError:
             pass
-        return self.storage.delete(NS_IMAGE, "%s/%s" % (tab, rel))
+        return self.storage.delete(NS_IMAGE, self._doc_key(tab, rel, origin))
 
     def purge_images(self, days: Optional[int] = None,
                      now: Optional["datetime"] = None) -> Dict[str, Any]:
@@ -763,6 +811,7 @@ class BundleStore:
             ref = ref.astimezone()
         cutoff = ref - timedelta(days=keep_days)
         scanned = removed = kept = failed = 0
+        items: List[Dict[str, Any]] = []
         for doc in self.storage.list(NS_IMAGE):
             scanned += 1
             ts = _parse_ts(doc.get("uploaded_at") or doc.get("updated_at"))
@@ -776,14 +825,18 @@ class BundleStore:
                 continue
             try:
                 ok = self.delete_image(str(doc.get("tab") or ""),
-                                       str(doc.get("name") or ""))
+                                       str(doc.get("name") or ""),
+                                       str(doc.get("origin") or ""))
             except OSError:
                 ok = False
             if ok:
                 removed += 1
+                items.append({"tab": str(doc.get("tab") or ""),
+                              "name": str(doc.get("name") or ""),
+                              "origin": str(doc.get("origin") or "")})
             else:
                 failed += 1
-        return {"days": keep_days,
+        return {"days": keep_days, "removed_items": items,
                 "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "scanned": scanned, "removed": removed, "kept": kept,
                 "failed": failed}
@@ -801,6 +854,7 @@ class BundleStore:
             ref = ref.astimezone()
         scanned = removed = kept = failed = 0
         items: List[Tuple[str, str]] = []
+        scopes: List[Dict[str, Any]] = []
         for doc in self.storage.list(NS_BUNDLE):
             scanned += 1
             expires = _parse_ts(doc.get("expires_at"))
@@ -821,40 +875,51 @@ class BundleStore:
                 continue
             tab = str(doc.get("tab") or "")
             key2 = str(doc.get("key2") or "")
+            origin = str(doc.get("origin") or "")
             try:
-                ok = self.delete(tab, key2)
+                ok = self.delete(tab, key2, origin)
             except OSError:
                 ok = False
             if ok:
                 removed += 1
                 items.append((tab, key2))
+                scopes.append({"tab": tab, "key2": key2, "origin": origin})
             else:
                 failed += 1
         return {"scanned": scanned, "removed": removed, "kept": kept,
-                "failed": failed, "removed_items": items}
+                "failed": failed, "removed_items": items,
+                "removed_scopes": scopes}
 
     # ── 读 ──
-    def info(self, tab: str, key2: str = "") -> Optional[Dict[str, Any]]:
-        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
+    def info(self, tab: str, key2: str = "",
+             origin: str = "") -> Optional[Dict[str, Any]]:
+        doc, found = self._find_bundle(tab, key2)
+        if not doc and origin:
+            doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2, origin))
         if not doc:
             return None
         return {k: v for k, v in doc.items() if k != "zip_b64"}
 
-    def has(self, tab: str, key2: str = "") -> bool:
+    def has(self, tab: str, key2: str = "", origin: str = "") -> bool:
         """这个 K1（或 K1+K2）有没有内容：判重与回告只看 key，不看标题。
 
         ``key2`` 为空时看的是「这个 tab 下有没有任何窗口」（含各 K2 子项），
         因为一个 tab 可以有多个 K2，判断 K1 是否已有时不能只查 tab 主键。
         """
         if key2:
-            return bool(self.storage.get(NS_BUNDLE, self._doc_key(tab, key2)))
+            doc, _ = self._find_bundle(tab, key2)
+            return bool(doc)
         tab = str(tab or "")
-        if self.storage.get(NS_BUNDLE, tab):
-            return True
-        return bool(self.storage.list(NS_BUNDLE, "%s/" % tab))
+        for row in self.storage.list(NS_BUNDLE):
+            if str(row.get("tab") or "") == tab:
+                return True
+        return False
 
-    def data(self, tab: str, key2: str = "") -> Optional[bytes]:
-        doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2))
+    def data(self, tab: str, key2: str = "",
+             origin: str = "") -> Optional[bytes]:
+        doc, found = self._find_bundle(tab, key2)
+        if not doc and origin:
+            doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2, origin))
         if not doc or not doc.get("zip_b64"):
             return None
         try:
@@ -869,7 +934,8 @@ class BundleStore:
         out.sort(key=lambda d: str(d.get("uploaded_at") or ""), reverse=True)
         return out
 
-    def file(self, tab: str, rel: str, key2: str = "") -> Tuple[str, str]:
+    def file(self, tab: str, rel: str, key2: str = "",
+             origin: str = "") -> Tuple[str, str]:
         """解包后的某个文件：返回 (绝对路径, 错误)。路径穿越一律拒绝。
 
         ``key2`` 为空就是 ``<root>/<tab>/<rel>``（老路径），有 K2 就是
@@ -878,20 +944,21 @@ class BundleStore:
         文件不在磁盘上时，先尝试从存储里的 zip_b64 恢复一次再找：网页包本体
         已经落库，容器重启丢了临时盘也能把 tab 页打开。
         """
-        full, err = self._file_existing(tab, rel, key2)
+        full, err = self._file_existing(tab, rel, key2, origin)
         if not err:
             return full, err
-        if err == "文件不存在" and self.restore(tab, key2):
-            return self._file_existing(tab, rel, key2)
+        if err == "文件不存在" and self.restore(tab, key2, origin=origin):
+            return self._file_existing(tab, rel, key2, origin)
         return full, err
 
-    def _file_existing(self, tab: str, rel: str, key2: str = "") -> Tuple[str, str]:
+    def _file_existing(self, tab: str, rel: str, key2: str = "",
+                       origin: str = "") -> Tuple[str, str]:
         try:
             safe = _safe_rel(rel)
         except BundleError as e:
             return "", str(e)
         try:
-            base = self._dir(tab, key2)
+            base = self._dir(tab, key2, origin)
         except BundleError as e:
             return "", str(e)
         full = os.path.realpath(os.path.join(base, safe))
@@ -901,7 +968,7 @@ class BundleStore:
             return "", "文件不存在"
         return full, ""
 
-    def delete(self, tab: str, key2: str = "") -> bool:
+    def delete(self, tab: str, key2: str = "", origin: str = "") -> bool:
         """删一个 K2 窗口；不给 K2 就是删整个 tab（含它下面的所有窗口目录）。
 
         **两条分支都必须先过 ``_dir()`` 校验**：``tab`` 是 URL 里来的，不校验
@@ -911,16 +978,20 @@ class BundleStore:
         """
         tab = str(tab or "")
         key2 = str(key2 or "").strip()
+        owner = self._origin(origin)
         try:
-            target = self._dir(tab, key2)
+            target = self._dir(tab, key2, owner)
         except BundleError:
             return False
         if key2:
             shutil.rmtree(target, ignore_errors=True)
-            return bool(self.storage.delete(NS_BUNDLE, self._doc_key(tab, key2)))
+            return bool(self.storage.delete(NS_BUNDLE,
+                                            self._doc_key(tab, key2, owner)))
         shutil.rmtree(target, ignore_errors=True)
-        for doc in self.storage.list(NS_IMAGE, "%s/" % tab):
-            self.storage.delete(NS_IMAGE, "%s/%s" % (tab, doc.get("name") or ""))
-        for doc in self.storage.list(NS_BUNDLE, "%s/" % tab):
-            self.storage.delete(NS_BUNDLE, self._doc_key(tab, doc.get("key2") or ""))
-        return bool(self.storage.delete(NS_BUNDLE, tab))
+        prefix = ("%s/%s/" % (owner, tab)) if owner else ("%s/" % tab)
+        for doc in self.storage.list(NS_IMAGE, prefix):
+            self.storage.delete(NS_IMAGE, "%s%s" % (prefix, doc.get("name") or ""))
+        for doc in self.storage.list(NS_BUNDLE, prefix):
+            self.storage.delete(NS_BUNDLE,
+                                self._doc_key(tab, doc.get("key2") or "", owner))
+        return bool(self.storage.delete(NS_BUNDLE, self._doc_key(tab, "", owner)))
