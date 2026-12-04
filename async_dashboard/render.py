@@ -884,6 +884,41 @@ def _drop_placeholder_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return out
 
 
+def _is_error_panel(panel: Dict[str, Any]) -> bool:
+    """自检类窗口：收集端读上游失败时注册的报错（如「中心不可达」）。
+
+    新接入端可以显式写 ``meta.role=error``；老窗口按 id 的 ``__err`` 后缀认。
+    """
+    meta = panel.get("meta") or {}
+    if str(meta.get("role") or "") == "error":
+        return True
+    return str(panel.get("id") or "").endswith("__err")
+
+
+def _drop_superseded_errors(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """拿到新数据后，过期的报错窗口不再显示。
+
+    中心自检先失败注册了「中心不可达」，下一次采集成功后注册了「机器清单」；
+    主站没有删窗口的接口，两条会一直并存在同一个标签里，用户看到的是
+    已经过时的报错。同一标签里只要有一个**更新更晚**的正常窗口，比它旧的
+    报错就不再渲染；没有新数据的真实报错（整条标签只有报错）仍然保留，
+    不会把故障藏起来。
+    """
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = list(tab.get("panels") or [])
+        stamps = [_panel_stamp(p) for p in panels
+                  if not _is_error_panel(p) and _panel_stamp(p)]
+        latest = max(stamps) if stamps else ""
+        kept = [p for p in panels
+                if not (_is_error_panel(p) and latest and _panel_stamp(p)
+                        and _panel_stamp(p) < latest)]
+        row = dict(tab)
+        row["panels"] = kept
+        out.append(row)
+    return out
+
+
 def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """隐藏联调用的探针标签（``zz_`` 前缀），它们不是任务产出。"""
     return [t for t in tabs
@@ -926,9 +961,9 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     # 它只能用标签所属机器的清单管自己推的窗口；拆分之后每组都挂着一份本机
     # 清单，远处的机器组会被整组误删（DockerMate 推的窗口就全没了）。
     tabs = _drop_test_tabs(_drop_retired_tabs(_drop_placeholder_panels(
-        _drop_undated_when_dated(_dedupe_panels(_drop_old_dated_panels(
-            _split_by_machine(_drop_stale_panels(
-                _drop_legacy_pending(state.get("tabs") or [])))))))))
+        _drop_superseded_errors(_drop_undated_when_dated(_dedupe_panels(
+            _drop_old_dated_panels(_split_by_machine(_drop_stale_panels(
+                _drop_legacy_pending(state.get("tabs") or []))))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")
