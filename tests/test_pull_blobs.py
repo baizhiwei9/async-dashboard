@@ -269,3 +269,27 @@ def test_pull_without_fetch_blob_sync_reports_honestly(tmp_path):
     got = peer.pull_once("A")
     assert got["ok"] is False
     assert "fetch_blob_sync" in got["error"]
+
+def test_legacy_rows_without_key_are_backfilled():
+    """#47 之前的行没有 key：也要能补 seq，不能因为缺 key 被静默丢掉。"""
+    main = _dash(bundle_root=None)
+    main.storage.put(main.NS_BUNDLE, "stock/old", {
+        "tab": "stock", "key2": "old", "origin": "A", "machine": "A",
+        "sha256": hashlib.sha256(b"PK").hexdigest(), "size": 2,
+        "entry": "index.html", "files": 1, "kind": "html"})
+    got = main.changes("A", 0)
+    assert len(got["bundles"]) == 1 and got["bundles"][0]["seq"] > 0
+    assert main.storage.get(main.NS_BUNDLE, "stock/old")["key"] == "stock/old"
+
+
+def test_legacy_unprefixed_remote_row_is_migrated_not_duplicated():
+    """外机老行是无前缀 key：补 seq 后要迁到 <origin>/ 前缀，不能留两条。"""
+    main = _dash(machine="main", server_id="main")   # 模拟主站
+    main.storage.put(main.NS_BUNDLE, "stock/old", {
+        "tab": "stock", "key2": "old", "machine": "A",
+        "sha256": hashlib.sha256(b"PK").hexdigest(), "size": 2,
+        "entry": "index.html", "files": 1, "kind": "html"})
+    got = main.changes("A", 0)
+    assert len(got["bundles"]) == 1 and got["bundles"][0]["seq"] > 0
+    assert main.storage.get(main.NS_BUNDLE, "A/stock/old")
+    assert main.storage.get(main.NS_BUNDLE, "stock/old") is None

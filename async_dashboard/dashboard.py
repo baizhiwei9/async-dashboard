@@ -382,17 +382,37 @@ class AsyncDashboard:
         ``BundleStore`` 落库的网页包/图片行没有 seq（只有 ``uploaded_at``），
         ``changes()`` 按 ``seq > since`` 过滤时会被静默丢掉——pull 端因此连
         元数据都收不到。补一次就固化在文档里，后续不会重复补。
+
+        #47 之前的行连 ``key`` 都没有；这里按 tab/key2 / tab/name 现推，
+        并把无前缀的老行删掉，避免补完后同一份包在库里有两条（#48 同类）。
         """
         base = str(doc.get("key") or "").strip("/")
         if not base:
+            tab = str(doc.get("tab") or "").strip()
+            if ns == self.NS_BUNDLE and tab:
+                key2 = str(doc.get("key2") or "").strip()
+                base = "%s/%s" % (tab, key2) if key2 else tab
+            elif ns == self.NS_IMAGE and tab:
+                name = str(doc.get("name") or "").strip()
+                if name:
+                    base = "%s/%s" % (tab, name)
+        if not base:
             return 0
         origin = self.origin_of(doc, self.machine)
+        scoped = self._scoped_key(base, origin)
+        legacy = None
+        if scoped != base:
+            cand = self.storage.get(ns, base)
+            if cand and self.origin_of(cand) == origin:
+                legacy = cand
         seq = self._next_seq(origin)
         try:
-            self.storage.put(ns, self._scoped_key(base, origin),
-                             dict(doc, seq=seq, origin=origin))
+            self.storage.put(ns, scoped,
+                             dict(doc, key=base, seq=seq, origin=origin))
         except Exception:                                      # noqa: BLE001
             return 0
+        if legacy is not None and int(legacy.get("seq") or 0) <= seq:
+            self.storage.delete(ns, base)
         return seq
 
     def _touch_seq(self, ns: str, base: str, origin: str = "") -> int:
