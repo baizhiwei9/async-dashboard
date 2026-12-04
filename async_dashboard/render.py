@@ -919,6 +919,33 @@ def _drop_superseded_errors(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _is_non_data_panel(panel: Dict[str, Any]) -> bool:
+    """操作入口/提示类窗口：它们不是数据，不占版面。
+
+    雪球没有登录态时收集端会注册「扫码登录」入口；任务停用后这个入口既没有
+    数据、又一直提示去扫码。新接入端写 ``meta.artifact``，老窗口按 id 的
+    ``__login`` 后缀认。
+    """
+    meta = panel.get("meta") or {}
+    if str(meta.get("artifact") or "") in ("login", "notice", "instruction"):
+        return True
+    return str(panel.get("id") or "").endswith("__login")
+
+
+def _drop_non_data_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """没有数据的提示窗口不再渲染；整个标签只剩提示的，连标签一起藏掉。"""
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = list(tab.get("panels") or [])
+        kept = [p for p in panels if not _is_non_data_panel(p)]
+        if panels and not kept:
+            continue
+        row = dict(tab)
+        row["panels"] = kept
+        out.append(row)
+    return out
+
+
 def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """隐藏联调用的探针标签（``zz_`` 前缀），它们不是任务产出。"""
     return [t for t in tabs
@@ -961,9 +988,10 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     # 它只能用标签所属机器的清单管自己推的窗口；拆分之后每组都挂着一份本机
     # 清单，远处的机器组会被整组误删（DockerMate 推的窗口就全没了）。
     tabs = _drop_test_tabs(_drop_retired_tabs(_drop_placeholder_panels(
-        _drop_superseded_errors(_drop_undated_when_dated(_dedupe_panels(
-            _drop_old_dated_panels(_split_by_machine(_drop_stale_panels(
-                _drop_legacy_pending(state.get("tabs") or []))))))))))
+        _drop_non_data_panels(_drop_superseded_errors(
+            _drop_undated_when_dated(_dedupe_panels(
+                _drop_old_dated_panels(_split_by_machine(_drop_stale_panels(
+                    _drop_legacy_pending(state.get("tabs") or [])))))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")

@@ -213,6 +213,19 @@ def html_entry_has_content(path: str, limit: int = 262144) -> Tuple[bool, str]:
     plain = re.sub(r"(?s)<[^>]+>", " ", body)
     plain = re.sub(r"&[a-zA-Z#0-9]+;", " ", plain)
     plain = " ".join(plain.split())
+    # 只是把数据文件/日志转储成页面的「报告」：标题行写着 xxx.json / xxx.log
+    # 这类数据文件名，正文只有一张 kv 表或一段 pre，没有标题/段落/图表。
+    # 这种页面点开就是把 JSON 摊平给人看，没有可读结论，不该占用版面。
+    sub = re.search(r'(?is)<div\s+class=["\']sub["\'][^>]*>(.*?)</div>', body)
+    if sub:
+        sub_text = " ".join(re.sub(r"(?s)<[^>]+>", " ", sub.group(1)).split())
+        is_data_file = re.search(
+            r"(?i)\.(json|csv|tsv|log|txt|xlsx?|parquet)\b", sub_text)
+        has_report_body = re.search(
+            r"(?is)<(h[1-6]|p|blockquote|ul|ol|figure|img|svg|canvas|"
+            r"video|audio)\b", body)
+        if is_data_file and not has_report_body:
+            return False, "只是数据文件转储，不是可读报告"
     if plain or media or external_script:
         return True, ""
     return False, "页面没有可显示的内容"
