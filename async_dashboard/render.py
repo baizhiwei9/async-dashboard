@@ -630,12 +630,18 @@ def _panel_stamp(panel: Dict[str, Any]) -> str:
 
 
 def _panel_stem(panel: Dict[str, Any]) -> str:
-    """窗口 id 去掉日期和尾部 hash：同一张日报每天推上来能归到一组。"""
+    """窗口 id 去掉日期和尾部 hash：同一张日报每天推上来能归到一组。
+
+    只去 ``__YYYYMMDD`` 和尾部 hash，**不去任务名里的数字**：``hs300`` / ``hs500``、
+    ``v5`` / ``v6`` 是不同任务，去掉数字会被 ``_dedupe_panels`` 误合并成一个。
+    """
     pid = str(panel.get("id") or "")
     if pid.startswith("img__"):
         pid = pid.split("__", 2)[-1]
-    pid = re.sub(r"_[0-9a-f]{6,}$", "", pid)
-    return re.sub(r"\d+", "", pid)
+    # 日期后缀：__YYYYMMDD（按日归档）、_YYYYMMDD / _YYYY-MM-DD（图片按日命名）
+    pid = re.sub(r"__\d{8}$", "", pid)
+    pid = re.sub(r"_(?:\d{8}|\d{4}-\d{2}-\d{2})$", "", pid)
+    return re.sub(r"_[0-9a-f]{6,}$", "", pid)
 
 
 def _panel_base_stem(panel: Dict[str, Any]) -> str:

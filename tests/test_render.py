@@ -126,6 +126,48 @@ def test_dedupe_within_same_day_keeps_latest():
     assert html.count('id="panel-t__report__%s"' % d) == 1
 
 
+def test_dedupe_keeps_digit_task_names_apart():
+    """hs300 / hs500 只差数字，不能被 stem 归一成同一个窗口。"""
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("hs300__report__%s" % d, "报告", iso + " 16:00"),
+        _htmlzip("hs500__report__%s" % d, "报告", iso + " 16:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-hs300__report__%s"' % d in html
+    assert 'id="panel-hs500__report__%s"' % d in html
+
+
+def test_v5_v6_signals_not_merged():
+    """v5 / v6 只差数字，不能被 stem 归一成同一个窗口。"""
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("v5_signal__report__%s" % d, "信号", iso + " 16:00"),
+        _htmlzip("v6_signal__report__%s" % d, "信号", iso + " 16:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-v5_signal__report__%s"' % d in html
+    assert 'id="panel-v6_signal__report__%s"' % d in html
+
+
+def test_undated_other_index_not_hidden():
+    """hs300 的无日期旧窗口，不应被 hs500 的按日窗口当成同基名藏掉。"""
+    from async_dashboard.render import _cst_today
+    d = _day(_cst_today(), 0)
+    iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
+    tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
+        _htmlzip("hs300__report", "报告", iso + " 08:00"),
+        _htmlzip("hs500__report__%s" % d, "报告", iso + " 16:00"),
+    ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'id="panel-hs300__report"' in html
+    assert 'id="panel-hs500__report__%s"' % d in html
+
+
 def test_undated_hidden_when_dated_exists():
     from async_dashboard.render import _cst_today
     d = _day(_cst_today(), 0)
