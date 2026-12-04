@@ -248,7 +248,7 @@ class DashboardAPI:
                                                 "/api/v1/sync", "/api/v1/drain",
                                                 "/api/v1/changes",
                                                 "/api/v1/bundles", "/api/v1/embeds",
-                                                "/api/v1/images",
+                                                "/api/v1/images", "/api/v1/blobs/<sha256>",
                                                 "/api/v1/write-status",
                                                 "/api/v1/events",
                                                 "/files/bundles/<tab>/<path>",
@@ -261,6 +261,8 @@ class DashboardAPI:
             if not self._read_ok(req):
                 return Response.error("密钥/token 不对", 401)
             return Response.json({"ok": True, **self.dash.write_busy()})
+        if path.startswith("/api/v1/blobs") or path.startswith("/api/blobs"):
+            return await self._blobs(req)
         if path.startswith("/api/v1/images") or path.startswith("/api/images"):
             return await self._images(req)
         if path.startswith("/api/v1/embeds") or path.startswith("/api/embeds"):
@@ -800,6 +802,31 @@ class DashboardAPI:
             return Response.error("需要 /assets/private/<task_key>/<文件>", 400)
         task_key, file_rel = rel.split("/", 1)
         return await self._private_file(task_key, file_rel)
+
+    async def _blobs(self, req: Request) -> Response:
+        """``GET /api/v1/blobs/<sha256>``：按内容寻址取文件本体（pull 方向）。
+
+        变更流（``/changes``）只带元数据，对端据此拿 ``sha256`` 来这里要字节：
+        一次请求一份内容，多台机器/多个窗口引用同一份时天然去重，拿回去还能
+        就地核 sha。只读，鉴权与其它读接口一致；没有这个接口的老对端回 404，
+        pull 端据此报 ``unsupported``。
+        """
+        if req.method != "GET":
+            return Response.error("只支持 GET", 405)
+        if not self._read_ok(req):
+            return Response.error("密钥/token 不对", 401)
+        parts = _split(req.path)
+        sha = (parts[-1] if parts else "").strip().lower()
+        if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            return Response.error("sha256 格式不对（需要 64 位十六进制）", 400)
+        got = await asyncio.to_thread(self.dash.blob, sha)
+        if not got:
+            return Response.error("没有这个 blob", 404)
+        return Response(status=200, body=got["data"],
+                        headers={"Content-Type": got.get("content_type")
+                                                or "application/octet-stream",
+                                 "X-Content-Sha256": got["sha256"],
+                                 "Cache-Control": "no-cache"})
 
     async def _bundle_file(self, req: Request) -> Response:
         """解包后的静态文件：``/files/bundles/<tab>/[<K2>/]<path>``。

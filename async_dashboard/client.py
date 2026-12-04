@@ -216,6 +216,29 @@ class DashboardClient:
                              {"origin": origin or None,
                               "since": int(since), "limit": int(limit)})
 
+    def fetch_blob_sync(self, sha: str) -> Dict[str, Any]:
+        """按 sha256 取文件本体（pull 方向，issue #53）。
+
+        走 ``GET /api/v1/blobs/<sha256>``，回原始字节：``{ok, data, status}``。
+        对端是老版本（没这个接口）时 404 → ``unsupported``，调用方据此把
+        「取不到本体」如实报出来，而不是假装同步成功。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        sha = str(sha or "").strip().lower()
+        if len(sha) != 64:
+            return {"ok": False, "error": "sha256 格式不对", "bad_sha": True}
+        req = urllib.request.Request(self.base + "/api/v1/blobs/" + sha,
+                                     method="GET", headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 15.0)) as r:
+                return {"ok": True, "status": int(getattr(r, "status", 200) or 200),
+                        "data": r.read()}
+        except urllib.error.HTTPError as e:
+            return self._http_error(e, "blob")
+        except Exception as e:                                     # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
     async def publish(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return await self.post("/api/v1/publish", payload)
 

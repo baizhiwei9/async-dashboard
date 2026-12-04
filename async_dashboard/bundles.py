@@ -22,6 +22,7 @@ import hashlib
 import html as _html
 import io
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -41,6 +42,7 @@ MAX_FILES = 500
 MAX_IMAGE = 16 * 1024 * 1024        # 单张图片上限
 TAB_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,63}$")
 _ORIGIN_RE = TAB_RE
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")     # 内容寻址：只认小写十六进制 sha256
 ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
@@ -939,6 +941,109 @@ class BundleStore:
             return base64.b64decode(doc["zip_b64"])
         except (ValueError, TypeError):
             return None
+
+    # ── 内容寻址：按 sha256 取/收文件本体（pull 方向，issue #53） ──
+    def blob(self, sha: str) -> Optional[Dict[str, Any]]:
+        """按 sha256 找文件本体：先网页包、后图片，返回 ``None`` 表示没有。
+
+        变更流（``/changes``）只带元数据、不带 ``zip_b64``，pull 端要补文件就
+        按内容摘要来要：同一份内容多台机器只传一次，拿回去还能就地自校验。
+        网页包取库里存的 ``zip_b64``（原始 zip 才是可校验的本体，磁盘上只有
+        解包后的散文件）；图片取落盘文件。
+        """
+        sha = str(sha or "").strip().lower()
+        if not _SHA_RE.match(sha):
+            return None
+        for doc in self.storage.list(NS_BUNDLE):
+            if str(doc.get("sha256") or "").lower() != sha:
+                continue
+            raw = doc.get("zip_b64")
+            if not raw:
+                continue
+            try:
+                data = base64.b64decode(raw)
+            except (ValueError, TypeError):
+                continue
+            if hashlib.sha256(data).hexdigest() != sha:
+                continue
+            return {"kind": "bundle", "tab": str(doc.get("tab") or ""),
+                    "key2": str(doc.get("key2") or ""),
+                    "origin": str(doc.get("origin") or ""), "sha256": sha,
+                    "entry": str(doc.get("entry") or ENTRY_DEFAULT),
+                    "data": data, "content_type": "application/zip"}
+        for doc in self.storage.list(NS_IMAGE):
+            if str(doc.get("sha256") or "").lower() != sha:
+                continue
+            tab = str(doc.get("tab") or "")
+            name = str(doc.get("name") or "")
+            origin = str(doc.get("origin") or "")
+            data = self.image_data(tab, name, origin=origin)
+            if not data or hashlib.sha256(data).hexdigest() != sha:
+                continue
+            return {"kind": "image", "tab": tab, "name": name,
+                    "origin": origin, "sha256": sha, "data": data,
+                    "content_type": (mimetypes.guess_type(name)[0]
+                                     or "application/octet-stream")}
+        return None
+
+    def adopt_bundle(self, tab: str, key2: str, data: bytes, *,
+                     origin: str = "") -> bool:
+        """把对端拉来的 zip 收进库并解包；只补本体，不动元数据行。
+
+        ``seq`` / ``uploaded_at`` / ``synced_sha`` 一律保持原样：pull 来的东西
+        不该被当成「本机产出」再回推给上游，也不该改写对端的变更序号。
+        """
+        try:
+            self._dir(tab, key2, origin)      # tab / K2 / origin 在这里过 TAB_RE
+        except BundleError:
+            return False
+        body = bytes(data or b"")
+        if not body or len(body) > self.max_zip:
+            return False
+        key = self._doc_key(tab, key2, origin)
+        doc = self.storage.get(NS_BUNDLE, key)
+        if not doc:
+            return False
+        sha = hashlib.sha256(body).hexdigest()
+        if str(doc.get("sha256") or "").lower() not in ("", sha):
+            return False
+        doc = dict(doc, sha256=sha, size=len(body),
+                   zip_b64=base64.b64encode(body).decode("ascii"))
+        self.storage.put(NS_BUNDLE, key, doc)
+        self.restore(tab, key2, force=True, origin=self._origin(origin))
+        return True
+
+    def adopt_image(self, tab: str, name: str, data: bytes, *,
+                    origin: str = "") -> bool:
+        """把对端拉来的图片写进 ``<root>/<origin>/<tab>/<name>``（pull 方向用）。"""
+        try:
+            self._dir(tab, "", origin)
+            rel = _safe_rel(name)
+        except BundleError:
+            return False
+        if os.path.splitext(rel)[1].lower() not in IMAGE_EXT:
+            return False
+        body = bytes(data or b"")
+        if not body or len(body) > self.max_image:
+            return False
+        key = self._doc_key(tab, rel, origin)
+        doc = self.storage.get(NS_IMAGE, key)
+        if not doc:
+            return False
+        sha = hashlib.sha256(body).hexdigest()
+        if str(doc.get("sha256") or "").lower() not in ("", sha):
+            return False
+        owner = self._origin(origin)
+        out = (os.path.join(self.root, owner, tab) if owner
+               else os.path.join(self.root, tab))
+        dest = os.path.join(out, rel)
+        os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
+        tmp = dest + ".tmp.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(body)
+        os.replace(tmp, dest)
+        self.storage.put(NS_IMAGE, key, dict(doc, sha256=sha, size=len(body)))
+        return True
 
     def browse(self) -> List[Dict[str, Any]]:
         out = []
