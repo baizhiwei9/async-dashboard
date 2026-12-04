@@ -181,7 +181,8 @@ def test_undated_hidden_when_dated_exists():
     assert 'id="panel-vol_surface_vix__report__%s"' % d in html
 
 
-def test_undated_login_panel_survives_dated():
+def test_login_panel_not_rendered_with_dated_report():
+    """扫码登录只是操作入口，不是数据；任务停用后不该再占版面。"""
     from async_dashboard.render import _cst_today
     d = _day(_cst_today(), 0)
     iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
@@ -192,7 +193,8 @@ def test_undated_login_panel_survives_dated():
          "meta": {"task": "xq_watch", "artifact": "login"}},
     ]}]
     html = render_dashboard(_state(tabs))
-    assert 'id="panel-xq_watch__login"' in html
+    assert 'id="panel-xq_watch__login"' not in html
+    assert 'id="panel-xq_watch__report__%s"' % d in html
 
 
 def test_old_dated_panels_dropped():

@@ -43,6 +43,21 @@ def test_put_bundle_accepts_image_only_page():
     assert info["tab"] == "ok"
 
 
+def test_put_bundle_rejects_raw_data_dump():
+    html = ('<html><body><div class="sub">20261203_vol_surface.json'
+            ' · 12-03 08:04</div><table class="kv"><tr><th>date</th>'
+            '<td>2026-12-03</td></tr></table></body></html>')
+    with pytest.raises(BundleError):
+        _dash().put_bundle("dump", html.encode("utf-8"))
+
+
+def test_put_bundle_accepts_markdown_report():
+    html = ('<html><body><div class="sub">card.md · 12-03 10:47</div>'
+            '<h2>结构因子日报</h2><p>正文</p></body></html>')
+    info = _dash().put_bundle("rep", html.encode("utf-8"))
+    assert info["tab"] == "rep"
+
+
 # ── 2. 渲染时同名窗口只留最近一版 ────────────────────────────
 def test_render_keeps_latest_of_same_daily_panel():
     def img(pid, day):
@@ -144,3 +159,44 @@ def test_render_hides_error_marked_by_role():
     ok = _center_panel("probe__ok", "读取正常", "2026-12-04T08:11:33+0800")
     html = render_dashboard(_state([_center_tab([err, ok])]))
     assert "PROBE_FAILED_MARK" not in html
+
+
+# ── 5. 操作入口/提示窗口没有数据，不上页面 ───────────────────
+def _stock_panel(pid, title, *, content, artifact=None):
+    meta = {"task": pid.split("__", 1)[0]}
+    if artifact:
+        meta["artifact"] = artifact
+    return {"id": pid, "label_id": "p_stock", "title": title, "kind": "html",
+            "content": content, "order": 1, "server_id": "main",
+            "machine": "main", "updated_at": "2026-12-04T08:48:08+0800",
+            "meta": meta}
+
+
+def test_render_hides_login_panel_but_keeps_data():
+    tab = {"id": "p_stock", "title": "股票", "order": 1, "server_id": "main",
+           "machine": "main",
+           "panels": [_stock_panel("xq_watch__login", "雪球扫码登录",
+                                   content="LOGIN_MARK", artifact="login"),
+                      _stock_panel("report", "日报", content="REPORT_MARK")]}
+    html = render_dashboard(_state([tab]))
+    assert "LOGIN_MARK" not in html
+    assert "REPORT_MARK" in html
+
+
+def test_render_hides_login_panel_by_id_suffix():
+    tab = {"id": "p_stock", "title": "股票", "order": 1, "server_id": "main",
+           "machine": "main",
+           "panels": [_stock_panel("xq_watch__login", "雪球扫码登录",
+                                   content="LOGIN_MARK")]}
+    html = render_dashboard(_state([tab]))
+    assert "LOGIN_MARK" not in html
+
+
+def test_render_drops_tab_with_only_login_panel():
+    tab = {"id": "p_xq", "title": "雪球", "order": 1, "server_id": "main",
+           "machine": "main",
+           "panels": [_stock_panel("xq_watch__login", "雪球扫码登录",
+                                   content="LOGIN_MARK")]}
+    html = render_dashboard(_state([tab]))
+    assert "LOGIN_MARK" not in html
+    assert "雪球扫码登录" not in html
