@@ -1673,6 +1673,14 @@ class AsyncDashboard:
             return {"ok": False, "skipped": "no upstream", "pulled": 0}
         if self.sync_mode not in ("pull", "both"):
             return {"ok": False, "skipped": "sync_mode=%s" % self.sync_mode}
+        # pull_once 是同步方法（sync_once/sync_worker 都在同步上下文里调），
+        # 必须用同步版请求；直接调 DashboardClient.pull_changes（async def）
+        # 拿到的是 coroutine，后面 .get() 会 AttributeError，整条 pull 方向
+        # 每轮都失败、还被 sync_once 的 try/except 吞成 "ok: False"。
+        fetch = getattr(self.client, "pull_changes_sync", None)
+        if not fetch:
+            return {"ok": False, "error": "client 缺少 pull_changes_sync"
+                    "（pull_once 是同步调用，不能直接 await async 请求）"}
         origin = str(origin or (self.pull_origins[0] if self.pull_origins
                                 else self.machine))
         cursor_key = "pull_cursor/%s" % origin
@@ -1681,7 +1689,7 @@ class AsyncDashboard:
         pages = 0
         with self._pull_lock:
             while pages < max(1, int(max_pages)):
-                got = self.client.pull_changes(origin, since, limit)
+                got = fetch(origin, since, limit)
                 if not got.get("ok"):
                     return {"ok": False, "origin": origin, "since": since,
                             "pulled": total, "error": got.get("error")

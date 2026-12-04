@@ -101,7 +101,13 @@ def test_changes_cursor_and_pull_direction():
             self.source = source
             self.calls = []
 
-        def pull_changes(self, origin="", since=0, limit=500):
+        # 真实 DashboardClient 是 async pull_changes + sync pull_changes_sync；
+        # pull_once 是同步方法，只能走后者。这里同时定义两个，async 那个
+        # 一旦被调用就报错，防止回归。
+        async def pull_changes(self, origin="", since=0, limit=500):
+            raise AssertionError("pull_once 不能直接调用 async pull_changes")
+
+        def pull_changes_sync(self, origin="", since=0, limit=500):
             self.calls.append((origin, since, limit))
             got = self.source.changes(origin, since, limit)
             return {"ok": True, **got}
@@ -251,3 +257,17 @@ def test_push_tombstone_cannot_delete_other_origin():
                         "origin": "B", "seq": 99}]}, "A")
     assert [p["id"] for p in main.panels_of("stock", origin="B")] == ["hs300"]
     assert main.panels_of("stock", origin="A") == []
+
+
+def test_pull_once_requires_sync_client_method():
+    """只有 async pull_changes 的客户端要明确报错，不能把 coroutine 当 dict 用。"""
+    class AsyncOnly:
+        async def pull_changes(self, origin="", since=0, limit=500):
+            return {"ok": True}
+
+    peer = _dash(role="distributed", server_id="peer", machine="peer",
+                 sync_mode="pull", pull_origins=["A"])
+    peer.client = AsyncOnly()
+    got = peer.pull_once("A")
+    assert got["ok"] is False
+    assert "pull_changes_sync" in got["error"]
