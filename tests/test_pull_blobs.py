@@ -77,6 +77,14 @@ class Peer:
         return {"ok": True, "data": data, "status": 200}
 
 
+def _make_due(peer, sha, origin="A"):
+    """把 pending 的下次重试时间拨到过去：测试里不必真等退避（issue #55）。"""
+    key = "%s/%s" % (origin, sha)
+    rec = dict(peer.storage.get(peer.NS_PENDING, key) or {})
+    rec["next_retry_at"] = "2000-01-01T00:00:00+0800"
+    peer.storage.put(peer.NS_PENDING, key, rec)
+
+
 # ── 验收 1：纯 pull 节点能打开对端文件 ──────────────────────────
 def test_pull_downloads_bundle_and_image_bytes(tmp_path):
     main = _dash(bundle_root=str(tmp_path / "a"))
@@ -150,21 +158,26 @@ def test_truncated_blob_is_rejected_and_retried(tmp_path):
     peer.client = bridge
 
     bad = peer.pull_once("A")
-    assert bad["ok"] is False
-    assert "sha256" in json.dumps(bad["blobs"], ensure_ascii=False)
-    assert bad["cursor"] == 0                    # 游标没推进
-    assert peer.storage.get(peer.NS_META, "pull_cursor/A") is None
+    # 截断的包不落盘；但不能因此把游标卡死（issue #55）：标 degraded、游标照走
+    assert bad["ok"] is True and bad["degraded"] is True
+    assert bad["cursor"] > 0
+    assert bad["pending"]["count"] == 1
     assert peer.bundle_file("stock", "index.html", "hs300", "A")[1]   # 仍然打不开
     doc = peer.storage.get(peer.NS_BUNDLE, "A/stock/hs300") or {}
     assert not doc.get("zip_b64")                # 半截数据没落库
+    pend = peer.pending_blobs("A")
+    assert pend and pend[0]["sha"] == sha and pend[0]["attempts"] == 1
+    assert "sha256" in pend[0]["last_error"]
 
-    # 下一轮对端正常返回：同一页重试成功，游标才前进
+    # 下一轮对端正常返回：pending 到期后补到本体，pending 清掉
     bridge.truncate.clear()
+    _make_due(peer, sha)                     # 模拟退避时间已过
     good = peer.pull_once("A")
-    assert good["ok"], good
+    assert good["ok"] and good["degraded"] is False
     assert good["cursor"] > 0
     full, err = peer.bundle_file("stock", "index.html", "hs300", "A")
     assert not err and "retry" in open(full, encoding="utf-8").read()
+    assert peer.pending_blobs("A") == []
 
 
 # ── 验收 3：同一 sha 只传一次 ──────────────────────────────────
@@ -256,7 +269,7 @@ def test_blob_api_auth_and_shape(tmp_path):
 
 
 def test_pull_without_fetch_blob_sync_reports_honestly(tmp_path):
-    """对端还是旧版（没有 /api/v1/blobs）：如实报错，不当成同步成功。"""
+    """对端还是旧版（没有 /api/v1/blobs）：如实标 degraded，不假装拿到文件。"""
     main = _dash(bundle_root=str(tmp_path / "a"))
     main.put_bundle("stock", _zip("<h1>old</h1>"), panel="hs300")
 
@@ -267,8 +280,12 @@ def test_pull_without_fetch_blob_sync_reports_honestly(tmp_path):
     peer = _peer(bundle_root=str(tmp_path / "b"))
     peer.client = OldPeer()
     got = peer.pull_once("A")
-    assert got["ok"] is False
-    assert "fetch_blob_sync" in got["error"]
+    # 结构照常同步（不卡死），但文件通道缺失必须明说，不能装作同步成功
+    assert got["ok"] is True
+    assert got["degraded"] is True
+    assert got["blob_channel"] == "unsupported"
+    assert got["pending"]["count"] == 1
+    assert "fetch_blob_sync" in peer.pending_blobs("A")[0]["last_error"]
 
 def test_legacy_rows_without_key_are_backfilled():
     """#47 之前的行没有 key：也要能补 seq，不能因为缺 key 被静默丢掉。"""
