@@ -172,3 +172,74 @@ def test_pull_replace_removes_stale_files(tmp_path):
     # 旧版本独有资源必须一起清掉，不能留在磁盘上继续可访问
     gone, err2 = peer.bundle_file("stock", "old.js", "hs300", "A")
     assert err2 == "文件不存在" and not gone
+
+
+# ── 5. 失败按轮去重：同 sha 多引用/跨页不重复记 attempts（#56 收尾）──
+def test_shared_sha_failure_counts_one_attempt(tmp_path):
+    """6 处引用同一 sha、源端截断：一次 pull 只算 1 次失败，不直接 degraded。"""
+    main = _dash(bundle_root=str(tmp_path / "a"))
+    zip_body = _zip("<h1>shared</h1>")
+    sha = hashlib.sha256(zip_body).hexdigest()
+    for i in range(6):
+        main.put_bundle("t%d" % i, zip_body)
+
+    peer = _peer(bundle_root=str(tmp_path / "b"))
+    bridge = Peer(main)
+    bridge.truncate.add(sha)
+    peer.client = bridge
+    got = peer.pull_once("A")
+
+    assert got["ok"] is True and got["degraded"] is True
+    assert bridge.blob_calls.count(sha) == 1
+    pend = peer.pending_blobs("A")
+    assert len(pend) == 1
+    assert pend[0]["attempts"] == 1              # 不是 6
+    assert pend[0]["degraded"] is False
+    assert "sha256" in pend[0]["last_error"]      # 真实原因不被“同一 sha”盖掉
+
+
+def test_cross_page_shared_failure_fetched_once(tmp_path):
+    """同 sha 分布在两页、失败：也只请求一次、只记 1 次 attempts。"""
+    main = _dash(bundle_root=str(tmp_path / "a"))
+    zip_body = _zip("<h1>cross-bad</h1>")
+    sha = hashlib.sha256(zip_body).hexdigest()
+    main.put_bundle("t1", zip_body, panel="p1")
+    main.put_bundle("t2", zip_body)
+
+    peer = _peer(bundle_root=str(tmp_path / "b"))
+    bridge = Peer(main)
+    bridge.truncate.add(sha)
+    peer.client = bridge
+    got = peer.pull_once("A", limit=1, max_pages=50)
+
+    assert got["pages"] > 1
+    assert bridge.blob_calls.count(sha) == 1      # 失败也跨页去重
+    pend = peer.pending_blobs("A")
+    assert len(pend) == 1 and pend[0]["attempts"] == 1
+
+
+# ── 6. 被新版本替换的旧 sha：pending 直接清掉，不再假 degraded（#56 收尾）──
+def test_superseded_pending_is_cleared(tmp_path):
+    main = _dash(bundle_root=str(tmp_path / "a"))
+    v1 = _zip("<h1>v1</h1>")
+    v2 = _zip("<h1>v2</h1>")
+    sha1 = hashlib.sha256(v1).hexdigest()
+    main.put_bundle("stock", v1, panel="hs300")
+
+    peer = _peer(bundle_root=str(tmp_path / "b"))
+    bridge = Peer(main)
+    bridge.truncate.add(sha1)
+    peer.client = bridge
+    assert peer.pull_once("A")["degraded"] is True
+    assert [p["sha"] for p in peer.pending_blobs("A")] == [sha1]
+
+    main.put_bundle("stock", v2, panel="hs300")   # 新版本，旧 sha 不再可拉
+    assert peer.pull_once("A")["ok"]
+    full, err = peer.bundle_file("stock", "index.html", "hs300", "A")
+    assert not err and "v2" in open(full, encoding="utf-8").read()
+
+    bridge.truncate.clear()
+    _make_due(peer, sha1)                         # 退避到期，会尝试补旧 sha
+    got = peer.pull_once("A")
+    assert got["ok"] is True and got["degraded"] is False
+    assert peer.pending_blobs("A") == []          # 旧账清掉，不再永久 degraded

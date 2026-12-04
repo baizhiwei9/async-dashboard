@@ -27,7 +27,7 @@ import socket
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .auth import KeyStore
 from .busy import DEFAULT_WRITE_RETRY_AFTER, WriteGate, normalize_retry_after
@@ -1779,12 +1779,15 @@ class AsyncDashboard:
         channel = ""
         # 跨页共享的 sha → 字节缓存：同一份内容分布在两页时也只请求一次（#55）
         cache: Dict[str, bytes] = {}
+        # 本轮已失败的 sha 也跨页/跨引用共享：一个 sha 失败后本轮不再重试，
+        # 也不重复累加 attempts——否则同 sha 多引用会把重试预算一轮烧光。
+        bad: Set[str] = set()
         with self._pull_lock:
             # 先把上一轮没取到、且已到重试时间的 blob 补一遍（issue #55）。
             # 不补的话「结构早到、文件后到」会永远缺那几个文件。
             due = self._due_pending(origin)
             if due:
-                retried = self._fetch_blobs(origin, due, cache)
+                retried = self._fetch_blobs(origin, due, cache, bad)
                 blob_fetched += int(retried.get("fetched") or 0)
                 blob_failed += len(retried.get("failed") or [])
                 channel = str(retried.get("channel") or channel)
@@ -1808,7 +1811,7 @@ class AsyncDashboard:
                 # 结构到了还得把本体拿下来（issue #53）。拿不到的进 pending 表并
                 # 标 degraded，但**照常推进游标**：一个坏文件不能把整条 pull 方向
                 # 停摆（issue #55 的 head-of-line blocking）。
-                files = self._pull_blobs(origin, got, cache)
+                files = self._pull_blobs(origin, got, cache, bad)
                 blob_fetched += int(files.get("fetched") or 0)
                 blob_failed += len(files.get("failed") or [])
                 channel = str(files.get("channel") or channel)
@@ -1887,8 +1890,13 @@ class AsyncDashboard:
         return self.bundles.adopt_image(item["tab"], item["name"], data,
                                         origin=origin)
 
-    def _blob_doc_gone(self, item: Dict[str, Any], origin: str) -> bool:
-        """这个 blob 对应的元数据行还在不在（被墓碑删掉的不再值得重试）。"""
+    def _blob_doc(self, item: Dict[str, Any],
+                  origin: str) -> Optional[Dict[str, Any]]:
+        """这个 blob 现在的元数据行（没有返回 ``None``）。
+
+        pending 里的 ``sha`` 是记账时的版本；重试前必须再看一眼当前行：
+        行被墓碑删了、或已经被新版本替换，都不该再补旧字节（#56 收尾）。
+        """
         tab = str(item.get("tab") or "")
         if item.get("kind") == "bundle":
             ns = self.NS_BUNDLE
@@ -1900,33 +1908,50 @@ class AsyncDashboard:
             name = str(item.get("name") or "")
             keys = (self.bundles._doc_key(tab, name, origin),
                     self.bundles._doc_key(tab, name))
-        return not any(self.storage.get(ns, k) for k in set(keys))
+        for key in dict.fromkeys(keys):
+            doc = self.storage.get(ns, key)
+            if doc:
+                return doc
+        return None
+
+    def _blob_doc_gone(self, item: Dict[str, Any], origin: str) -> bool:
+        """这个 blob 对应的元数据行还在不在（被墓碑删掉的不再值得重试）。"""
+        return self._blob_doc(item, origin) is None
 
     def _fetch_blobs(self, origin: str, items: List[Dict[str, Any]],
-                     cache: Dict[str, bytes]) -> Dict[str, Any]:
-        """按 sha256 取本体并落盘；失败进 pending 表，不再掐断整轮 pull（#55）。
+                     cache: Dict[str, bytes],
+                     bad: Optional[Set[str]] = None) -> Dict[str, Any]:
+        """按 sha256 取本体并落盘；失败进 pending 表，不再掐断整轮 pull（#56）。
 
-        ``cache`` 由调用方跨页共享：同一 sha 只请求一次，但每处引用都要落盘。
+        ``cache`` / ``bad`` 由调用方在**整轮** pull 内共享（due retry + 每页）：
+        同一个 sha 只请求一次；一个 sha 失败后本轮不再重复请求，也不重复累加
+        ``attempts``——否则同 sha 多引用/跨页会把 5 次重试预算一轮烧光。
         """
+        if bad is None:
+            bad = set()
         fetch = getattr(self.client, "fetch_blob_sync", None)
-        if not fetch:
-            reason = ("client 缺少 fetch_blob_sync：对端没有 /api/v1/blobs，"
-                      "只能同步结构")
-            for item in items:
-                self._mark_blob_failure(item, origin, reason)
-            return {"fetched": 0, "channel": "unsupported", "error": reason,
-                    "failed": [dict(i, error=reason) for i in items]}
+        reason = ("client 缺少 fetch_blob_sync：对端没有 /api/v1/blobs，"
+                  "只能同步结构")
         fetched = 0
         failed: List[Dict[str, Any]] = []
-        bad = set()                        # 本轮已失败的 sha，同一个不再重试
         for item in items:
             sha = str(item.get("sha") or "")
             if not sha:
                 continue
             if sha in bad:
-                err = "同一 sha 本轮已失败"
-                failed.append(dict(item, error=err))
-                self._mark_blob_failure(item, origin, err)
+                failed.append(dict(item, error="同一 sha 本轮已失败"))
+                continue
+            # 重试前先看当前元数据行：墓碑删了 / 已被新版本替换的旧 sha，
+            # 补回来也只会写旧内容，直接清账跳过（#56 收尾）。
+            doc = self._blob_doc(item, origin)
+            current = str((doc or {}).get("sha256") or "").lower()
+            if doc is None or (current and current != sha):
+                self._clear_blob_failure(origin, sha)
+                continue
+            if not fetch:
+                failed.append(dict(item, error=reason))
+                bad.add(sha)
+                self._mark_blob_failure(item, origin, reason)
                 continue
             data = cache.get(sha)
             if data is None:
@@ -1955,20 +1980,26 @@ class AsyncDashboard:
                 continue
             self._clear_blob_failure(origin, sha)
             fetched += 1
-        return {"fetched": fetched, "failed": failed[:20]}
+        out = {"fetched": fetched, "failed": failed[:20]}
+        if not fetch:
+            out["channel"] = "unsupported"
+            out["error"] = reason
+        return out
 
     def _pull_blobs(self, origin: str, page: Dict[str, Any],
-                    cache: Optional[Dict[str, bytes]] = None) -> Dict[str, Any]:
+                    cache: Optional[Dict[str, bytes]] = None,
+                    bad: Optional[Set[str]] = None) -> Dict[str, Any]:
         """把这一页缺的网页包/图片按 sha256 拉回来（内容寻址，issue #53）。
 
-        ``cache`` 由 ``pull_once`` 跨页共享：同一个 sha 分布在两页时只请求一次
-        （issue #55）。失败不抛、不掐断，交给 ``_fetch_blobs`` 记 pending。
+        ``cache`` / ``bad`` 由 ``pull_once`` 跨页共享：同一个 sha 只请求一次；
+        本轮失败过的 sha 也不在后续页重复请求（issue #55）。失败不抛、不掐断，
+        交给 ``_fetch_blobs`` 记 pending。
         """
         need = self._missing_blobs(origin, page)
         if not need:
             return {"ok": True, "fetched": 0, "failed": []}
         got = self._fetch_blobs(origin, need,
-                                cache if cache is not None else {})
+                                cache if cache is not None else {}, bad)
         got["ok"] = not got.get("failed")
         return got
 
