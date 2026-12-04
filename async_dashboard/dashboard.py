@@ -350,9 +350,15 @@ class AsyncDashboard:
                     seq = int(doc.get("seq") or 0)
                 except (TypeError, ValueError):
                     seq = 0
-                if seq <= since:
-                    continue
                 if origin and self.origin_of(doc) != origin:
+                    continue
+                if seq <= 0 and kind in ("bundle", "image"):
+                    # 网页包/图片早期直接落库、没写 seq：不补就永远进不了变更流，
+                    # pull 端连元数据都拿不到（issue #53）。就地补一条，幂等。
+                    seq = self._backfill_seq(ns, doc)
+                    if seq > 0:
+                        doc = dict(doc, seq=seq)
+                if seq <= since:
                     continue
                 items.append((seq, kind, doc))
         items.sort(key=lambda x: (x[0], x[1]))
@@ -369,6 +375,43 @@ class AsyncDashboard:
         cursor = page[-1][0] if page else since
         return {"origin": origin, "since": since, "cursor": cursor,
                 "has_more": len(items) > len(page), "count": len(page), **groups}
+
+    def _backfill_seq(self, ns: str, doc: Dict[str, Any]) -> int:
+        """给缺 seq 的存量行补一条；补不动返回 0（issue #53）。
+
+        ``BundleStore`` 落库的网页包/图片行没有 seq（只有 ``uploaded_at``），
+        ``changes()`` 按 ``seq > since`` 过滤时会被静默丢掉——pull 端因此连
+        元数据都收不到。补一次就固化在文档里，后续不会重复补。
+        """
+        base = str(doc.get("key") or "").strip("/")
+        if not base:
+            return 0
+        origin = self.origin_of(doc, self.machine)
+        seq = self._next_seq(origin)
+        try:
+            self.storage.put(ns, self._scoped_key(base, origin),
+                             dict(doc, seq=seq, origin=origin))
+        except Exception:                                      # noqa: BLE001
+            return 0
+        return seq
+
+    def _touch_seq(self, ns: str, base: str, origin: str = "") -> int:
+        """新写入的网页包/图片行打上 seq，保证它立刻能被 pull 端看到。"""
+        key = self._scoped_key(base, str(origin or self.machine))
+        doc = self.storage.get(ns, key)
+        if not doc:
+            return 0
+        try:
+            seq = int(doc.get("seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq > 0:
+            return seq
+        origin = self.origin_of(doc, origin or self.machine)
+        seq = self._next_seq(origin)
+        self.storage.put(ns, self._scoped_key(base, origin),
+                         dict(doc, seq=seq, origin=origin))
+        return seq
 
     # ── key ──
     def panel_key(self, tab_id: str, panel_id: str, origin: str = "") -> str:
@@ -440,6 +483,10 @@ class AsyncDashboard:
                                retention_days=retention_days,
                                source=source, data_date=data_date,
                                origin=owner)
+        # 网页包行必须带 seq，否则进不了 /changes，pull 端永远看不到它（issue #53）
+        self._touch_seq(self.NS_BUNDLE,
+                        ("%s/%s" % (info["tab"], key2)) if key2 else info["tab"],
+                        owner)
         old = self._label_for(tab_id, owner)
         if not old:
             self.register_label(Label(id=tab_id, title=title or tab_id,
@@ -513,6 +560,14 @@ class AsyncDashboard:
                 return full, err
         return full, err
 
+    def blob(self, sha: str) -> Optional[Dict[str, Any]]:
+        """按 sha256 取文件本体（pull 方向，issue #53）。
+
+        ``/changes`` 只带元数据，对端据此拿 ``sha256`` 来这里要字节：一次
+        请求一份内容，多台机器/多个窗口引用同一份时天然去重。
+        """
+        return self.bundles.blob(sha)
+
     # ── 嵌入式标签：K2 = 页里的窗口，内容是一门 iframe / 内联 HTML ──
     def put_embed(self, tab_id: str, key2: str, *, kind: str = "iframe",
                   url: str = "", html: str = "", title: str = "",
@@ -582,6 +637,10 @@ class AsyncDashboard:
                                        machine=owner,
                                        server_id=self.server_id,
                                        origin=owner)
+        # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
+        for item in info.get("images") or []:
+            self._touch_seq(self.NS_IMAGE,
+                            "%s/%s" % (tab_id, item.get("name") or ""), owner)
         if not self._label_for(tab_id, owner):
             self.register_label(Label(id=tab_id, title=title or tab_id,
                                       server_id="", machine=owner))
@@ -1687,6 +1746,7 @@ class AsyncDashboard:
         since = int((self.storage.get(self.NS_META, cursor_key) or {}).get("seq") or 0)
         total = 0
         pages = 0
+        blob_fetched = 0
         with self._pull_lock:
             while pages < max(1, int(max_pages)):
                 got = fetch(origin, since, limit)
@@ -1704,14 +1764,124 @@ class AsyncDashboard:
                 self.ingest_sync(payload, origin, pulled=True)
                 total += int(got.get("count") or 0)
                 pages += 1
-                since = int(got.get("cursor") or since)
+                cursor = int(got.get("cursor") or since)
+                # 结构到了还得把本体拿下来（issue #53）：只同步元数据的话，对端
+                # 页面一律裂图。本体没取全就不推进游标，下一轮重试同一页。
+                files = self._pull_blobs(origin, got)
+                if not files.get("ok"):
+                    return {"ok": False, "origin": origin, "since": since,
+                            "cursor": since, "pulled": total, "pages": pages,
+                            "blobs": files, "last": got,
+                            "error": files.get("error")
+                            or "文件本体没取全，游标未推进（下一轮重试）"}
+                blob_fetched += int(files.get("fetched") or 0)
+                since = cursor
                 self.storage.put(self.NS_META, cursor_key,
                                  {"origin": origin, "seq": since,
                                   "updated_at": now_iso()})
                 if not got.get("has_more"):
                     break
         return {"ok": True, "origin": origin, "cursor": since,
-                "pulled": total, "pages": pages}
+                "pulled": total, "pages": pages,
+                "blobs": {"fetched": blob_fetched}}
+
+    def _missing_blobs(self, origin: str,
+                       page: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """这一页里「元数据到了、本体还没有」的行（issue #53）。
+
+        墓碑已经删掉的文档不在库里，自然不会被列进来——所以「删了的不拉」
+        不用额外判断。
+        """
+        out: List[Dict[str, Any]] = []
+        for raw in page.get("bundles") or []:
+            if not isinstance(raw, dict):
+                continue
+            tab = str(raw.get("tab") or "")
+            key2 = str(raw.get("key2") or "")
+            sha = str(raw.get("sha256") or "").lower()
+            if not tab or not sha:
+                continue
+            doc = (self.storage.get(self.NS_BUNDLE,
+                                     self.bundles._doc_key(tab, key2, origin))
+                   or self.storage.get(self.NS_BUNDLE,
+                                       self.bundles._doc_key(tab, key2)))
+            if not doc or str(doc.get("sha256") or "").lower() != sha:
+                continue
+            if doc.get("zip_b64"):         # 本机自己产出的，本来就有本体
+                continue
+            entry = str(doc.get("entry") or "index.html")
+            _full, err = self.bundles.file(tab, entry, key2, origin=origin)
+            if not err:                    # 磁盘上已经解包好了
+                continue
+            out.append({"kind": "bundle", "tab": tab, "key2": key2, "sha": sha})
+        for raw in page.get("images") or []:
+            if not isinstance(raw, dict):
+                continue
+            tab = str(raw.get("tab") or "")
+            name = str(raw.get("name") or "")
+            sha = str(raw.get("sha256") or "").lower()
+            if not tab or not name or not sha:
+                continue
+            doc = (self.storage.get(self.NS_IMAGE,
+                                     self.bundles._doc_key(tab, name, origin))
+                   or self.storage.get(self.NS_IMAGE,
+                                       self.bundles._doc_key(tab, name)))
+            if not doc or str(doc.get("sha256") or "").lower() != sha:
+                continue
+            data = self.bundles.image_data(tab, name, origin=origin)
+            if data and hashlib.sha256(data).hexdigest() == sha:
+                continue
+            out.append({"kind": "image", "tab": tab, "name": name, "sha": sha})
+        return out
+
+    def _adopt_blob(self, item: Dict[str, Any], data: bytes,
+                    origin: str) -> bool:
+        if item.get("kind") == "bundle":
+            return self.bundles.adopt_bundle(item["tab"], item.get("key2") or "",
+                                             data, origin=origin)
+        return self.bundles.adopt_image(item["tab"], item["name"], data,
+                                        origin=origin)
+
+    def _pull_blobs(self, origin: str, page: Dict[str, Any]) -> Dict[str, Any]:
+        """把这一页缺的网页包/图片按 sha256 拉回来（内容寻址，issue #53）。
+
+        同一 sha 只请求一次（多窗口引同一份内容、同页多行都去重）；拉回来先
+        核 sha 再落盘，核不过的不写、也不推进游标，下一轮同一页重试。
+        """
+        need = self._missing_blobs(origin, page)
+        if not need:
+            return {"ok": True, "fetched": 0, "failed": [], "pending": 0}
+        fetch = getattr(self.client, "fetch_blob_sync", None)
+        if not fetch:
+            return {"ok": False, "fetched": 0, "pending": len(need),
+                    "failed": [], "error": "client 缺少 fetch_blob_sync：对端可能还是"
+                                            "旧版，没有 /api/v1/blobs"}
+        fetched = 0
+        cache: Dict[str, bytes] = {}
+        failed: List[Dict[str, Any]] = []
+        for item in need:
+            sha = item["sha"]
+            data = cache.get(sha)
+            if data is None:
+                got = fetch(sha)
+                if not got.get("ok"):
+                    failed.append(dict(item, error=str(got.get("error")
+                                                       or got.get("detail")
+                                                       or "拉取失败")))
+                    continue
+                data = got.get("data") or b""
+                got_sha = hashlib.sha256(data).hexdigest()
+                if got_sha != sha:
+                    failed.append(dict(item, error="sha256 不符（截断或串包）",
+                                       got_sha=got_sha))
+                    continue
+                cache[sha] = data          # 同一份内容只请求一次，但每处引用都要落盘
+            if not self._adopt_blob(item, data, origin):
+                failed.append(dict(item, error="落盘失败"))
+                continue
+            fetched += 1
+        return {"ok": not failed, "fetched": fetched, "pending": len(failed),
+                "failed": failed[:20]}
 
     # ── 渲染与服务 ──
     def _locate_panel_file(self, panel: Dict[str, Any]) -> Tuple[str, str]:
