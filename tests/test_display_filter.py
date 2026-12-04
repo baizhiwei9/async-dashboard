@@ -97,7 +97,8 @@ def test_displayable_state_hides_missing_image_and_empty_tab():
     assert d.panel_displayable(got["panels"][0]) is True
     d.delete_image("gone", "chart.png")
     row = d.storage.get(d.NS_PANEL, d.panel_key("gone", pid))
-    assert d.panel_displayable(row) is False
+    # 图删了，窗口也一起撤（issue #26：不能留裂图窗口）
+    assert row is None
     state = d.displayable_state(d.state("all"))
     assert all(t["id"] != "gone" for t in state["tabs"])
 

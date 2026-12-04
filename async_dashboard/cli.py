@@ -41,7 +41,7 @@ from .webpage import pack_webpage
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
                "password", "image_retention_days", "write_retry_after",
-               "machine_tokens")
+               "machine_tokens", "sync_mode", "allow_ingest", "pull_origins")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -91,6 +91,9 @@ def build_dashboard(args) -> AsyncDashboard:
                   file=sys.stderr)
             continue
         cfg["machine_tokens"][name.strip()] = val.strip()
+    origins = getattr(args, "pull_origin", None)
+    if origins:
+        cfg["pull_origins"] = origins
     storage = cfg.pop("storage", "memory")
     if isinstance(storage, str):
         storage = backend_from_spec(storage)
@@ -154,6 +157,15 @@ def main(argv=None) -> int:
         sp.add_argument("--machine-token", dest="machine_token", action="append",
                         metavar="NAME=TOKEN", default=None,
                         help="按机器名的密钥（可重复；一般放仓外 secrets.json）")
+        sp.add_argument("--sync-mode", dest="sync_mode", default=None,
+                        choices=["push", "pull", "both"],
+                        help="push=只推主站（默认）；pull=只按 seq 拉；both=两边都跑")
+        sp.add_argument("--allow-ingest", dest="allow_ingest", action="store_true",
+                        default=None,
+                        help="允许本机接收 /sync（distributed 做 peer 时开）")
+        sp.add_argument("--pull-origin", dest="pull_origin", action="append",
+                        default=None, metavar="MACHINE",
+                        help="pull 的对端 origin（可重复）")
 
     sp = sub.add_parser("serve", help="起 API + 看板")
     add_common(sp)

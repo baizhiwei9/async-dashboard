@@ -205,6 +205,17 @@ class DashboardClient:
     async def wait_events(self, since: int = 0, timeout: float = 25.0) -> Dict[str, Any]:
         return await self.get("/api/v1/events", since=int(since), timeout=timeout)
 
+    async def pull_changes(self, origin: str = "", since: int = 0,
+                           limit: int = 500) -> Dict[str, Any]:
+        return await self.get("/api/v1/changes", origin=origin or None,
+                              since=int(since), limit=int(limit))
+
+    def pull_changes_sync(self, origin: str = "", since: int = 0,
+                          limit: int = 500) -> Dict[str, Any]:
+        return self._request("GET", "/api/v1/changes",
+                             {"origin": origin or None,
+                              "since": int(since), "limit": int(limit)})
+
     async def publish(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return await self.post("/api/v1/publish", payload)
 

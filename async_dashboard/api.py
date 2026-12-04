@@ -246,6 +246,7 @@ class DashboardAPI:
                                                 "/api/v1/panels", "/api/v1/facts",
                                                 "/api/v1/messages", "/api/v1/publish",
                                                 "/api/v1/sync", "/api/v1/drain",
+                                                "/api/v1/changes",
                                                 "/api/v1/bundles", "/api/v1/embeds",
                                                 "/api/v1/images",
                                                 "/api/v1/write-status",
@@ -303,6 +304,8 @@ class DashboardAPI:
                 return await self._post(req, self._server)
             if resource == "drain":
                 return await self._drain(req)
+            if resource == "changes":
+                return await self._changes(req)
         except Exception as e:                                    # noqa: BLE001
             return Response.error("%s: %s" % (type(e).__name__, str(e)[:300]), 500)
         return Response.error("没有这个接口：%s" % path, 404)
@@ -422,7 +425,8 @@ class DashboardAPI:
                 got = await asyncio.to_thread(self.dash.bundles.browse)
                 return Response.json({"ok": True, "bundles": got, "count": len(got)})
             if action == "download":
-                data = await asyncio.to_thread(self.dash.bundles.data, tab, key2)
+                data = await asyncio.to_thread(self.dash.bundles.data, tab, key2,
+                                               self._writer_name(req))
                 if not data:
                     return Response.error("没有这个压缩包", 404)
                 return Response(status=200, body=data,
@@ -430,7 +434,8 @@ class DashboardAPI:
                                          "Content-Disposition":
                                              'attachment; filename="%s.zip"' % tab,
                                          "Cache-Control": "no-cache"})
-            info = await asyncio.to_thread(self.dash.bundles.info, tab, key2)
+            info = await asyncio.to_thread(self.dash.bundles.info, tab, key2,
+                                            self._writer_name(req))
             if not info:
                 return Response.error("没有这个压缩包", 404)
             return Response.json({"ok": True, "bundle": info})
@@ -439,17 +444,22 @@ class DashboardAPI:
         if not tab:
             return Response.error("缺少 tab", 400)
         if req.method == "DELETE":
-            ok = await asyncio.to_thread(self.dash.bundles.delete, tab, key2)
+            writer = self._writer_name(req)
+            ok = await asyncio.to_thread(self.dash.bundles.delete, tab, key2, writer)
+            base = "%s/%s" % (tab, key2) if key2 else tab
+            self.dash._tombstone("bundle", base, writer or self.dash.machine,
+                                 tab=tab, panel=key2)
             return Response.json({"ok": True, "deleted": ok, "key": tab,
                                   "key2": key2})
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
         if not self.dash.write_gate.try_enter("bundle"):
             return self._busy_response("bundle")
-        existed = bool(self.dash.bundles.has(tab))      # 只看 tab key，不看标题
+        writer = self._writer_name(req)
+        existed = bool(self.dash.bundles.has(tab, origin=writer))  # 只看 key，不看标题
         panel = key2
         pid_guess = panel or ("bundle__%s" % tab)
-        panel_existed = self.dash.panel_exists(tab, pid_guess)
+        panel_existed = self.dash.panel_exists(tab, pid_guess, writer)
         entry = req.query.get("entry") or "index.html"
         title = req.query.get("title") or ""
         data_time = req.query.get("data_time") or ""
@@ -540,8 +550,9 @@ class DashboardAPI:
                 return Response.error("密钥/token 不对", 401)
             got = await asyncio.to_thread(self.dash.images, tab)
             for doc in got:
-                doc["url"] = "/files/bundles/%s/%s" % (doc.get("tab"),
-                                                       doc.get("name"))
+                doc["url"] = self.dash.bundle_url(self.dash.origin_of(doc),
+                                                  str(doc.get("tab") or ""), "",
+                                                  str(doc.get("name") or ""))
             return Response.json({"ok": True, "tab": tab, "images": got,
                                   "count": len(got),
                                   "retention_days": self.dash.image_retention_days})
@@ -554,7 +565,8 @@ class DashboardAPI:
                     else str(req.query.get("name") or ""))
             if not name:
                 return Response.error("缺少图片名", 400)
-            ok = await asyncio.to_thread(self.dash.delete_image, tab, name)
+            ok = await asyncio.to_thread(self.dash.delete_image, tab, name,
+                                         self._writer_name(req))
             return Response.json({"ok": True, "deleted": bool(ok)})
         if req.method != "POST":
             return Response.error("只支持 GET/POST/DELETE", 405)
@@ -572,9 +584,12 @@ class DashboardAPI:
             return await self._bundles(req)
         if not self.dash.write_gate.try_enter("image"):
             return self._busy_response("image")
-        existed = bool(self.dash.bundles.images(tab)) or self.dash.bundles.has(tab)
+        writer = self._writer_name(req)
+        existed = (bool(self.dash.bundles.images(tab, origin=writer))
+                   or self.dash.bundles.has(tab, origin=writer))
         panel = str(req.query.get("panel") or req.query.get("panel_key") or "")
-        panel_existed = self.dash.panel_exists(tab, panel) if panel else False
+        panel_existed = (self.dash.panel_exists(tab, panel, writer)
+                         if panel else False)
         title = str(req.query.get("title") or "")
         files = []
         if "json" in (req.header("content-type") or "").lower():
@@ -653,9 +668,7 @@ class DashboardAPI:
             if not self._read_ok(req):
                 return Response.error("密钥/token 不对", 401)
             if tab and key2:
-                doc = await asyncio.to_thread(
-                    self.dash.storage.get, self.dash.NS_PANEL,
-                    self.dash.panel_key(tab, key2))
+                doc = await asyncio.to_thread(self.dash._panel_for, tab, key2)
                 if not doc:
                     return Response.error("没有这个嵌入窗口：%s/%s" % (tab, key2), 404)
                 return Response.json({"ok": True, "key": tab, "key2": key2,
@@ -677,7 +690,8 @@ class DashboardAPI:
         if not tab or not key2:
             return Response.error("需要 /api/v1/embeds/<tab>/<key2>", 400)
         if req.method == "DELETE":
-            ok = await asyncio.to_thread(self.dash.delete_embed, tab, key2)
+            ok = await asyncio.to_thread(self.dash.delete_embed, tab, key2,
+                                         self._writer_name(req))
             return Response.json({"ok": True, "deleted": ok, "key": tab,
                                   "key2": key2})
         if req.method != "POST":
@@ -800,14 +814,19 @@ class DashboardAPI:
         rel = unquote(req.path[len("/files/bundles/"):]).lstrip("/")
         if "/" not in rel:
             return Response.error("需要 /files/bundles/<tab>/<文件>", 400)
+        origin = ""
+        first, rest = rel.split("/", 1)
+        if first in await asyncio.to_thread(self.dash.origins) and "/" in rest:
+            origin, rel = first, rest
         tab, sub = rel.split("/", 1)
         key2 = ""
         if "/" in sub:
             head, tail = sub.split("/", 1)
-            if "." not in head and await asyncio.to_thread(self.dash.bundles.info,
-                                                          tab, head):
+            if "." not in head and await asyncio.to_thread(
+                    self.dash.bundles.info, tab, head, origin):
                 key2, sub = head, tail
-        full, err = await asyncio.to_thread(self.dash.bundle_file, tab, sub, key2)
+        full, err = await asyncio.to_thread(self.dash.bundle_file, tab, sub, key2,
+                                            origin)
         if err:
             target = self._private_target(sub)
             if target:
@@ -883,6 +902,20 @@ class DashboardAPI:
                                        server)
         return Response.json({"server": server, "since": since, "facts": rows,
                               "count": len(rows)})
+
+    async def _changes(self, req: Request) -> Response:
+        """增量变更（pull 方向）：按 origin + seq 取标签/窗口/事实/图片/墓碑。"""
+        if req.method != "GET":
+            return Response.error("只支持 GET", 405)
+        try:
+            since = int(req.query.get("since") or 0)
+            limit = int(req.query.get("limit") or 500)
+        except ValueError:
+            return Response.error("since/limit 必须是整数", 400)
+        got = await asyncio.to_thread(self.dash.changes,
+                                      req.query.get("origin") or self.server_id,
+                                      max(0, since), max(1, min(limit, 5000)))
+        return Response.json({"ok": True, "server": self.server_id, **got})
 
     async def _sync_state(self, req: Request) -> Response:
         """同步账本：某天 / 某 domain 的数据到底同步到 Server 没有。"""
@@ -1015,8 +1048,10 @@ class DashboardAPI:
         return Response.json({"ok": True, **got}, 201)
 
     async def _sync(self, payload: Any, req: Request) -> Response:
-        if self.role != "main":
-            return Response.error("只有主服务器接收同步", 403)
+        # 不是只有 main 能收：peer / distributed 显式 allow_ingest=true 也能收，
+        # 这样「互为服务器、互相拉」才成立；默认仍保持 main 收、distributed 拒。
+        if not self.dash.allow_ingest:
+            return Response.error("本机未开启接收同步（allow_ingest=false）", 403)
         payload = payload if isinstance(payload, dict) else {}
         server = ((payload.get("server") or {}).get("id")
                   if isinstance(payload.get("server"), dict)

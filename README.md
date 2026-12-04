@@ -102,6 +102,7 @@ dash.serve()
 | GET | `/api/v1/facts?domain=&since=&limit=` | 事实行 |
 | GET | `/api/v1/events?since=<rev>&timeout=25` | 长轮询等版本变化 |
 | GET | `/api/v1/sync?date=&domain=&status=` | 同步账本：当天数据同步到 Server 没有 |
+| GET | `/api/v1/changes?origin=&since=&limit=` | 按 origin 的 seq 增量拉标签/窗口/事实/图片/墓碑 |
 | GET | `/` | 渲染 HTML 看板 |
 
 写（需要 token；未配 token 时只允许本机回环）：
@@ -112,7 +113,7 @@ dash.serve()
 | POST | `/api/v1/tabs` | upsert 标签 |
 | POST | `/api/v1/panels` | upsert 窗口 |
 | POST | `/api/v1/publish` | 事实行，兼容 PR237 的 `{domain, rows}` |
-| POST | `/api/v1/sync` | 分布式 → 主 Server 整包同步 |
+| POST | `/api/v1/sync` | 整包同步（`allow_ingest=true` 的节点都能收，不只 main） |
 | POST | `/api/v1/sync/retry` | 强制重推 pending/failed |
 | GET | `/api/v1/drain?server=&since=` | 按游标拉某节点的事实行 |
 
@@ -130,6 +131,19 @@ dash.serve()
 同步：分布式 `sync_once()` 把本机标签、窗口、事实打包 `POST /api/v1/sync`，
 主 Server 落库后 `state()` 自动多出这个节点的标签。转发失败只返回错误，
 **不影响本地任务**（和 PR237 的语义一致）。
+
+## 互为服务器：origin / 墓碑 / pull
+
+- **origin 维度**：标签、窗口、事实、网页包、图片的存储 key 都带来源机器。
+  本机沿用 `tab/panel` 老 key，外机写 `A/tab/panel`；两台机器同名 tab/panel 不再互相覆盖。
+- **删除传播**：删除窗口/图片/网页包会写一条 `{kind,key,origin,seq,deleted_at}` 墓碑，
+  随 sync 一起发；接收方按 `seq` 合并，旧包后到也不会复活。
+- **pull 方向**：`GET /api/v1/changes?origin=A&since=<seq>&limit=500` 返回
+  `{labels,panels,facts,images,bundles,tombstones,cursor,has_more}`。
+  `DashboardClient.pull_changes()` / `AsyncDashboard.pull_once()` 按游标增量拉。
+- **谁能收**：`allow_ingest=true` 即可（`role=main` 默认开，`distributed` 需显式开）。
+- **开关**：`sync_mode=push|pull|both`、`pull_origins=[...]`（CLI：
+  `--sync-mode`、`--allow-ingest`、`--pull-origin`）。
 
 ## 同步账本与分布式 Task
 
