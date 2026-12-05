@@ -254,10 +254,10 @@ def _sniff_kind(raw: bytes) -> str:
         return "zip"
     if head[:2] == GZIP_MAGIC:
         return "gzip"
-    try:
-        text = head.decode("utf-8")
-    except UnicodeDecodeError:
-        return ""
+    # head 是按字节截断的 8192 字节，边界可能切在多字节 UTF-8 字符中间。
+    # 这里只做类型嗅探，忽略残缺尾巴即可；严格解码会把带中文的 HTML 误判成
+    # 无法识别的二进制（例如 8192 落在汉字的三字节中间）。
+    text = head.decode("utf-8", "ignore")
     return "html" if MARKUP_RE.search(text) else ""
 
 
