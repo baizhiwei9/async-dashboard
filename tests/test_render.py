@@ -24,7 +24,7 @@ def test_iframe_image_and_tabs():
     assert 'src="https://x/y.html"' in html
     assert 'src="/a.png"' in html
     assert 'data-tab="a"' in html
-    assert "标签A" in html
+    assert 'data-type="misc"' in html and 'nav class="types"' in html
 
 
 def test_legend_and_template_sample():
@@ -199,7 +199,7 @@ def test_login_panel_not_rendered_with_dated_report():
 
 def test_old_dated_panels_dropped():
     from async_dashboard.render import _cst_today
-    old = _day(_cst_today(), -10)
+    old = _day(_cst_today(), -40)     # 展示层保留 30 天
     new = _day(_cst_today(), 0)
     tabs = [{"id": "p_stock", "title": "股票", "server_id": "coze", "panels": [
         _htmlzip("t__report__%s" % old, "报告", "2026-01-01 00:00"),
@@ -319,3 +319,37 @@ def test_tab_note_shows_latest_data_time():
              ]}]
     html = render_dashboard(_state(tabs))
     assert "最新数据时间 %s 18:47" % iso in html
+
+
+# ── 类型归档 / 远端窗口从文件名取日期 ──
+
+def test_panel_type_rules():
+    from async_dashboard.render import _panel_type
+    stock = {"id": "p_stock", "meta": {"section": "stock"}}
+    assert _panel_type({"title": "结构因子", "meta": {"task": "structural_factor"}},
+                       stock) == "factor"
+    assert _panel_type({"title": "利率三因子", "meta": {}}, stock) == "bond"
+    assert _panel_type({"title": "市场融资风险扫描", "meta": {}}, stock) == "liquidity"
+    assert _panel_type({"title": "分析力学量化日报", "meta": {}}, stock) == "stock"
+    assert _panel_type({"title": "CN 地产周报", "meta": {}}, stock) == "realestate"
+    assert _panel_type({"title": "解说 · 结构因子", "meta": {}},
+                       {"id": "p_upload"}) == "factor"
+    assert _panel_type({"title": "认不出", "meta": {}},
+                       {"id": "p_macro_bond"}) == "macro"
+
+
+def test_panel_date_from_image_title_or_filename():
+    """远端没给 meta.date：图片标题/文件名里的日期要能进日期下拉。"""
+    from async_dashboard.render import _cst_today
+    iso = _cst_today().strftime("%Y-%m-%d")
+    compact = iso.replace("-", "")
+    tabs = [{"id": "p_bond", "title": "债券", "machine": "domate",
+             "server_id": "", "meta": {"section": "bond"}, "panels": [
+                 {"id": "cds_panel_%s" % compact,
+                  "title": "%s_cds_panel" % iso, "kind": "image",
+                  "source": "/files/bundles/p_bond/cds.png", "meta": {}},
+             ]}]
+    html = render_dashboard(_state(tabs))
+    assert 'data-date="%s"' % iso in html
+    assert 'data-type="bond"' in html
+    assert "来源 domate" in html

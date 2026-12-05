@@ -50,11 +50,27 @@ border-bottom:1px solid var(--line);flex-wrap:wrap}
 .role{font-size:12px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;
 color:var(--dim)}
 .meta{margin-left:auto;color:var(--dim);font-size:12px}
-nav.machines{display:flex;gap:10px;padding:10px 26px;border-bottom:1px solid var(--line);
-flex-wrap:wrap}
-nav.machines button{background:transparent;border:1px solid var(--line);color:var(--dim);
+nav.types{display:flex;gap:8px;padding:12px 26px 0;overflow-x:auto;
+border-bottom:1px solid var(--line)}
+nav.types button{background:transparent;border:1px solid transparent;border-bottom:none;
+color:var(--dim);padding:9px 14px;border-radius:8px 8px 0 0;cursor:pointer;font-size:13px;
+white-space:nowrap}
+nav.types button.active{background:var(--panel);border-color:var(--line);color:var(--txt)}
+nav.types .count{display:inline-block;margin-left:6px;font-size:11px;color:var(--dim)}
+nav.sourcechips{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 14px}
+nav.sourcechips button{background:transparent;border:1px solid var(--line);color:var(--dim);
 padding:5px 12px;border-radius:999px;cursor:pointer;font-size:12px}
-nav.machines button.active{background:var(--panel);color:var(--txt);border-color:var(--accent)}
+nav.sourcechips button.active{background:var(--panel);color:var(--txt);border-color:var(--accent)}
+nav.sourcechips .count{margin-left:6px;font-size:11px;color:var(--dim)}
+section.type{display:none}
+section.type.active{display:block}
+section.type>h2{margin:2px 0 4px;font-size:17px}
+div.lane{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:18px;
+background:rgba(255,255,255,.015)}
+div.lane.hidden{display:none}
+div.lane-head{display:flex;align-items:baseline;gap:10px;margin:0 0 12px;flex-wrap:wrap}
+div.lane-head h3{margin:0;font-size:14px;font-weight:600}
+div.lane-head .lane-note{color:var(--dim);font-size:12px}
 nav.tabs{display:flex;gap:8px;padding:12px 26px 0;overflow-x:auto;border-bottom:1px solid var(--line)}
 nav.tabs button{background:transparent;border:1px solid transparent;border-bottom:none;
 color:var(--dim);padding:9px 14px;border-radius:8px 8px 0 0;cursor:pointer;font-size:13px}
@@ -140,83 +156,69 @@ footer{padding:18px 26px;border-top:1px solid var(--line);color:var(--dim);font-
 _JS = """
 (function(){
   function all(sel, root){return Array.prototype.slice.call((root||document).querySelectorAll(sel));}
-  var groups = all('nav.tabbar');
-  var machineBtns = all('nav.machines button');
-  var multi = groups.length > 1;
+  function scopeOf(el, cls){
+    var n = el;
+    while (n && !(n.classList && n.classList.contains(cls))) n = n.parentNode;
+    return n;
+  }
 
-  function groupOf(machine){
-    for (var i=0;i<groups.length;i++){
-      if (groups[i].getAttribute('data-machine') === machine) return groups[i];
-    }
-    return null;
+  // 一级：按资产类型切换（地产/股票/债券/宏观/流动性/因子…），不再按机器切
+  var typeBtns = all('nav.types button');
+  var typeSecs = all('section.type');
+  function showType(t){
+    typeBtns.forEach(function(b){b.classList.toggle('active', b.getAttribute('data-type') === t);});
+    typeSecs.forEach(function(s){s.classList.toggle('active', s.getAttribute('data-type') === t);});
   }
-  function showTab(group, tabId){
-    var machine = group.getAttribute('data-machine');
-    all('button', group).forEach(function(b){
-      b.classList.toggle('active', b.getAttribute('data-tab') === tabId);
-    });
-    all('section.tab').forEach(function(s){
-      s.classList.toggle('active',
-        s.getAttribute('data-machine') === machine &&
-        s.getAttribute('data-tab') === tabId);
-    });
-  }
-  function activateMachine(machine, tabId){
-    groups.forEach(function(g){
-      g.style.display = (!multi || g.getAttribute('data-machine') === machine) ? '' : 'none';
-    });
-    machineBtns.forEach(function(b){
-      b.classList.toggle('active', b.getAttribute('data-machine') === machine);
-    });
-    var g = groupOf(machine) || groups[0];
-    if (!g) return;
-    var picked = tabId;
-    if (!picked){
-      var act = all('button.active', g)[0] || all('button', g)[0];
-      picked = act ? act.getAttribute('data-tab') : "";
-    }
-    showTab(g, picked);
-  }
-  groups.forEach(function(g){
-    all('button', g).forEach(function(b){
+  typeBtns.forEach(function(b){
+    b.addEventListener('click', function(){showType(b.getAttribute('data-type'));});
+  });
+
+  // 二级：类型内的来源筛选（全部 / 本机 / coze / NAS / domate / sandbox…）
+  all('nav.sourcechips').forEach(function(nav){
+    var sec = scopeOf(nav, 'type');
+    if (!sec) return;
+    var lanes = all('.lane', sec);
+    var btns = all('button', nav);
+    btns.forEach(function(b){
       b.addEventListener('click', function(){
-        activateMachine(g.getAttribute('data-machine'), b.getAttribute('data-tab'));
+        btns.forEach(function(x){x.classList.remove('active');});
+        b.classList.add('active');
+        var src = b.getAttribute('data-source');
+        lanes.forEach(function(l){
+          l.classList.toggle('hidden', src !== '*' && l.getAttribute('data-source') !== src);
+        });
       });
     });
   });
-  machineBtns.forEach(function(b){
-    b.addEventListener('click', function(){
-      activateMachine(b.getAttribute('data-machine'));
-    });
-  });
+
   all('nav.subtabs').forEach(function(nav){
-    // 只在本日期分组内切二级标签：不同日期各有自己的窗口组，互不干扰
-    var sec = nav.parentNode;
-    while (sec && sec.tagName !== 'SECTION' &&
-           !(sec.classList && sec.classList.contains('dategroup'))) sec = sec.parentNode;
+    // 只在当前日期分组内切二级标签，不同日期/来源互不干扰
+    var scope = scopeOf(nav, 'dategroup') || scopeOf(nav, 'lane');
     var btns = all('button', nav);
     btns.forEach(function(b){
       b.addEventListener('click', function(){
         btns.forEach(function(x){x.classList.remove('active')});
         b.classList.add('active');
-        all('.subpanel', sec || document).forEach(function(p){
+        all('.subpanel', scope || document).forEach(function(p){
           p.classList.toggle('active', p.getAttribute('data-sub') === b.getAttribute('data-sub'));
         });
       });
     });
   });
+
+  // 三级：每个来源各自的日期下拉，只切换本来源的日期分组
   all('select.datesel').forEach(function(sel){
-    var sec = sel;
-    while (sec && sec.tagName !== 'SECTION') sec = sec.parentNode;
+    var lane = scopeOf(sel, 'lane');
     var apply = function(){
       var d = sel.value;
-      all('.dategroup', sec || document).forEach(function(g){
+      all('.dategroup', lane || document).forEach(function(g){
         g.classList.toggle('active', g.getAttribute('data-date') === d);
       });
     };
     sel.addEventListener('change', apply);
     apply();
   });
+
   var fsbtn = document.getElementById('page-fs');
   if (fsbtn){
     var paintFs = function(){
@@ -237,11 +239,14 @@ _JS = """
     document.addEventListener('fullscreenchange', paintFs);
     document.addEventListener('webkitfullscreenchange', paintFs);
   }
-  if (groups.length){
-    var first = groups[0].getAttribute('data-machine');
-    if (typeof DEFAULT_MACHINE !== 'undefined' && groupOf(DEFAULT_MACHINE))
-      first = DEFAULT_MACHINE;
-    activateMachine(first);
+
+  if (typeBtns.length){
+    var first = typeBtns[0].getAttribute('data-type');
+    if (typeof DEFAULT_TYPE !== 'undefined'){
+      var hit = typeBtns.some(function(b){return b.getAttribute('data-type') === DEFAULT_TYPE;});
+      if (hit) first = DEFAULT_TYPE;
+    }
+    showType(first);
   }
 })();
 """
@@ -656,10 +661,14 @@ def _panel_base_stem(panel: Dict[str, Any]) -> str:
 # 兼容 meta.date 里写 ISO 日期、以及老窗口只带 meta.data_time 的情况。
 _DATE_ISO_RE = re.compile(r"^(20\d{2})-(\d{2})-(\d{2})")
 _DATE_ID_RE = re.compile(r"__(20\d{2})(\d{2})(\d{2})$")
+# 远端机器推图和网页包时常把日期写进文件名/标题（``structural_factor_20261203``、
+# ``2026-12-03_cds_panel``、``结构因子 · 2026-12-03``），老客户端又没有 meta.date。
+_DATE_DASH_RE = re.compile(r"(20\d{2})-(\d{2})-(\d{2})")
+_DATE_COMPACT_RE = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)")
 
-# 页面保留最近多少天的按日报告。用户要求「至少存一周」，展示层按 7 天窗口收口；
-# 更早的窗口即使还留在主站存储里也不再渲染（主站没有删窗口的接口）。
-DATE_WINDOW_DAYS = 7
+# 页面保留最近多少天的按日报告。用户要求「至少存一个月」，展示层按 30 天
+# 窗口收口；更早的窗口即使还留在主站存储里也不再渲染（主站没有删窗口的接口）。
+DATE_WINDOW_DAYS = 30
 
 
 def _cst_today():
@@ -677,11 +686,13 @@ def _norm_date(raw: Any) -> str:
 
 
 def _panel_date(panel: Dict[str, Any]) -> str:
-    """窗口属于哪一天的报告；只认显式的按日标记。
+    """窗口属于哪一天的数据。
 
-    ``meta.date`` 优先，其次窗口 id 末尾的 ``__YYYYMMDD``。**不**从 data_time
-    猜：老的不带日期窗口一律当成「未按日归档」，同一标签里一旦出现按日版本
-    就把它们藏掉，避免新旧两份同时出现。
+    优先级：``meta.date`` → 窗口 id 末尾的 ``__YYYYMMDD`` → 图片文件名/标题/
+    窗口 id 里的日期（``20261203`` / ``2026-12-03``）→ ``meta.data_time``。
+    老客户端（NAS / DockerMate / sandbox）不给日期，但文件名或数据时间里有；
+    从里面取日期，来源日期下拉才有东西可选。**不用** ``updated_at``：入库时间
+    不是数据日期，拿它充数会把旧报告标成今天。
     """
     meta = panel.get("meta") or {}
     got = _norm_date(meta.get("date"))
@@ -690,7 +701,12 @@ def _panel_date(panel: Dict[str, Any]) -> str:
     m = _DATE_ID_RE.search(str(panel.get("id") or ""))
     if m:
         return "%s-%s-%s" % m.groups()
-    return ""
+    for raw in (meta.get("image"), panel.get("title"), panel.get("id")):
+        s = str(raw or "")
+        m = _DATE_DASH_RE.search(s) or _DATE_COMPACT_RE.search(s)
+        if m:
+            return "%s-%s-%s" % m.groups()
+    return _norm_date(meta.get("data_time"))
 
 
 def _date_obj(raw: str):
@@ -958,7 +974,8 @@ def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if not str(t.get("id") or "").split("@", 1)[0].startswith("zz_")]
 
 
-_CANONICAL_SECTION_TABS = {"p_realestate", "p_stock", "p_futures",
+_CANONICAL_SECTION_TABS = {"p_realestate", "p_stock", "p_bond", "p_macro",
+                           "p_liquidity", "p_factor", "p_futures", "p_image",
                            "p_macro_bond", "p_misc"}
 
 
@@ -989,6 +1006,234 @@ def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+# ── 按资产类型组织页面（顶层不再按机器分） ──────────────────────────────
+# 用户要的是「大类型 → 来源 → 日期」，机器只作为类型内的来源筛选。
+TYPE_ORDER = ("realestate", "stock", "bond", "macro", "liquidity", "factor",
+              "futures", "image", "overview", "misc")
+TYPE_TITLES = {"realestate": "地产", "stock": "股票", "bond": "债券",
+               "macro": "宏观", "liquidity": "流动性", "factor": "因子",
+               "futures": "期货", "image": "我的图片", "overview": "总览",
+               "misc": "其他"}
+TYPE_RANK = {k: i for i, k in enumerate(TYPE_ORDER)}
+
+_SECTION_ALIASES = {
+    "realestate": "realestate", "house": "realestate", "housing": "realestate",
+    "property": "realestate", "地产": "realestate",
+    "stock": "stock", "equity": "stock", "股票": "stock",
+    "bond": "bond", "credit": "bond", "rate": "bond", "债券": "bond",
+    "macro": "macro", "宏观": "macro",
+    "liquidity": "liquidity", "flow": "liquidity", "流动性": "liquidity",
+    "factor": "factor", "因子": "factor",
+    "futures": "futures", "future": "futures", "commodity": "futures",
+    "期货": "futures",
+    "image": "image", "images": "image", "upload": "image", "图片": "image",
+    "overview": "overview", "总览": "overview",
+    "misc": "misc", "other": "misc", "其他": "misc", "private": "misc",
+}
+
+# 任务键 → 类型。用户明确要求：结构因子、因子排名/轮动归到「因子」；
+# 债券任务单独成类，不再和宏观挤在一个「宏观债券」标签里。
+_TASK_TYPES = {
+    "structural_factor": "factor", "factor_rotation": "factor",
+    "factor_rank": "factor", "v2_factor": "factor",
+    "twosigma_rotation": "factor",
+    "bond_three_factor": "bond", "credit_weekly": "bond",
+    "term_premium": "bond", "cds_weekly": "bond",
+    "wealth_monitor": "macro", "macro_four_dim": "macro",
+    "option_risk_us_cn": "macro",
+    "usd_repo_collateral": "liquidity", "margin_season": "liquidity",
+    "crude_weekly": "futures", "smc_watch": "futures",
+}
+
+# 标题兜底规则。顺序有讲究：利率类关键词先于「因子」，否则「利率三因子」
+# 会被归到因子；「融资」先于泛泛的「风险」，市场融资扫描属于流动性。
+_TITLE_TYPE_RULES = (
+    (("期限溢价", "信用利差", "利率", "债券", "国债", "企业债", "中债",
+      "cds"), "bond"),
+    (("流动性", "资金面", "两融", "融资", "回购", "shibor", "同业"),
+     "liquidity"),
+    (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
+    (("期货", "原油", "商品", "基差"), "futures"),
+    (("因子", "factor"), "factor"),
+    (("分析力学", "选股", "股票池", "雪球", "缠论", "威科夫", "概念轮动",
+      "行业轮动", "宽基", "大盘", "个股", "股票"), "stock"),
+    (("理财", "宏观", "经济", "通胀", "cpi", "ppi", "pmi", "社融", "汇率"),
+     "macro"),
+)
+
+
+def _norm_section(raw: Any) -> str:
+    key = str(raw or "").strip().lower().replace("-", "_")
+    # 旧标签把债券和宏观合在 ``macro_bond``，整个标签不能归一类，
+    # 留空让任务名/标题逐窗口判断。
+    if not key or key == "macro_bond":
+        return ""
+    return _SECTION_ALIASES.get(key, "")
+
+
+def _tab_type(tab: Dict[str, Any]) -> str:
+    """标签本身声明的大类；老 ``p_macro_bond`` 返回空（逐窗口判断）。"""
+    meta = tab.get("meta") or {}
+    for key in ("section", "canonical", "type"):
+        got = _norm_section(meta.get(key))
+        if got:
+            return got
+    base = str(tab.get("id") or "").split("@", 1)[0]
+    for prefix in ("p_", "sec_"):
+        if base.startswith(prefix):
+            got = _norm_section(base[len(prefix):])
+            if got:
+                return got
+    if base.startswith(("p_private", "p_misc", "sec_misc", "center")):
+        return "misc"
+    return ""
+
+
+def _title_type(title: str) -> str:
+    low = str(title or "").lower()
+    for words, tkey in _TITLE_TYPE_RULES:
+        if any(w in low for w in words):
+            return tkey
+    return ""
+
+
+def _panel_type(panel: Dict[str, Any], tab: Dict[str, Any]) -> str:
+    """一个窗口归哪个资产类型：meta.section → 任务键 → 标题 → 标签。"""
+    meta = panel.get("meta") or {}
+    got = _norm_section(meta.get("section"))
+    if got:
+        return got
+    task = str(meta.get("task") or "").strip()
+    if task in _TASK_TYPES:
+        return _TASK_TYPES[task]
+    from_title = _title_type(str(panel.get("title") or ""))
+    if from_title:
+        return from_title
+    tab_type = _tab_type(tab)
+    if tab_type:
+        return tab_type
+    base = str(tab.get("id") or "").split("@", 1)[0]
+    if base.startswith(("p_macro_bond", "sec_macro_bond")):
+        return "macro"
+    return "misc"
+
+
+def _entry_machine(panel: Dict[str, Any], tab: Dict[str, Any],
+                   local: str) -> str:
+    meta = panel.get("meta") or {}
+    return str(panel.get("machine") or meta.get("machine")
+               or tab.get("machine") or tab.get("server_id") or local)
+
+
+def _dedupe_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """跨标签去重：同一来源、同一窗口、同一天只留最新一版。
+
+    结构因子这类内容会同时挂在 ``p_stock`` 和历史 ``p_private`` 里；按机器
+    拆标签、按类型归档以后，它们会落进同一个「因子 → 来源」车道，需要合并。
+    去重键带上去掉日期/hash 的窗口基名：同一天重复推的同一窗口合并，不同
+    文件名/不同任务的窗口（nav 与 stats、hs300 与 hs500）不会被误合并。
+    """
+    best: Dict[tuple, int] = {}
+    for idx, entry in enumerate(entries):
+        if entry.get("sample"):
+            best[("sample", entry.get("tab_id"), idx)] = idx
+            continue
+        panel = entry["panel"]
+        kind = str(panel.get("kind") or "")
+        key = (entry["source"], kind,
+               " ".join(str(panel.get("title") or "").split()),
+               entry["date"], _panel_base_stem(panel))
+        cur = best.get(key)
+        if cur is None or _panel_stamp(panel) >= _panel_stamp(
+                entries[cur]["panel"]):
+            best[key] = idx
+    keep = set(best.values())
+    return [e for i, e in enumerate(entries) if i in keep]
+
+
+def _drop_undated_entries(entries: List[Dict[str, Any]]
+                          ) -> List[Dict[str, Any]]:
+    """跨标签：同来源、同基名已有按日版本时，不带日期的老窗口隐藏。"""
+    dated = {(e["source"], _panel_base_stem(e["panel"]))
+             for e in entries if not e.get("sample") and e["date"]}
+    out: List[Dict[str, Any]] = []
+    for entry in entries:
+        if entry.get("sample"):
+            out.append(entry)
+            continue
+        if (not entry["date"]
+                and (entry["source"], _panel_base_stem(entry["panel"]))
+                in dated):
+            continue
+        out.append(entry)
+    return out
+
+
+def _render_lane(source: str, entries: List[Dict[str, Any]], *,
+                 local: str) -> str:
+    """一个类型里的一个来源：自己的日期下拉 + 未按日窗口 + 模板样例。"""
+    samples = [e for e in entries if e.get("sample")]
+    dated: Dict[str, List[Dict[str, Any]]] = {}
+    date_order: List[str] = []
+    undated: List[Dict[str, Any]] = []
+    for entry in entries:
+        if entry.get("sample"):
+            continue
+        if entry["date"]:
+            if entry["date"] not in dated:
+                dated[entry["date"]] = []
+                date_order.append(entry["date"])
+            dated[entry["date"]].append(entry["panel"])
+        else:
+            undated.append(entry["panel"])
+    date_order.sort(reverse=True)
+
+    blocks: List[str] = []
+    if undated:
+        blocks.extend(_render_panel_group(undated, local=local,
+                                          tab_machine=source))
+    if dated:
+        today = _cst_today()
+        opts = "".join(
+            '<option value="%s"%s>%s（%d）</option>'
+            % (esc(ds), " selected" if k == 0 else "",
+               esc(_date_label(ds, today)), len(dated[ds]))
+            for k, ds in enumerate(date_order))
+        blocks.append(
+            '<div class="datebar"><label>报告日期 '
+            '<select class="datesel" title="切换查看不同日期收到的报告">%s'
+            '</select></label><span class="datehint">保留最近 %d 天</span></div>'
+            % (opts, DATE_WINDOW_DAYS))
+        for k, ds in enumerate(date_order):
+            inner = "".join(_render_panel_group(
+                dated[ds], local=local, tab_machine=source))
+            blocks.append('<div class="dategroup%s" data-date="%s">%s</div>'
+                          % (" active" if k == 0 else "", esc(ds), inner))
+    for entry in samples:
+        tab = entry["tab"]
+        tpl = ((tab.get("meta") or {}).get("template") or "")
+        blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
+                      % (tpl or DEFAULT_SAMPLE))
+
+    panels = [e["panel"] for e in entries if not e.get("sample")]
+    note = "%d 个窗口" % len(panels)
+    if len(date_order) > 1:
+        note += " · %d 天" % len(date_order)
+    if panels and not date_order:
+        note += " · 未按日归档"
+    dtimes = [(p.get("meta") or {}).get("data_time") for p in panels
+              if (p.get("meta") or {}).get("data_time")]
+    if dtimes:
+        note += " · 最新数据时间 %s" % _fmt_data_time(max(dtimes))
+    label = "本机" if source == local else (source or "未知来源")
+    tab_ids = sorted({str(e["tab"].get("id") or "") for e in entries})
+    return ('<div class="lane" data-source="%s" data-tab="%s">'
+            '<div class="lane-head"><h3>来源 %s</h3>'
+            '<span class="lane-note">%s</span></div>%s</div>'
+            % (esc(source), esc(" ".join(tab_ids)), esc(label),
+               esc(note), "".join(blocks)))
+
+
 def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     # 顺序有讲究：任务表过滤（_drop_stale_panels）必须在按机器拆分之前做，
     # 它只能用标签所属机器的清单管自己推的窗口；拆分之后每组都挂着一份本机
@@ -1006,132 +1251,85 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     page_title = title or state.get("title") or "Async Dashboard"
     local = str(state.get("machine") or server or "本机")
 
-    # 按机器分组：本机在前，其它机器按名字排。data-machine 用不透明分组号，
-    # 不把机器名写进 DOM（机器名只在分组标签里给人看，仍按「本机 / 远程」区分）。
-    groups: List[Dict[str, Any]] = []
-    index: Dict[str, int] = {}
+    # 把窗口铺平成 entry，再按资产类型/来源归组。类型优先于机器：同一台机器
+    # 的股票和债券窗口会被拆到不同大类里；同一大类里再按来源分车道。
+    entries: List[Dict[str, Any]] = []
     for tab in tabs:
-        machine = str(tab.get("machine") or tab.get("server_id") or local)
-        if machine not in index:
-            index[machine] = len(groups)
-            groups.append({"machine": machine, "gid": "", "tabs": []})
-        groups[index[machine]]["tabs"].append(tab)
-    groups.sort(key=lambda g: (0 if g["machine"] == local else 1,
-                               str(g["machine"])))
-    for i, g in enumerate(groups):
-        g["gid"] = "m%d" % i
-    multi = len(groups) > 1
-    # 默认打开窗口最多的机器组（真正有数据的那组）；并列时优先远程数据组，
-    # 避免主站自己的「接入说明」把数据页挡在前面。
-    def _group_panels(g: Dict[str, Any]) -> int:
-        return sum(len(t.get("panels") or []) for t in g["tabs"])
-    default_gi = 0
-    if groups:
-        # 先看这组有几个标签，再看窗口数：本机任务通常分在地产/股票/宏观债券
-        # 等多个标签里，应该继续作为默认页；另一台机器只推一个「私有任务」
-        # 标签、窗口很多时也不能把用户的主页顶掉，它还在顶部机器栏里。
-        default_gi = max(
-            range(len(groups)),
-            key=lambda i: (len(groups[i]["tabs"]),
-                           _group_panels(groups[i]),
-                           1 if groups[i]["machine"] != local else 0))
-    default_gid = groups[default_gi]["gid"] if groups else ""
+        tab_machine = str(tab.get("machine") or tab.get("server_id") or local)
+        panels = list(tab.get("panels") or [])
+        if not panels:
+            entries.append({"type": _tab_type(tab) or "misc",
+                            "source": tab_machine, "panel": None,
+                            "tab": tab, "date": "", "sample": True,
+                            "tab_id": str(tab.get("id") or "")})
+            continue
+        for panel in panels:
+            entries.append({"type": _panel_type(panel, tab),
+                            "source": _entry_machine(panel, tab, local),
+                            "panel": panel, "tab": tab,
+                            "date": _panel_date(panel)})
+    entries = _drop_undated_entries(_dedupe_entries(entries))
 
-    machine_bar = ""
-    if multi:
-        bits = []
-        for g in groups:
-            label = "本机" if g["machine"] == local else g["machine"]
-            bits.append('<button data-machine="%s">%s<span class="count">%d</span></button>'
-                        % (esc(g["gid"]), esc(label), len(g["tabs"])))
-        machine_bar = '<nav class="machines">%s</nav>' % "".join(bits)
+    # 未知类型一律落到「其他」，保证每个窗口都有去处。
+    for entry in entries:
+        if entry["type"] not in TYPE_TITLES:
+            entry["type"] = "misc"
 
-    tabbars, sections = [], []
-    for gi, group in enumerate(groups):
-        gid = group["gid"]
-        items = group["tabs"]
-        btns = []
-        for i, tab in enumerate(items):
-            tid = tab.get("id") or ""
-            panels = tab.get("panels") or []
-            tab_machine = str(group.get("machine") or local)
-            tab_src = _src_badge(tab_machine, local)
-            tab_src_html = (" " + tab_src) if tab_src else ""
-            label_template = ((tab.get("meta") or {}).get("template") or "")
-            # 默认机器组的第一个 tab 高亮；初始只有这组的 section 可见
-            btns.append('<button data-tab="%s" class="%s">%s<span class="count">%d</span></button>'
-                        % (esc(tid), "active" if (gi == default_gi and i == 0) else "",
-                           esc(tab.get("title") or tid), len(panels)))
-            active = " active" if (gi == default_gi and i == 0) else ""
+    by_type: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in entries:
+        by_type.setdefault(entry["type"], []).append(entry)
+    present = sorted(by_type, key=lambda t: TYPE_RANK.get(t, 999))
 
-            blocks: List[str] = []
-            if not panels:
-                blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
-                              % (label_template or DEFAULT_SAMPLE))
+    # 默认打开窗口最多的大类；并列时按 TYPE_ORDER 靠前的优先。
+    default_type = present[0] if present else ""
+    if present:
+        default_type = max(present, key=lambda t: (
+            sum(1 for e in by_type[t] if not e.get("sample")),
+            -TYPE_RANK.get(t, 999)))
 
-            # 按日归档的窗口（id 带 __YYYYMMDD / meta.date）在标签页里分组：
-            # 有两天以上时给出日期下拉框，默认打开最新一天；每天有几格可多可少。
-            dated: Dict[str, List[Dict[str, Any]]] = {}
-            date_order: List[str] = []
-            undated: List[Dict[str, Any]] = []
-            for p in panels:
-                ds = _panel_date(p)
-                if ds:
-                    if ds not in dated:
-                        dated[ds] = []
-                        date_order.append(ds)
-                    dated[ds].append(p)
-                else:
-                    undated.append(p)
-            date_order.sort(reverse=True)
+    type_btns: List[str] = []
+    sections: List[str] = []
+    for tkey in present:
+        items = by_type[tkey]
+        real = sum(1 for e in items if not e.get("sample"))
+        type_btns.append(
+            '<button data-type="%s">%s<span class="count">%d</span></button>'
+            % (esc(tkey), esc(TYPE_TITLES[tkey]), real or len(items)))
 
-            # 不按日归档的窗口（雪球登录入口等）不随日期切换，一直显示。
-            if undated:
-                blocks.extend(_render_panel_group(undated, local=local,
-                                                  tab_machine=tab_machine))
-            if dated:
-                today = _cst_today()
-                # 哪怕目前只有一天也把日期条显示出来：用户第一次打开就能看到
-                # 「按日归档、保留最近一周」，之后每天都多一个选项。
-                opts = "".join(
-                    '<option value="%s"%s>%s（%d）</option>'
-                    % (esc(ds), " selected" if k == 0 else "",
-                       esc(_date_label(ds, today)), len(dated[ds]))
-                    for k, ds in enumerate(date_order))
-                blocks.append(
-                    '<div class="datebar"><label>报告日期 '
-                    '<select class="datesel" title="切换查看不同日期收到的报告">%s'
-                    '</select></label><span class="datehint">保留最近 %d 天</span></div>'
-                    % (opts, DATE_WINDOW_DAYS))
-                for k, ds in enumerate(date_order):
-                    inner = "".join(_render_panel_group(
-                        dated[ds], local=local, tab_machine=tab_machine))
-                    blocks.append('<div class="dategroup%s" data-date="%s">%s</div>'
-                                  % (" active" if k == 0 else "", esc(ds), inner))
-
-            note = "%d 个窗口" % len(panels)
-            if len(date_order) > 1:
-                note += " · %d 天" % len(date_order)
-            # 页面上直接标出这一板块最新的数据时间，用户一眼就能知道看到的
-            # 是不是昨天的数（今天任务还没跑时，默认展示的就是最近一版）。
-            dtimes = [_panel_stamp(p) for p in panels
-                      if (p.get("meta") or {}).get("data_time")]
-            if dtimes:
-                note += " · 最新数据时间 %s" % _fmt_data_time(max(dtimes))
-            sections.append("""
-<section class="tab%s" data-tab="%s" data-machine="%s">
-  <h2>%s%s</h2>
+        lanes: Dict[str, List[Dict[str, Any]]] = {}
+        for entry in items:
+            lanes.setdefault(entry["source"], []).append(entry)
+        # 本机来源排最前，其余按机器名排：用户先看到自己这台，再对比远端。
+        sources = sorted(lanes, key=lambda s: (0 if s == local else 1,
+                                               str(s).casefold()))
+        chips = ['<button data-source="*" class="active">全部'
+                 '<span class="count">%d</span></button>' % (real or len(items))]
+        for src in sources:
+            lane_real = sum(1 for e in lanes[src] if not e.get("sample"))
+            label = "本机" if src == local else (src or "未知来源")
+            chips.append(
+                '<button data-source="%s">%s<span class="count">%d</span></button>'
+                % (esc(src), esc(label), lane_real or len(lanes[src])))
+        lane_html = "".join(_render_lane(src, lanes[src], local=local)
+                            for src in sources)
+        note = "%d 个窗口 · %d 个来源" % (real or len(items), len(sources))
+        sections.append("""
+<section class="type%s" data-type="%s">
+  <h2>%s</h2>
   <div class="tab-note">%s</div>
+  <nav class="sourcechips">%s</nav>
   %s
-</section>""" % (active, esc(tid), esc(gid), esc(tab.get("title") or tid),
-                 tab_src_html, note, "".join(blocks)))
-        tabbars.append('<nav class="tabs tabbar" data-machine="%s">%s</nav>'
-                       % (esc(gid), "".join(btns)))
+</section>""" % (" active" if tkey == default_type else "", esc(tkey),
+                 esc(TYPE_TITLES[tkey]), esc(note), "".join(chips),
+                 lane_html))
 
-    if not tabs:
-        sections.append('<section class="tab active"><h2>还没有标签</h2>'
+    if not sections:
+        sections.append('<section class="type active" data-type="misc">'
+                        '<h2>还没有数据</h2>'
                         '<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
                         '</section>' % DEFAULT_SAMPLE)
+    type_bar = ('<nav class="types">%s</nav>' % "".join(type_btns)
+                if type_btns else "")
 
     role_txt = "主 Server · 全量" if role == "main" else "分布式 Server · 仅本机"
     return """<!doctype html>
@@ -1145,12 +1343,11 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
   <button class="fsbtn" id="page-fs" title="整页全屏（Esc 退出）">⛶ 全屏</button>
 </header>
 %s
-%s
 <main>%s</main>
 <footer>Async Dashboard %s · 数据只存「要显示什么」，业务数据留在各任务自己的库</footer>
-<script>var DEFAULT_MACHINE=%s;%s</script>
+<script>var DEFAULT_TYPE=%s;%s</script>
 </body></html>""" % (esc(page_title), _CSS, esc(page_title), esc(role_txt),
                      esc(scope), esc(rev), esc(gen),
-                     machine_bar, "".join(tabbars),
+                     type_bar,
                      "".join(sections), esc(state.get("version") or ""),
-                     json.dumps(default_gid), _JS)
+                     json.dumps(default_type), _JS)
