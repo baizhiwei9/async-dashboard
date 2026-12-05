@@ -15,7 +15,10 @@
 子类（stock-dashboard / precious-task）只需要选存储、覆盖 ``collect()``。
 """
 from .dashboard import AsyncDashboard
+from .errors import ApiError
+from .mirror import MirrorSqliteBackend, StateMirror, restore_state_db
 from .model import Fact, Label, Message, Panel
+from .server import create_app
 from .storage import MemoryBackend, FileBackend, StorageBackend, backend_from_spec
 from .client import DashboardClient
 from .lock import RWLock
@@ -24,5 +27,6 @@ __version__ = "1.0.0"
 __all__ = [
     "AsyncDashboard", "Label", "Panel", "Fact", "Message",
     "StorageBackend", "MemoryBackend", "FileBackend", "backend_from_spec",
-    "DashboardClient", "RWLock", "__version__",
+    "DashboardClient", "RWLock", "ApiError", "create_app",
+    "MirrorSqliteBackend", "StateMirror", "restore_state_db", "__version__",
 ]
