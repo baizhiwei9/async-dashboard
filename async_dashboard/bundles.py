@@ -1085,8 +1085,15 @@ class BundleStore:
         full, err = self._file_existing(tab, rel, key2, origin)
         if not err:
             return full, err
-        if err == "文件不存在" and self.restore(tab, key2, origin=origin):
-            return self._file_existing(tab, rel, key2, origin)
+        if err == "文件不存在":
+            try:
+                restored = self.restore(tab, key2, origin=origin)
+            except BundleError as e:
+                # 旧包本身不合法（比如入口页是数据转储）：读文件失败而已，
+                # 不能让调用方（渲染/下载）跟着 500。
+                return "", str(e)
+            if restored:
+                return self._file_existing(tab, rel, key2, origin)
         return full, err
 
     def _file_existing(self, tab: str, rel: str, key2: str = "",

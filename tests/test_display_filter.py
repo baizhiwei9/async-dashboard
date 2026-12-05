@@ -121,6 +121,49 @@ def test_displayable_state_keeps_working_bundle():
     assert any(t["id"] == "rep" for t in state["tabs"])
 
 
+def _zip_bytes(files):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, body in files.items():
+            zf.writestr(name, body)
+    return buf.getvalue()
+
+
+def test_legacy_data_dump_bundle_does_not_500_render(tmp_path):
+    """老库里存着入口页是数据转储的包：恢复失败只能隐藏窗口，不能整页 500。
+
+    2026-12-05 tvy 部署新渲染后首页 500：``displayable_state`` 调
+    ``bundles.file``，磁盘清掉后按 zip_b64 恢复，``_extract_zip`` 发现入口页
+    只是 JSON 数据转储而抛 BundleError，异常一路冒到 ASGI。一个坏窗口不该
+    把整个看板打不开。
+    """
+    import base64
+    import shutil
+    from async_dashboard.storage import MemoryBackend
+    d = AsyncDashboard(storage=MemoryBackend(), role="main", server_id="main",
+                       machine="center", bundle_root=str(tmp_path))
+    d.put_bundle("dump", _zip_bytes({"index.html": "<h1>原本正常</h1>"}))
+    # 模拟老版本入库、入口页其实是数据转储的那份 zip_b64
+    doc = dict(d.storage.get(d.NS_BUNDLE, "dump"))
+    bad = ('<html><body><div class="sub">20261203_vol.json'
+           ' · 12-03 08:04</div><table class="kv"><tr><th>date</th>'
+           '<td>2026-12-03</td></tr></table></body></html>')
+    doc.update({"zip_b64": base64.b64encode(
+                    _zip_bytes({"index.html": bad})).decode("ascii"),
+                "sha256": "deadbeef", "entry": "index.html", "kind": "zip"})
+    d.storage.put(d.NS_BUNDLE, "dump", doc)
+    shutil.rmtree(str(tmp_path / "dump"))
+
+    panel = [p for p in d.state("all")["tabs"] if p["id"] == "dump"][0]["panels"][0]
+    assert d.panel_displayable(panel) is False      # 不再抛 BundleError
+    full, err = d.bundle_file("dump", "index.html")
+    assert not full and "入口页" in err
+    html = d.render()                               # 整页仍能渲染
+    assert "dump" not in html
+
+
 # ── 4. 拿到新数据后，过期的自检报错不再显示 ───────────────────
 def _center_panel(pid, title, stamp, *, content="", role=None):
     meta = {"artifact": "center"}
