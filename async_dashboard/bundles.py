@@ -33,6 +33,8 @@ import zipfile
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+from .watermark import watermark_bytes
+
 NS_BUNDLE = "bundles"
 NS_IMAGE = "images"                 # 单独登记图片：不要求 HTML 入口
 ENTRY_DEFAULT = "index.html"
@@ -717,13 +719,18 @@ class BundleStore:
     # ── 图片：不要求 HTML 入口，直接落盘、登记 ──
     def put_images(self, tab: str, items, *, title: str = "",
                    machine: str = "", server_id: str = "",
-                   origin: str = "") -> Dict[str, Any]:
+                   origin: str = "", watermark: bool = False) -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<name>``。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
         同一个 tab 下按文件名覆盖、**不清空**已有 HTML/其它图片，所以图片和
         ``put`` 上传的报告包可以共用一个 tab。每张图在 ``images`` 命名空间登记
         一行，供 ``/api/v1/images`` 列表与 ``sync`` 补推使用。
+
+        ``watermark=True``（看板收图入口默认开）时，落盘前给 PNG/JPEG 右上角
+        打红色收图时间；注释里带标记，已打过的不重复打。同一 ``tab/name`` 的
+        源字节 sha 没变就直接沿用上一次的结果（不重写文件、不刷新水印时间），
+        这样每分钟重复收集不会产生新字节、也不会触发反复同步。
         """
         tab = str(tab or "").strip()
         if not TAB_RE.match(tab):
@@ -741,24 +748,32 @@ class BundleStore:
             ext = os.path.splitext(rel)[1].lower()
             if ext not in IMAGE_EXT:
                 raise BundleError("不支持的图片类型：%s" % rel)
-            body = bytes(data or b"")
-            if not body:
+            raw = bytes(data or b"")
+            if not raw:
                 raise BundleError("图片为空：%s" % rel)
-            if len(body) > self.max_image:
+            if len(raw) > self.max_image:
                 raise BundleError("图片太大：%s（%d > %d 字节）"
-                                  % (rel, len(body), self.max_image))
+                                  % (rel, len(raw), self.max_image))
             dest = os.path.join(out, rel)
+            key = self._doc_key(tab, rel, owner)
+            prev = self.storage.get(NS_IMAGE, key) or {}
+            source_sha = hashlib.sha256(raw).hexdigest()
+            # 同一张源图重复收集 / 重复转发：沿用上次结果，不重写文件，也不
+            # 重新计时——否则每分钟一次收集会让水印时间和文件 sha 一直变。
+            if prev.get("source_sha256") == source_sha and os.path.isfile(dest):
+                saved.append(prev)
+                continue
+            body = watermark_bytes(raw) if watermark else raw
             os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
             tmp = dest + ".tmp.%d" % os.getpid()
             with open(tmp, "wb") as f:
                 f.write(body)
             os.replace(tmp, dest)
             base = "%s/%s" % (tab, rel)
-            key = self._doc_key(tab, rel, owner)
-            prev = self.storage.get(NS_IMAGE, key) or {}
             doc = {"tab": tab, "name": rel, "size": len(body),
                    "key": base, "origin": owner or self.local_machine,
                    "sha256": hashlib.sha256(body).hexdigest(),
+                   "source_sha256": source_sha,
                    "title": (title or os.path.basename(rel))[:160],
                    "machine": str(machine or ""),
                    "server_id": str(server_id or ""),

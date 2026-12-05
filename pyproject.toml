@@ -21,6 +21,8 @@ include = ["async_dashboard*"]
 [project.optional-dependencies]
 # 服务型部署（precious-center / stock-center）才需要；框架核心零依赖。
 server = ["fastapi>=0.100"]
+# 收图右上角打「收到时间」水印；没装 Pillow 时框架照常收图，只是不打字。
+watermark = ["pillow>=9.0"]
 
 [project.scripts]
 async-dashboard = "async_dashboard.cli:main"

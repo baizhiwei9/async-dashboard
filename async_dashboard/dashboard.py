@@ -679,7 +679,7 @@ class AsyncDashboard:
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=owner,
                                        server_id=self.server_id,
-                                       origin=owner)
+                                       origin=owner, watermark=True)
         # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
         for item in info.get("images") or []:
             self._touch_seq(self.NS_IMAGE,
