@@ -53,6 +53,37 @@ def test_empty_tab_shows_sample():
     assert "empty" in html
 
 
+def test_empty_factor_tab_shows_factor_sample():
+    """因子大类没有窗口时给因子专属范本样，不再拿通用样例顶。"""
+    html = render_dashboard(_state([
+        {"id": "p_factor", "title": "因子", "order": 1, "server_id": "main",
+         "panels": [], "meta": {"section": "factor"}},
+    ]))
+    assert 'data-type="factor"' in html
+    assert "因子模板" in html and "IC 均值" in html
+    assert "这是一个标签页的样子" not in html
+
+
+def test_empty_other_tab_keeps_default_sample():
+    html = render_dashboard(_state([
+        {"id": "p_stock", "title": "股票", "order": 1, "server_id": "main",
+         "panels": [], "meta": {"section": "stock"}},
+    ]))
+    assert "这是一个标签页的样子" in html
+    assert "因子模板" not in html
+
+
+def test_tab_template_overrides_type_sample():
+    """接入方自己推的 tab 范本样优先级最高。"""
+    html = render_dashboard(_state([
+        {"id": "p_factor", "title": "因子", "order": 1, "server_id": "main",
+         "panels": [], "meta": {"section": "factor",
+                                "template": "<div>自定义因子样例</div>"}},
+    ]))
+    assert "自定义因子样例" in html
+    assert "因子模板" not in html
+
+
 def test_xml_embed():
     xml = ('<panel><embed type="iframe" src="https://a/b.html" title="XML 页"/>'
            '<legend><item label="机会" color="#0f0" value="2"/></legend></panel>')
