@@ -241,6 +241,27 @@ def _looks_base64(text: str) -> bool:
     return len(t) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", t) is not None
 
 
+def _sniff_head_text(head: bytes) -> str:
+    """把 8192 字节嗅探窗口解成文本：只容忍窗口末尾被切开的 1~3 个残缺字节。
+
+    窗口是按字节截断的，末尾可能正好落在多字节 UTF-8 字符中间（例如 8192
+    落在汉字三字节的首字节之后）。这种情况把末尾不完整的 1~3 字节去掉再严格
+    解码即可——内容本身仍是合法 UTF-8。
+
+    但不能用 ``errors="ignore"``：那会把二进制里的非法字节悄悄丢掉、只留
+    ASCII 片段，让字体、打包片段这类文件误命中 HTML 标签规则、被存成页面。
+    窗口内部本来就有非法字节（真二进制、非 UTF-8 编码的页面）时这里返回空串，
+    交由调用方按「无法识别的 Blob」拒收。
+    """
+    for cut in range(4):
+        chunk = head[: len(head) - cut] if cut else head
+        try:
+            return chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return ""
+
+
 def _sniff_kind(raw: bytes) -> str:
     """按内容（不是 Content-Type）判断这个 Blob 是什么：``zip``/``html``/``gzip``/``""``。
 
@@ -254,10 +275,10 @@ def _sniff_kind(raw: bytes) -> str:
         return "zip"
     if head[:2] == GZIP_MAGIC:
         return "gzip"
-    # head 是按字节截断的 8192 字节，边界可能切在多字节 UTF-8 字符中间。
-    # 这里只做类型嗅探，忽略残缺尾巴即可；严格解码会把带中文的 HTML 误判成
-    # 无法识别的二进制（例如 8192 落在汉字的三字节中间）。
-    text = head.decode("utf-8", "ignore")
+    # head 是按字节截断的 8192 字节，边界可能切在多字节 UTF-8 字符中间：
+    # 去掉末尾残缺的 1~3 字节再严格解码，既不误判带中文的 HTML，也不把二进制
+    # 当成 html（见 _sniff_head_text）。
+    text = _sniff_head_text(head)
     return "html" if MARKUP_RE.search(text) else ""
 
 

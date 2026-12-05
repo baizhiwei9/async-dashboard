@@ -75,6 +75,20 @@ def test_raw_html_with_multibyte_char_on_sniff_boundary(tmp_path):
     assert d.bundles.data("blob_html_utf8_cut") == html
 
 
+def test_binary_with_html_like_bytes_still_rejected(tmp_path):
+    """窗口内部有非法字节时仍按「无法识别」拒收。
+
+    只容忍 8192 窗口末尾被截断的 1~3 字节；若用 errors="ignore" 硬解，二进制
+    里夹的 <html> 字样会漏出来，字体、打包片段这类文件就被误存成页面。
+    """
+    d = _dash(tmp_path)
+    blob = b"\x00\xff\xfe\x01<htm" + b"\x00" + b"l><body>pseudo</body></html>"
+    got = _post(d.api(), "/api/v1/bundles/blob_html_fake", blob)
+    assert got.status == 400, got.body
+    assert "无法识别".encode() in got.body
+    assert d.bundles.info("blob_html_fake") is None
+
+
 def test_gzip_html_blob(tmp_path):
     d = _dash(tmp_path)
     got = _post(d.api(), "/api/v1/bundles/blob_gz",
