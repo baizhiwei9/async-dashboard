@@ -367,6 +367,10 @@ def test_panel_type_rules():
                        {"id": "p_upload"}) == "factor"
     assert _panel_type({"title": "认不出", "meta": {}},
                        {"id": "p_macro_bond"}) == "macro"
+    # 银行理财全景监测含中债/10Y 国债/利差，归债券而不是宏观
+    assert _panel_type({"title": "银行理财全景监测 · 报告",
+                        "meta": {"task": "wealth_monitor"}},
+                       {"id": "p_bond"}) == "bond"
 
 
 def test_panel_date_from_image_title_or_filename():
