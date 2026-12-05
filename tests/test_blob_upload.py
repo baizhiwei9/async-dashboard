@@ -57,6 +57,24 @@ def test_raw_html_blob_as_octet_stream(tmp_path):
     assert page.status == 200 and "每日 Blob".encode() in page.body
 
 
+def test_raw_html_with_multibyte_char_on_sniff_boundary(tmp_path):
+    """8192 字节嗅探窗口切在汉字中间时，不能把 HTML 误判成二进制。
+
+    中文报告只要总长度跨过 8KB 就可能触发；严格 utf-8 解码会因残缺尾巴
+    抛 UnicodeDecodeError，进而 400 拒收整页。
+    """
+    d = _dash(tmp_path)
+    head = b"<!doctype html><html><body>"
+    # 让第一个汉字正好从第 8191 字节开始，被 head[:8192] 切成两半
+    pad = b"a" * (8191 - len(head))
+    html = head + pad + "每日看板".encode("utf-8") + b"</body></html>"
+    got = _post(d.api(), "/api/v1/bundles/blob_html_utf8_cut", html)
+    assert got.status == 200, got.body
+    body = json.loads(got.body.decode())
+    assert body["bundle"]["kind"] == "html"
+    assert d.bundles.data("blob_html_utf8_cut") == html
+
+
 def test_gzip_html_blob(tmp_path):
     d = _dash(tmp_path)
     got = _post(d.api(), "/api/v1/bundles/blob_gz",
