@@ -429,6 +429,24 @@ def _render_xml(content: str, panel: Dict[str, Any]) -> str:
     return "".join(out)
 
 
+#: 一整页自带 <style>/<body> 的 HTML 窗口：直接内联会把它的 body 背景、字号
+#: 等全局样式灌进主看板（实测「美债监控周报」的内联 body{background:#f8fafc}
+#: 把深色主页面整片刷成白色，窗口自己还是深色，看着像坏掉）。
+#: 这种窗口改成 srcdoc iframe 隔离，样式不外泄。
+_FULL_HTML_RE = re.compile(r"<(?:!doctype|html|body|head|style)\b", re.I)
+
+
+def _isolate_html(content: str, title: str, height: str) -> str:
+    """把整页 HTML 塞进 srcdoc iframe：只借沙箱渲染，不污染主页面样式。"""
+    h = str(height or "").strip()
+    if h and not h.endswith(("px", "%", "vh", "em", "rem")):
+        h = h + "px"
+    return ('<iframe srcdoc="%s" title="%s" loading="lazy" '
+            'style="width:100%%;border:0;height:%s"></iframe>'
+            % (_html.escape(content, quote=True), _html.escape(title, quote=True),
+               _html.escape(h or "520px")))
+
+
 def _src_badge(machine: Any, local: str) -> str:
     """网页来自别的机器时标 ``src: 机器名``；本机页面不加这个徽标。"""
     name = str(machine or "").strip()
@@ -509,6 +527,10 @@ def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
         body = content or ""
         if not body.strip():
             sample_html = need_sample("还没有窗口内容")
+        elif _FULL_HTML_RE.search(body):
+            # 整页 HTML（自带 <style>/<body>）：iframe 隔离，别让它的全局
+            # 样式（尤其是 body 背景）把主看板刷成另一种主题色。
+            body = _isolate_html(body, title, height or "520px")
     elif kind == "markdown":
         body = _md(content)
         if not content.strip():

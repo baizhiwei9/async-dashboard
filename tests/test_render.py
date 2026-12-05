@@ -384,3 +384,35 @@ def test_panel_date_from_image_title_or_filename():
     assert 'data-date="%s"' % iso in html
     assert 'data-type="bond"' in html
     assert "来源 domate" in html
+
+
+def test_full_html_panel_isolated_in_srcdoc_iframe():
+    """整页 HTML 窗口不能内联：它自带的 body 背景会把主看板刷成别的主题色。"""
+    report = ('<!DOCTYPE html><html><head><style>'
+              'body{margin:0;background:#f8fafc;color:#0f172a}</style></head>'
+              '<body><h1>美债监控周报</h1></body></html>')
+    html = render_dashboard(_state([
+        {"id": "p_misc", "title": "其他", "order": 1, "server_id": "main",
+         "meta": {"section": "misc"}, "panels": [
+             {"id": "us_treasury", "title": "美债监控周报", "kind": "html",
+              "content": report, "order": 1, "server_id": "main"},
+         ]},
+    ]))
+    assert "<iframe srcdoc=" in html
+    # 内联的 <style>/<body> 不能出现在主页面里（只在 srcdoc 属性中，已被转义）
+    body_start = html.index('<article class="panel')
+    assert "<style>body{margin:0;background:#f8fafc" not in html[body_start:]
+
+
+def test_plain_html_fragment_still_inline():
+    """普通片段（没有 <style>/<body>）继续内联，不套 iframe。"""
+    html = render_dashboard(_state([
+        {"id": "p_misc", "title": "其他", "order": 1, "server_id": "main",
+         "meta": {"section": "misc"}, "panels": [
+             {"id": "frag", "title": "小片段", "kind": "html",
+              "content": "<div class=\"kpi\">48.2</div>", "order": 1,
+              "server_id": "main"},
+         ]},
+    ]))
+    assert '<div class="kpi">48.2</div>' in html
+    assert "srcdoc" not in html
