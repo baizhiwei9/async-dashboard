@@ -38,6 +38,35 @@ DEFAULT_SAMPLE = """
 </div>
 """
 
+#: 因子大类的范本样：没有窗口时先告诉接入方「因子页应该长什么样」。
+#: 其它大类暂时沿用通用样例，按需再补。
+FACTOR_SAMPLE = """
+<div class="sample-card">
+  <div class="sample-title">因子模板 · 因子页应该长这样</div>
+  <div class="sample-grid">
+    <div class="sample-kpi"><b>因子</b><span>动量</span></div>
+    <div class="sample-kpi"><b>IC 均值</b><span>0.041</span></div>
+    <div class="sample-kpi"><b>多空收益</b><span>+2.8%</span></div>
+    <div class="sample-kpi"><b>拥挤度</b><span>62%</span></div>
+  </div>
+  <div class="sample-chart"><i style="height:42%"></i><i style="height:58%"></i>
+    <i style="height:36%"></i><i style="height:74%"></i><i style="height:66%"></i>
+    <i style="height:81%"></i><i style="height:55%"></i></div>
+  <div class="sample-legend"><span><i style="background:#e05a5a"></i>拥挤</span>
+    <span><i style="background:#4a90e2"></i>中性</span>
+    <span><i style="background:#37b26c"></i>低估</span></div>
+  <div class="sample-note">接入方把因子窗口（IC / 多空收益 / 轮动排名）推给
+    /api/v1/messages，这里就会换成真实内容。</div>
+</div>
+"""
+
+TYPE_SAMPLES = {"factor": FACTOR_SAMPLE}
+
+
+def type_sample(type_key: str) -> str:
+    """某一大类的范本样；没有专属样例时回退到通用样例。"""
+    return TYPE_SAMPLES.get(str(type_key or ""), DEFAULT_SAMPLE)
+
 _CSS = """
 :root{--bg:#0f1216;--panel:#171c22;--line:#262d36;--txt:#d7dee8;--dim:#8a95a5;
 --accent:#4a90e2;--ok:#37b26c;--warn:#e0a33a;--risk:#e05a5a}
@@ -1213,7 +1242,7 @@ def _render_lane(source: str, entries: List[Dict[str, Any]], *,
         tab = entry["tab"]
         tpl = ((tab.get("meta") or {}).get("template") or "")
         blocks.append('<div class="tpl-sample"><span class="badge">模板样例</span>%s</div>'
-                      % (tpl or DEFAULT_SAMPLE))
+                      % (tpl or type_sample(entry.get("type") or _tab_type(tab))))
 
     panels = [e["panel"] for e in entries if not e.get("sample")]
     note = "%d 个窗口" % len(panels)
