@@ -176,13 +176,37 @@ class DashboardAPI:
             return str(client.get("machine") or client.get("id") or "")
         machine, _ = self._machine_of(req)
         if machine:
-            return machine
+            return self._canon(name=machine)
         given = str(req.header("x-dashboard-server") or "")
         if given:
-            return given
+            return self._canon(name=given)
+        if self._admin_ok(req):
+            # 管理 token 是运维口：没指明机器时算中心自己，别落到 IP 上。
+            return str(self.dash.machine or self.dash.server_id or "")
         if req.local_trusted:
             return str(self.dash.machine or self.dash.server_id)
         return str(req.remote or "")
+
+    def _canon(self, name: str) -> str:
+        """把机器名对齐到白名单里的写法；不在名单里原样返回（由拒绝逻辑判定）。"""
+        from .settings import canon_machine
+        got = canon_machine(name, getattr(self.dash, "allowed_machines", None) or [])
+        return got or str(name or "").strip()
+
+    def _machine_refusal(self, req: Request):
+        """写操作前查机器名白名单；不在名单里返回 403，否则 ``None``。"""
+        allowed = getattr(self.dash, "allowed_machines", None) or []
+        if not allowed:
+            return None
+        name = self._writer_name(req)
+        if self.dash.machine_allowed(name):
+            return None
+        return Response.json({
+            "ok": False, "error": "machine_not_allowed",
+            "machine": name, "allowed": list(allowed),
+            "message": "机器名 %s 不在白名单里，只允许：%s"
+                       % (name or "(空)", "、".join(allowed)),
+        }, status=403)
 
     def _busy_response(self, kind: str = "") -> Response:
         """写文件忙：429 + Retry-After，让客户端排重试而不是硬等。"""
@@ -230,6 +254,12 @@ class DashboardAPI:
             _, problem = self._machine_of(req)
             if problem:
                 return Response.error(problem, 400)
+        # 机器名白名单：只认配置里的那几台（大小写不敏感）。别人拿旧机器名
+        # / 随手写个名字推上来一律拒绝，别让它污染看板。
+        if req.method not in ("GET", "HEAD", "OPTIONS"):
+            refused = self._machine_refusal(req)
+            if refused is not None:
+                return refused
         if path in ("/", "/dashboard", "/index.html"):
             return await self._render(req)
         if path.startswith("/assets/private/"):
