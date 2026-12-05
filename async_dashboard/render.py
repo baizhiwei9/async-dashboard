@@ -1068,7 +1068,9 @@ _TASK_TYPES = {
     "twosigma_rotation": "factor",
     "bond_three_factor": "bond", "credit_weekly": "bond",
     "term_premium": "bond", "cds_weekly": "bond",
-    "wealth_monitor": "macro", "macro_four_dim": "macro",
+    # 银行理财全景监测主体是债券内容（中债新综合 MA20、10Y 国债、二永 5Y 利差、
+    # 股债性价比），task.json 自己也声明 section=bond，归债券；宏观别抢。
+    "wealth_monitor": "bond", "macro_four_dim": "macro",
     "option_risk_us_cn": "macro",
     "usd_repo_collateral": "liquidity", "margin_season": "liquidity",
     "crude_weekly": "futures", "smc_watch": "futures",
