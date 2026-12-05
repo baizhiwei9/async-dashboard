@@ -41,7 +41,8 @@ from .webpage import pack_webpage
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
                "password", "image_retention_days", "write_retry_after",
-               "machine_tokens", "sync_mode", "allow_ingest", "pull_origins")
+               "machine_tokens", "sync_mode", "allow_ingest", "pull_origins",
+               "allowed_machines")
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -84,6 +85,15 @@ def build_dashboard(args) -> AsyncDashboard:
         cfg["machine_tokens"] = got_tokens
     if not isinstance(cfg.get("machine_tokens"), dict):
         cfg["machine_tokens"] = {}
+    # 机器名白名单：命令行 > 配置文件 > 仓外 secrets.json / 环境变量
+    if not cfg.get("allowed_machines"):
+        try:
+            got_allowed = settings.allowed_machines()
+        except settings.SettingsError as e:
+            print("[async-dashboard] %s" % e, file=sys.stderr)
+            got_allowed = []
+        if got_allowed:
+            cfg["allowed_machines"] = got_allowed
     for item in getattr(args, "machine_token", None) or []:
         name, sep, val = str(item).partition("=")
         if not sep or not name.strip() or not val.strip():

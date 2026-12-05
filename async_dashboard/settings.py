@@ -59,7 +59,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict
+import re
+from typing import Any, Dict, List
 
 CONFIG_ENV = "ASYNC_DASHBOARD_CONFIG"
 SECTION = "center"
@@ -207,6 +208,72 @@ def machine_tokens(path: str = "") -> Dict[str, str]:
         out.update(normalize_machine_tokens(got))
     return out
 
+
+_ALLOWED_MACHINES_ENV = "ASYNC_DASHBOARD_ALLOWED_MACHINES"
+
+
+def normalize_allowed_machines(raw: Any) -> List[str]:
+    """机器名白名单：去空白、去重、保留配置里的原始大小写。
+
+    接受 ``["NAS", "coze", "domate"]`` 或 ``"NAS,coze,domate"``。
+    空列表 = 不限制（老部署行为不变）。
+    """
+    out: List[str] = []
+    seen = set()
+    items = raw
+    if isinstance(raw, str):
+        items = [x for x in re.split(r"[,，\s]+", raw) if x]
+    if not isinstance(items, (list, tuple)):
+        return out
+    for it in items:
+        name = str(it or "").strip()
+        if not name:
+            continue
+        low = name.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(name)
+    return out
+
+
+def canon_machine(name: Any, allowed: Any) -> str:
+    """把机器名对齐到白名单里的写法（大小写不敏感）。
+
+    返回 ``""`` 表示不在白名单；白名单为空时原样返回（不限制）。
+    """
+    got = str(name or "").strip()
+    names = normalize_allowed_machines(allowed)
+    if not got:
+        return ""
+    if not names:
+        return got
+    low = got.lower()
+    for n in names:
+        if n.lower() == low:
+            return n
+    return ""
+
+
+def allowed_machines(path: str = "") -> List[str]:
+    """允许出现在看板上的机器名（``center.allowed_machines`` / 环境变量）。
+
+    环境变量 ``ASYNC_DASHBOARD_ALLOWED_MACHINES`` 用逗号分隔（也接受 JSON 数组），
+    覆盖文件里的值。没配就是空列表 —— 旧部署不受影响。
+    """
+    data = load(path)
+    raw = data.get(SECTION)
+    got: Any = []
+    if isinstance(raw, dict):
+        got = raw.get("allowed_machines", [])
+    env = (os.environ.get(_ALLOWED_MACHINES_ENV) or "").strip()
+    if env:
+        try:
+            parsed = json.loads(env)
+        except ValueError:
+            parsed = env
+        got = parsed
+    return normalize_allowed_machines(got)
 
 def get(key: str, default: str = "", path: str = "") -> str:
     return center(path).get(key, default)

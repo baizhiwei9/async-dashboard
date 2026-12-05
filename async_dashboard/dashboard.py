@@ -109,7 +109,8 @@ class AsyncDashboard:
                  feishu_webhook=None, duplicate_notify=True,
                  duplicate_throttle=DEFAULT_THROTTLE, notify_sink=None,
                  machine_tokens=None, sync_mode: str = "push",
-                 allow_ingest: Optional[bool] = None, pull_origins=None):
+                 allow_ingest: Optional[bool] = None, pull_origins=None,
+                 allowed_machines=None):
         from .storage import MemoryBackend, backend_from_spec
         self.storage = storage if storage is not None and not isinstance(storage, str) \
             else backend_from_spec(storage)
@@ -172,8 +173,13 @@ class AsyncDashboard:
         # 按机器名发的密钥：推（X-Dashboard-Token）和拉（读接口）都用它。
         # 文件里放 center.machine_tokens，CLI 启动时传进来；这个参数不改库，
         # 换机器名/拆密钥只改仓外配置，不重新签发。
-        from .settings import normalize_machine_tokens
+        from .settings import normalize_allowed_machines, normalize_machine_tokens
         self.machine_tokens = normalize_machine_tokens(machine_tokens)
+        # 机器名白名单：只认配置里那几台（大小写不敏感）。空 = 不限制。
+        # 两份来源：构造参数 / 环境变量，二选一都行。
+        if allowed_machines in (None, ""):
+            allowed_machines = os.environ.get("ASYNC_DASHBOARD_ALLOWED_MACHINES") or []
+        self.allowed_machines = normalize_allowed_machines(allowed_machines)
         # 服务端收到别家图片最多留一周（默认 7，可配，上限 7；0=关掉自动清理）
         if image_retention_days is None:
             image_retention_days = os.environ.get("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS")
@@ -2169,12 +2175,37 @@ class AsyncDashboard:
             return bool(source.strip())
         return True
 
+    def machine_allowed(self, name: Any) -> bool:
+        """机器名是否在白名单里（大小写不敏感）；没配白名单时全放行。
+
+        本机自己的名字（``machine`` / ``server_id``）永远放行 —— 否则中心自己
+        推的「本机」窗口会被自己挡掉。
+        """
+        got = str(name or "").strip()
+        if not got:
+            return True
+        if not getattr(self, "allowed_machines", None):
+            return True
+        low = got.lower()
+        allowed = {str(n).strip().lower() for n in self.allowed_machines}
+        if low in allowed:
+            return True
+        own = {str(self.machine or "").strip().lower(),
+               str(self.server_id or "").strip().lower()} - {""}
+        return low in own
+
     def displayable_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
-        """去掉打不开的窗口；一个标签里全打不开就整条隐藏。"""
+        """去掉打不开的窗口；一个标签里全打不开就整条隐藏。
+
+        同时按机器名白名单过滤：不在名单里的机器（例如改名前的旧机器）留下的
+        历史窗口不再显示，等它的数据被清掉也行，留着也不碍眼。
+        """
         tabs: List[Dict[str, Any]] = []
         for tab in state.get("tabs") or []:
             panels = [p for p in (tab.get("panels") or [])
-                      if self.panel_displayable(p)]
+                      if self.machine_allowed(p.get("machine") or p.get("origin")
+                                              or tab.get("machine"))
+                      and self.panel_displayable(p)]
             if not panels:
                 continue
             row = dict(tab)
