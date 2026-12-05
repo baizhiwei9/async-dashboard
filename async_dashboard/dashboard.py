@@ -2137,7 +2137,12 @@ class AsyncDashboard:
         content = str(panel.get("content") or "")
         source = str(panel.get("source") or "")
         if kind in ("htmlzip", "image"):
-            full, _err = self._locate_panel_file(panel)
+            try:
+                full, _err = self._locate_panel_file(panel)
+            except BundleError:
+                # 旧包的入口页可能是数据文件转储，磁盘丢了想从 zip_b64 恢复时
+                # 才抛 BundleError。一个坏窗口不该把整页渲染打成 500。
+                return False
             if not full:
                 return False
             if kind == "htmlzip":
