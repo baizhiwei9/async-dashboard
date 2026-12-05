@@ -110,34 +110,86 @@ def test_upload_records_writer_machine(tmp_path):
     assert panel["machine"] == "nas-1"
 
 
-# ── 渲染：按机器分组，本机在前；机器名不进 DOM 属性 ──
-def test_render_groups_by_machine_local_first():
+# ── 渲染：按资产类型分组，机器降为类型内的来源车道；本机来源在前 ──
+def test_render_groups_by_type_with_source_lanes_local_first():
     html = render_dashboard(_state([
         {"id": "remote1", "title": "远程页", "order": 1, "machine": "nas-m",
          "server_id": "", "panels": []},
         {"id": "local1", "title": "本机页", "order": 1, "machine": "main-m",
          "server_id": "", "panels": []},
     ]))
-    assert 'nav class="machines"' in html
-    assert html.index("本机页") < html.index("远程页")
-    assert 'data-machine="nas-m"' not in html and 'data-machine="main-m"' not in html
-    assert 'data-machine="m0"' in html and 'data-machine="m1"' in html
-    assert "本机" in html and "nas-m" in html          # 分组标签给人看
+    assert 'nav class="types"' in html
+    assert 'data-type="misc"' in html
+    assert 'data-source="main-m"' in html and 'data-source="nas-m"' in html
+    assert html.index('data-source="main-m"') < html.index('data-source="nas-m"')
+    assert "来源 本机" in html and "来源 nas-m" in html
+    assert 'data-machine=' not in html          # 不再按机器切页
 
 
-# ── 渲染：来自别人的网页标 src: 机器名，本机页面不标 ──
-def test_render_marks_remote_page_with_src_machine():
-    html = render_dashboard(_state([
-        {"id": "remote1", "title": "远程页", "order": 1, "machine": "nas-m",
-         "server_id": "", "panels": []},
-        {"id": "local1", "title": "本机页", "order": 1, "machine": "main-m",
-         "server_id": "", "panels": []},
-    ]))
-    secs = dict(re.findall(
-        r'<section class="tab[^"]*" data-tab="([^"]+)"[^>]*>(.*?)</section>',
-        html, re.S))
-    assert "src: nas-m" in secs["remote1"]
-    assert "src:" not in secs["local1"]
+# ── 渲染：类型优先，同一类型的多台机器收在一个大类里 ──
+def test_render_type_first_merges_machines_and_separates_factor():
+    tabs = [
+        {"id": "p_stock", "title": "股票", "machine": "main-m",
+         "server_id": "", "meta": {"section": "stock", "tasks": ["longxia"]},
+         "panels": [
+             {"id": "longxia__report", "title": "龙虾日报", "kind": "htmlzip",
+              "source": "/files/bundles/p_stock/longxia/index.html",
+              "machine": "main-m", "meta": {"task": "longxia",
+                                            "data_time": "2026-12-03 16:33"}},
+         ]},
+        {"id": "p_stock@nas-m", "title": "股票", "machine": "nas-m",
+         "server_id": "", "meta": {"section": "stock"},
+         "panels": [
+             {"id": "hs300_vol__report", "title": "波动率曲面", "kind": "htmlzip",
+              "source": "/files/bundles/p_stock/hs300/index.html",
+              "machine": "nas-m", "meta": {"data_time": "2026-12-03 15:00"}},
+         ]},
+        {"id": "p_factor", "title": "因子", "machine": "main-m",
+         "server_id": "", "meta": {"section": "factor"},
+         "panels": [
+             {"id": "structural_factor__report", "title": "结构因子",
+              "kind": "htmlzip", "source": "/files/bundles/p_factor/sf/index.html",
+              "machine": "main-m", "meta": {"task": "structural_factor",
+                                            "data_time": "2026-12-03 18:00"}},
+         ]},
+    ]
+    html = render_dashboard(_state(tabs))
+    stock = re.search(r'<section class="type[^"]*" data-type="stock".*?</section>',
+                      html, re.S).group(0)
+    factor = re.search(r'<section class="type[^"]*" data-type="factor".*?</section>',
+                       html, re.S).group(0)
+    # 股票大类里同时有本机和 NAS 两条来源车道
+    assert 'data-source="main-m"' in stock and 'data-source="nas-m"' in stock
+    assert "龙虾日报" in stock and "波动率曲面" in stock
+    # 结构因子归到因子大类，不在股票里
+    assert "结构因子" in factor and "结构因子" not in stock
+
+
+# ── 渲染：每个来源有各自的日期下拉，可以独立选日期 ──
+def test_render_source_specific_date_selectors():
+    from datetime import timedelta
+    from async_dashboard.render import _cst_today
+    today = _cst_today()
+    d0 = today.strftime("%Y%m%d")
+    iso = today.strftime("%Y-%m-%d")
+    y0 = (today - timedelta(days=1)).strftime("%Y%m%d")
+    tabs = [{"id": "p_stock", "title": "股票", "machine": "main-m",
+             "server_id": "", "meta": {"section": "stock", "tasks": ["a", "b"]},
+             "panels": [
+                 {"id": "a__report__%s" % y0, "title": "本机 A", "kind": "htmlzip",
+                  "source": "/files/bundles/p_stock/a/index.html",
+                  "machine": "main-m", "meta": {"task": "a"}},
+                 {"id": "a__report__%s" % d0, "title": "本机 A", "kind": "htmlzip",
+                  "source": "/files/bundles/p_stock/a/index.html",
+                  "machine": "main-m", "meta": {"task": "a"}},
+                 {"id": "b__report", "title": "远端 B", "kind": "htmlzip",
+                  "source": "/files/bundles/p_stock/b/index.html",
+                  "machine": "nas-m", "meta": {"task": "b",
+                                               "data_time": iso + " 15:00"}},
+             ]}]
+    html = render_dashboard(_state(tabs))
+    assert html.count('class="datesel"') == 2          # 本机一个、NAS 一个
+    assert 'data-source="main-m"' in html and 'data-source="nas-m"' in html
 
 
 def test_render_marks_foreign_panel_inside_local_tab():

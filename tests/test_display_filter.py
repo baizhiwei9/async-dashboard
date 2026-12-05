@@ -58,8 +58,14 @@ def test_put_bundle_accepts_markdown_report():
     assert info["tab"] == "rep"
 
 
-# ── 2. 渲染时同名窗口只留最近一版 ────────────────────────────
-def test_render_keeps_latest_of_same_daily_panel():
+# ── 2. 同名窗口按日保留：日期下拉里能切历史，同一天只留最近一版 ──
+def test_render_keeps_daily_panels_for_date_switch():
+    from datetime import timedelta
+    from async_dashboard.render import _cst_today
+    today = _cst_today()
+    old = (today - timedelta(days=2)).strftime("%Y-%m-%d")
+    new = today.strftime("%Y-%m-%d")
+
     def img(pid, day):
         return {"id": pid, "label_id": "tank", "title": "坦克资金流向",
                 "kind": "image", "source": "/files/bundles/tank/%s.png" % day,
@@ -68,21 +74,26 @@ def test_render_keeps_latest_of_same_daily_panel():
                          "image": "%s.png" % day}}
     tab = {"id": "tank", "title": "坦克", "order": 1, "server_id": "main",
            "machine": "main",
-           "panels": [img("img__tank__sankey_flow_2026-11-17", "2026-11-17"),
-                      img("img__tank__sankey_flow_2026-11-19", "2026-11-19")]}
+           "panels": [img("img__tank__sankey_flow_%s" % old, old),
+                      img("img__tank__sankey_flow_%s" % new, new)]}
     html = render_dashboard(_state([tab]))
-    assert "2026-11-19.png" in html
-    assert "2026-11-17.png" not in html
+    # 两天都在库里，靠日期下拉切换；默认打开最新一天
+    assert "%s.png" % new in html and "%s.png" % old in html
+    assert 'data-date="%s"' % new in html and 'data-date="%s"' % old in html
+    assert 'value="%s" selected' % new in html
 
 
 def test_render_keeps_different_panels():
-    def img(pid, name, day):
+    from async_dashboard.render import _cst_today
+    day = _cst_today().strftime("%Y-%m-%d")
+
+    def img(pid, name):
         return {"id": pid, "label_id": "m", "title": "市场", "kind": "image",
                 "source": "/files/bundles/m/%s" % name, "order": 1,
                 "server_id": "main",
                 "meta": {"data_time": day, "image_tab": "m", "image": name}}
-    panels = [img("img__m__nav_2026-11-19", "nav.png", "2026-11-19"),
-              img("img__m__stats_2026-11-19", "stats.png", "2026-11-19")]
+    panels = [img("img__m__nav_%s" % day, "nav.png"),
+              img("img__m__stats_%s" % day, "stats.png")]
     html = render_dashboard(_state([
         {"id": "m", "title": "市场", "order": 1, "server_id": "main",
          "machine": "main", "panels": panels}]))
