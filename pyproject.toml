@@ -18,5 +18,9 @@ classifiers = [
 [tool.setuptools.packages.find]
 include = ["async_dashboard*"]
 
+[project.optional-dependencies]
+# 服务型部署（precious-center / stock-center）才需要；框架核心零依赖。
+server = ["fastapi>=0.100"]
+
 [project.scripts]
 async-dashboard = "async_dashboard.cli:main"

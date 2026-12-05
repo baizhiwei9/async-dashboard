@@ -69,6 +69,106 @@ class SqliteBackend(StorageBackend):
         conn.row_factory = sqlite3.Row
         return conn
 
+    # ── 项目表：和 docs/meta 同库，表名按项目前缀区分 ──
+    MIGRATIONS_TABLE = (
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        " project TEXT NOT NULL,"
+        " version INTEGER NOT NULL,"
+        " applied_at REAL NOT NULL,"
+        " PRIMARY KEY (project, version))"
+    )
+
+    @staticmethod
+    def _migration_of(item: Any):
+        """迁移既可以是 ``(version, sql)``，也可以是 dict/对象。"""
+        if isinstance(item, dict):
+            return int(item.get("version", 0)), str(item.get("sql") or "")
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            return int(item[0]), str(item[1] or "")
+        return int(getattr(item, "version")), str(getattr(item, "sql", "") or "")
+
+    def ensure_schema(self, project: str, schema_sql: str = "",
+                      migrations=()) -> int:
+        """建项目表并应用版本化迁移；返回本次应用的迁移数。
+
+        只建不迁：``schema_sql`` 每个进程启动都跑一遍（全部用
+        ``CREATE TABLE IF NOT EXISTS``）；``migrations`` 里未应用的版本按序
+        执行并记到 ``schema_migrations``。一个库可以放多个项目的表，靠
+        ``project`` 列区分，版本号各项目独立。
+        """
+        project = str(project or "").strip()
+        if not project:
+            return 0
+        applied = 0
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                conn.execute(self.MIGRATIONS_TABLE)
+                if schema_sql:
+                    conn.executescript(schema_sql)
+                done = {int(r[0]) for r in conn.execute(
+                    "SELECT version FROM schema_migrations WHERE project=?",
+                    (project,))}
+                for item in migrations or ():
+                    version, sql = self._migration_of(item)
+                    if not version or version in done:
+                        continue
+                    if sql:
+                        conn.executescript(sql)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(project,version,applied_at)"
+                        " VALUES(?,?,?)", (project, version, time.time()))
+                    done.add(version)
+                    applied += 1
+                conn.commit()
+            finally:
+                conn.close()
+        return applied
+
+    def execute(self, sql: str, params=()) -> int:
+        """执行一条写 SQL，返回 rowcount。"""
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                with conn:
+                    cur = conn.execute(sql, tuple(params or ()))
+                    return int(cur.rowcount)
+            finally:
+                conn.close()
+
+    def executemany(self, sql: str, rows=()) -> int:
+        """批量写（迁移/入库用），返回影响行数。"""
+        rows = list(rows or ())
+        if not rows:
+            return 0
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                with conn:
+                    cur = conn.executemany(sql, [tuple(r) for r in rows])
+                    return int(cur.rowcount)
+            finally:
+                conn.close()
+
+    def executescript(self, sql: str) -> None:
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                with conn:
+                    conn.executescript(sql)
+            finally:
+                conn.close()
+
+    def query(self, sql: str, params=()) -> List[Dict[str, Any]]:
+        """执行只读 SQL，返回 dict 列表。"""
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                rows = conn.execute(sql, tuple(params or ())).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
     # ── 协议 ──
     def put(self, ns: str, key: str, doc: Dict[str, Any]) -> None:
         body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
