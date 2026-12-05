@@ -73,6 +73,12 @@ class AsyncDashboard:
     name = "async-dashboard"
     version = "1.0.0"
 
+    #: 服务型子类的项目表：和 docs/meta 落在同一个 state.db 里。
+    #: 表名请自带项目前缀（stock_facts / precious_assets），迁移版本各项目独立。
+    PROJECT = ""
+    SCHEMA_SQL = ""
+    MIGRATIONS: tuple = ()
+
     # 存储命名空间
     NS_LABEL = "labels"
     NS_PANEL = "panels"
@@ -207,6 +213,11 @@ class AsyncDashboard:
     def bootstrap(self) -> "AsyncDashboard":
         if not self._booted:
             self._booted = True
+            try:
+                self.ensure_project_schema()
+            except Exception:                                     # noqa: BLE001
+                import traceback
+                traceback.print_exc()
             try:
                 self.collect()
             except Exception:                                     # noqa: BLE001
@@ -2181,6 +2192,47 @@ class AsyncDashboard:
     def api(self):
         from .api import DashboardAPI
         return DashboardAPI(self, token=self.token, password=self.password)
+
+    # ── 服务型子类钩子（FastAPI 壳 create_app 调用）──
+    def ensure_project_schema(self) -> int:
+        """把子类声明的项目表建进同一个存储；返回本次应用的迁移数。"""
+        project = str(getattr(self, "PROJECT", "") or "")
+        if not project:
+            return 0
+        ensure = getattr(self.storage, "ensure_schema", None)
+        if not callable(ensure):
+            return 0
+        return int(ensure(project, getattr(self, "SCHEMA_SQL", "") or "",
+                          getattr(self, "MIGRATIONS", ()) or ()) or 0)
+
+    def handle_ingest(self, payload: Dict[str, Any], *,
+                      headers: Optional[Dict[str, str]] = None,
+                      remote: str = "") -> Any:
+        """子类钩子：处理 ``POST /api/v1/ingest`` 的 JSON。
+
+        返回 dict 会并入 ``{"ok": true, "ts": ...}`` 信封；业务错误直接
+        ``raise ApiError(status, code, message)``。默认实现返回 501。
+        """
+        from .errors import ApiError
+        raise ApiError(501, "unavailable",
+                       "%s 未实现 ingest" % (self.name,))
+
+    def stats_snapshot(self) -> Dict[str, Any]:
+        """子类钩子：``GET /api/v1/stats`` 的内容（可含 items / totals）。"""
+        return {}
+
+    def health_extra(self) -> Dict[str, Any]:
+        """子类钩子：``GET /api/v1/health`` 的 ``extra`` 字段。"""
+        return {}
+
+    def purge_now(self, days: int = 30) -> Dict[str, Any]:
+        """子类钩子：``POST /api/v1/purge``。默认清图片 + 到期网页包。"""
+        return {"images": self.purge_images(days=days),
+                "bundles": self.purge_bundles(now=None)}
+
+    def mount_routes(self, app) -> None:
+        """子类钩子：注册项目独有 / 历史兼容路由（在兜底转发之前）。"""
+        return None
 
     def serve(self, sync_every: float = 0) -> None:
         self.bootstrap()
