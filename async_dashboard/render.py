@@ -285,12 +285,37 @@ def esc(value: Any) -> str:
     return _html.escape(str(value if value is not None else ""))
 
 
+# 飞书卡（lark_md）惯用的 ``<font color='red'>…</font>`` 配色：看板把它转成
+# 带颜色的 span，而不是被 esc 转义成一串字面量 ``<font>``（看板上看到的
+# “乱码”就是它）。颜色只允许字母或 #hex，落到 style 值里是安全的；内层文本
+# 仍走 esc，不放开任意 HTML。
+_FONT_RE = re.compile(
+    r"<font\s+color\s*=\s*['\"]?([A-Za-z]+|#[0-9A-Fa-f]{3,8})['\"]?\s*>(.*?)</font>",
+    re.I)
+
+
+def _inline(s: str) -> str:
+    """行内样式：粗体、行内代码（输入须已转义）。"""
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"`(.+?)`", r"<code>\1</code>", s)
+    return s
+
+
 def _md(text: str) -> str:
-    """够用就行的 Markdown：标题、粗体、行内代码、列表、表格、段落。"""
-    lines = str(text or "").splitlines()
+    """够用就行的 Markdown：标题、粗体、行内代码、列表、表格、段落、引用、
+    ``<font color=…>`` 配色。"""
+    fonts = []
+
+    def _pick(m):
+        fonts.append((m.group(1).lower(), m.group(2)))
+        return "\x00F%d\x00" % (len(fonts) - 1)
+
+    text = _FONT_RE.sub(_pick, str(text or ""))
+    lines = text.splitlines()
     out: List[str] = []
     in_list = False
     in_table = False
+    in_quote = False
     for raw in lines:
         line = esc(raw)
         if re.match(r"^\s*\|.*\|\s*$", raw):
@@ -314,6 +339,15 @@ def _md(text: str) -> str:
         if in_list:
             out.append("</ul>")
             in_list = False
+        if re.match(r"^\s*>\s?", raw):
+            if not in_quote:
+                out.append("<blockquote>")
+                in_quote = True
+            out.append("<p>%s</p>" % _inline(esc(re.sub(r"^\s*>\s?", "", raw))))
+            continue
+        if in_quote:
+            out.append("</blockquote>")
+            in_quote = False
         m = re.match(r"^(#{1,6})\s+(.*)$", raw)
         if m:
             n = min(len(m.group(1)), 3)
@@ -321,14 +355,19 @@ def _md(text: str) -> str:
             continue
         if not raw.strip():
             continue
-        line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line)
-        line = re.sub(r"`(.+?)`", r"<code>\1</code>", line)
-        out.append("<p>%s</p>" % line)
+        out.append("<p>%s</p>" % _inline(line))
     if in_list:
         out.append("</ul>")
     if in_table:
         out.append("</tbody></table>")
-    return '<div class="md">%s</div>' % "".join(out)
+    if in_quote:
+        out.append("</blockquote>")
+    html = "".join(out)
+    for i, (color, inner) in enumerate(fonts):
+        html = html.replace("\x00F%d\x00" % i,
+                            '<span style="color:%s">%s</span>'
+                            % (color, _inline(esc(inner))))
+    return '<div class="md">%s</div>' % html
 
 
 def _legend_items(content: Any) -> List[Dict[str, str]]:
