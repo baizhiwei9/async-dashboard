@@ -108,6 +108,22 @@ def test_html_escaped_in_markdown():
     assert "标题" in html and "<li>a</li>" in html
     assert "&lt;script&gt;" in html
 
+
+def test_markdown_font_color_and_blockquote():
+    html = render_dashboard(_state([
+        {"id": "m", "title": "MD", "order": 1, "server_id": "main", "panels": [
+            {"id": "m1", "title": "MD", "kind": "markdown",
+             "content": "> 分层说明\n\n"
+                        "商品腿: <font color='red'>-3.9%</font>、"
+                        "<font color='green'>**+1.0%**</font>",
+             "order": 1, "server_id": "main"},
+        ]},
+    ]))
+    assert '<span style="color:red">-3.9%</span>' in html
+    assert '<span style="color:green"><b>+1.0%</b></span>' in html
+    assert "<blockquote>" in html and "分层说明" in html
+    assert "<font" not in html
+
 # ── 按日归档 / 日期切换 ──
 
 def _d(today, delta):
