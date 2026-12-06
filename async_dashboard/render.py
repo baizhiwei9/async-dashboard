@@ -1100,7 +1100,9 @@ _SECTION_ALIASES = {
 _TASK_TYPES = {
     "structural_factor": "factor", "factor_rotation": "factor",
     "factor_rank": "factor", "v2_factor": "factor",
-    "twosigma_rotation": "factor",
+    # 选股域（pick）与客户端 _section_key 同口径：都归资产配置
+    "twosigma_rotation": "allocation", "sector_rotation": "allocation",
+    "tda_spd": "allocation", "xi_d_rrg": "allocation",
     "bond_three_factor": "bond", "credit_weekly": "bond",
     "term_premium": "bond", "cds_weekly": "bond",
     # 银行理财全景监测主体是债券内容（中债新综合 MA20、10Y 国债、二永 5Y 利差、
@@ -1132,9 +1134,6 @@ _TITLE_TYPE_RULES = (
       "内需", "外需", "出口", "进口"), "fiscal"),
     (("期限溢价", "信用利差", "利率", "债券", "国债", "企业债", "中债",
       "cds"), "bond"),
-    # 内需/外需是宏观的两条腿：必须先于「房地产」判断，否则
-    # 「宏观内需周报（内需+房地产）」会被拆到地产里。
-    (("宏观内需", "内需", "外需", "出口", "进口"), "macro"),
     (("流动性", "资金面", "两融", "融资", "回购", "shibor", "同业"),
      "liquidity"),
     (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
