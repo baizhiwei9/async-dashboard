@@ -156,11 +156,15 @@ def test_render_type_first_merges_machines_and_separates_factor():
     html = render_dashboard(_state(tabs))
     stock = re.search(r'<section class="type[^"]*" data-type="stock".*?</section>',
                       html, re.S).group(0)
+    alloc = re.search(r'<section class="type[^"]*" data-type="allocation".*?</section>',
+                      html, re.S).group(0)
     factor = re.search(r'<section class="type[^"]*" data-type="factor".*?</section>',
                        html, re.S).group(0)
-    # 股票大类里同时有本机和 NAS 两条来源车道
-    assert 'data-source="main-m"' in stock and 'data-source="nas-m"' in stock
-    assert "龙虾日报" in stock and "波动率曲面" in stock
+    # 选股（longxia）归「资产配置」，指数（波动率曲面）留在「股票」；两条来源
+    # 车道分别在自己的大类里，机器只作为类型内的来源。
+    assert 'data-source="main-m"' in alloc and "龙虾日报" in alloc
+    assert 'data-source="nas-m"' in stock and "波动率曲面" in stock
+    assert "龙虾日报" not in stock
     # 结构因子归到因子大类，不在股票里
     assert "结构因子" in factor and "结构因子" not in stock
 

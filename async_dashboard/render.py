@@ -1059,10 +1059,16 @@ def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 # ── 按资产类型组织页面（顶层不再按机器分） ──────────────────────────────
 # 用户要的是「大类型 → 来源 → 日期」，机器只作为类型内的来源筛选。
-TYPE_ORDER = ("realestate", "stock", "bond", "macro", "liquidity", "factor",
-              "futures", "image", "overview", "misc")
+TYPE_ORDER = ("realestate", "stock", "allocation", "bond", "macro", "fiscal",
+              "liquidity",
+              "factor", "futures", "image", "overview", "misc")
 TYPE_TITLES = {"realestate": "地产", "stock": "股票", "bond": "债券",
-               "macro": "宏观", "liquidity": "流动性", "factor": "因子",
+               "macro": "宏观",
+               # 2026-12-07 用户要求：财政政策要能作为顶层 tab，不和债券/宏观混。
+               "fiscal": "财政政策",
+               # 2026-12-07 用户要求：选股类单独成「资产配置」，股票 tab 只管指数。
+               "allocation": "资产配置",
+               "liquidity": "流动性", "factor": "因子",
                "futures": "期货", "image": "我的图片", "overview": "总览",
                "misc": "其他"}
 TYPE_RANK = {k: i for i, k in enumerate(TYPE_ORDER)}
@@ -1073,6 +1079,13 @@ _SECTION_ALIASES = {
     "stock": "stock", "equity": "stock", "股票": "stock",
     "bond": "bond", "credit": "bond", "rate": "bond", "债券": "bond",
     "macro": "macro", "宏观": "macro",
+    # 财政政策单列（财政收支两本账、地方债/化债、专项债、土地出让、MPA 等）
+    "fiscal": "fiscal", "fiscal_policy": "fiscal", "财政": "fiscal",
+    "财政政策": "fiscal", "local_debt": "fiscal", "debt": "fiscal",
+    "地方债": "fiscal", "two_books": "fiscal",
+    "allocation": "allocation", "asset_alloc": "allocation",
+    "portfolio": "allocation", "资产配置": "allocation",
+    "选股": "allocation", "pick": "allocation",
     "liquidity": "liquidity", "flow": "liquidity", "流动性": "liquidity",
     "factor": "factor", "因子": "factor",
     "futures": "futures", "future": "futures", "commodity": "futures",
@@ -1093,21 +1106,42 @@ _TASK_TYPES = {
     # 银行理财全景监测主体是债券内容（中债新综合 MA20、10Y 国债、二永 5Y 利差、
     # 股债性价比），task.json 自己也声明 section=bond，归债券；宏观别抢。
     "wealth_monitor": "bond", "macro_four_dim": "macro",
+    # 2026-12-05 口径：四维拆出来的三份子报告都归「财政政策」
+    "macro_inner_weekly": "fiscal", "waixu_weekly": "fiscal",
     "option_risk_us_cn": "macro",
+    # 财政政策：两本账、地方债/化债、MPA 月度简报
+    "fiscal_two_books_weekly": "fiscal", "fiscal_daily": "fiscal",
+    "local_debt_weekly": "fiscal", "mpa_briefing": "fiscal",
     "usd_repo_collateral": "liquidity", "margin_season": "liquidity",
     "crude_weekly": "futures", "smc_watch": "futures",
+    # 选股类（个股名单/买点/持仓）归「资产配置」；指数与大盘留在股票
+    "concept_scan": "allocation", "five_system_concept": "allocation",
+    "general_growth": "allocation", "longxia": "allocation",
+    "mad_weekly": "allocation", "stock_pool": "allocation",
+    "wyckoff": "allocation", "analytical_mechanics": "allocation",
+    "xq_watch": "allocation", "anchor_daily": "allocation",
+    "unified_screener": "allocation", "limit_up_morning": "allocation",
+    "limit_up_noon": "allocation", "weekly_stock_monitor": "allocation",
 }
 
 # 标题兜底规则。顺序有讲究：利率类关键词先于「因子」，否则「利率三因子」
-# 会被归到因子；「融资」先于泛泛的「风险」，市场融资扫描属于流动性。
+# 会被归到因子；「融资」先于泛泛的「风险」，市场融资扫描属于流动性；
+# 财政先于「宏观」与「房地产」，否则「财政两本账」会被宏观/地产抢走。
 _TITLE_TYPE_RULES = (
+    (("财政", "两本账", "政府性基金", "土地出让", "专项债", "化债", "mpa",
+      "内需", "外需", "出口", "进口"), "fiscal"),
     (("期限溢价", "信用利差", "利率", "债券", "国债", "企业债", "中债",
       "cds"), "bond"),
+    # 内需/外需是宏观的两条腿：必须先于「房地产」判断，否则
+    # 「宏观内需周报（内需+房地产）」会被拆到地产里。
+    (("宏观内需", "内需", "外需", "出口", "进口"), "macro"),
     (("流动性", "资金面", "两融", "融资", "回购", "shibor", "同业"),
      "liquidity"),
     (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
     (("期货", "原油", "商品", "基差"), "futures"),
     (("因子", "factor"), "factor"),
+    (("选股", "买点", "备选池", "弃选池", "自选股", "实盘", "吸筹",
+      "资产配置"), "allocation"),
     (("分析力学", "选股", "股票池", "雪球", "缠论", "威科夫", "概念轮动",
       "行业轮动", "宽基", "大盘", "个股", "股票"), "stock"),
     (("理财", "宏观", "经济", "通胀", "cpi", "ppi", "pmi", "社融", "汇率"),
