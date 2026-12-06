@@ -50,7 +50,9 @@ ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
 DEFAULT_IMAGE_RETENTION_DAYS = 7    # 服务端收到别家图片的默认保留期
-MAX_IMAGE_RETENTION_DAYS = 7         # 上限：最多留一周
+# 上限 31 天：看板要能回看“近 30 天”的按日图片（客户端每天一张），
+# 默认仍是 7 天，只有显式配置（如 precious 主站）才放宽到 31。
+MAX_IMAGE_RETENTION_DAYS = 31
 PURGE_INTERVAL = 3600                # 自动清理扫描间隔（秒）
 EXTRACT_META = ".extract-meta.json"  # 解包落盘标记：记 sha，判断磁盘是否还是这一版
 DEFAULT_BLOB_RETENTION_DAYS = 1      # 一次性 Blob（每天重传）建议保留 1 天
@@ -125,10 +127,10 @@ def _parse_ts(value) -> Optional["datetime"]:
 
 
 def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS) -> int:
-    """图片保留天数归一：非法值回落默认，负数按默认，**上限一周**。
+    """图片保留天数归一：非法值回落默认，负数按默认，**上限 31 天**。
 
-    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。需求是「最多留一星期」，
-    所以 8、30 这类值会被压到 7，而不是悄悄留更久。
+    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。默认仍是一周；
+    需要按日回看一个月的主站（如 precious）显式传 31，超过的压到 31。
     """
     if value in (None, ""):
         return default
@@ -740,7 +742,8 @@ class BundleStore:
     # ── 图片：不要求 HTML 入口，直接落盘、登记 ──
     def put_images(self, tab: str, items, *, title: str = "",
                    machine: str = "", server_id: str = "",
-                   origin: str = "", watermark: bool = False) -> Dict[str, Any]:
+                   origin: str = "", watermark: bool = False,
+                   data_date: str = "") -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<name>``。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
@@ -752,6 +755,10 @@ class BundleStore:
         打红色收图时间；注释里带标记，已打过的不重复打。同一 ``tab/name`` 的
         源字节 sha 没变就直接沿用上一次的结果（不重写文件、不刷新水印时间），
         这样每分钟重复收集不会产生新字节、也不会触发反复同步。
+
+        ``data_date``（``YYYY-MM-DD``）是这张图**数据/产生日期**，与
+        ``uploaded_at``（收图时间）分开记：历史补推时收图是今天、数据可能是
+        一个月前，查看页按它显示「这张图是哪天的」。
         """
         tab = str(tab or "").strip()
         if not TAB_RE.match(tab):
@@ -782,6 +789,11 @@ class BundleStore:
             # 同一张源图重复收集 / 重复转发：沿用上次结果，不重写文件，也不
             # 重新计时——否则每分钟一次收集会让水印时间和文件 sha 一直变。
             if prev.get("source_sha256") == source_sha and os.path.isfile(dest):
+                # 内容没变，但这次带了数据日期而旧行没有：补上，别让历史图
+                # 一直显示成“不知道哪天的”。
+                if data_date and str(prev.get("data_date") or "") != data_date:
+                    prev["data_date"] = data_date
+                    self.storage.put(NS_IMAGE, key, prev)
                 saved.append(prev)
                 continue
             body = watermark_bytes(raw) if watermark else raw
@@ -800,6 +812,8 @@ class BundleStore:
                    "server_id": str(server_id or ""),
                    "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
+            if data_date:
+                doc["data_date"] = str(data_date).strip()
             self.storage.put(NS_IMAGE, key, doc)
             saved.append(doc)
         return {"tab": tab, "images": saved, "count": len(saved)}

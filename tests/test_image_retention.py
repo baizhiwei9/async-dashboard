@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""服务端图片保留期：默认 7 天、上限 7 天、到期自动删。
+"""服务端图片保留期：默认 7 天、上限 31 天、到期自动删。
 
 覆盖四件事：
-1. 保留天数归一（非法/负数回落默认，超过一周压到 7，0 = 关）；
+1. 保留天数归一（非法/负数回落默认，超过 31 压到 31，0 = 关）；
 2. ``purge_images`` 只删过期的，文件与登记行一起删；
 3. ``image_purge_worker(once=True)`` 能跑一轮，关掉时不删；
 4. API：``POST /api/v1/images/purge`` 要 token，``GET /api/v1/images`` 带 retention_days。
@@ -47,7 +47,8 @@ def test_retention_days_normalized():
     assert normalize_retention_days(None) == DEFAULT_IMAGE_RETENTION_DAYS == 7
     assert normalize_retention_days(3) == 3
     assert normalize_retention_days("5") == 5
-    assert normalize_retention_days(MAX_IMAGE_RETENTION_DAYS + 23) == 7   # 最多一周
+    assert MAX_IMAGE_RETENTION_DAYS == 31                                 # 能回看一个月
+    assert normalize_retention_days(MAX_IMAGE_RETENTION_DAYS + 23) == 31  # 超过压到上限
     assert normalize_retention_days(0) == 0                              # 关掉
     assert normalize_retention_days(-3) == 7                             # 负数回落默认
     assert normalize_retention_days("oops") == 7
@@ -60,7 +61,9 @@ def test_dashboard_default_env_and_param(monkeypatch):
     assert AsyncDashboard(MemoryBackend(), image_retention_days=5) \
         .image_retention_days == 5                                    # 参数压过环境
     assert AsyncDashboard(MemoryBackend(), image_retention_days=30) \
-        .image_retention_days == 7                                    # 超上限压到一周
+        .image_retention_days == 30                                   # 30 天可用
+    assert AsyncDashboard(MemoryBackend(), image_retention_days=90) \
+        .image_retention_days == 31                                   # 超上限压到 31
 
 
 # ── 2. 清理 ─────────────────────────────────────────────────

@@ -552,9 +552,9 @@ class DashboardAPI:
     async def _images(self, req: Request) -> Response:
         """图片：**不要求 HTML 入口页**，客户端产图直接推上来。
 
-        POST   /api/v1/images/<tab>?name=<文件名>      body=图片原始字节
+        POST   /api/v1/images/<tab>?name=<文件名>&date=<YYYY-MM-DD>   body=图片原始字节
         POST   /api/v1/images/<tab>                    JSON {"images":[{"name":..,"b64":..}],"title":..}
-        GET    /api/v1/images[?tab=..]                 列表（带 /files 可访问 URL）
+        GET    /api/v1/images[?tab=..]                 列表（带 /files 可访问 URL、available）
         GET    /api/v1/images/<tab>                    某个 tab 下的图片
         DELETE /api/v1/images/<tab>/<文件名>           删除
 
@@ -562,8 +562,14 @@ class DashboardAPI:
         只有图片也能单独成为一页（自动注册 ``image`` 窗口）。
 
         服务端保留期：``POST /api/v1/images/purge`` 立即清掉超过保留期的图；
-        保留天数默认 7 天（上限 7，``AsyncDashboard(image_retention_days=...)`` /
-        ``ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS`` / CLI ``--image-retention-days``）。
+        保留天数默认 7 天（上限 31，``AsyncDashboard(image_retention_days=...)`` /
+        ``ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS`` / CLI ``--image-retention-days``）；
+        要按日回看一个月的看板显式配 31。
+
+        ``date``（或 JSON 里的 ``data_date``）记这张图的数据/产生日期，和收图时间
+        分开；历史补推的图 ``uploaded_at`` 是今天但 ``data_date`` 可以是一个月前。
+        GET 列表里的 ``available`` 表示服务端当前是否真能读到文件，客户端据此
+        只补推缺失的图，已有且可读的不重复覆盖。
         """
         parts = _split(req.path)
         rest = parts[3:] if len(parts) > 3 else []
@@ -585,6 +591,13 @@ class DashboardAPI:
                 doc["url"] = self.dash.bundle_url(self.dash.origin_of(doc),
                                                   str(doc.get("tab") or ""), "",
                                                   str(doc.get("name") or ""))
+                try:
+                    full, err = self.dash.bundles._file_existing(
+                        str(doc.get("tab") or ""), str(doc.get("name") or ""),
+                        "", self.dash.origin_of(doc))
+                    doc["available"] = bool(full) and not err
+                except Exception:                          # noqa: BLE001
+                    doc["available"] = None
             return Response.json({"ok": True, "tab": tab, "images": got,
                                   "count": len(got),
                                   "retention_days": self.dash.image_retention_days})
@@ -623,11 +636,15 @@ class DashboardAPI:
         panel_existed = (self.dash.panel_exists(tab, panel, writer)
                          if panel else False)
         title = str(req.query.get("title") or "")
+        data_date = str(req.query.get("date")
+                        or req.query.get("data_date") or "")
         files = []
         if "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
             title = str(payload.get("title") or title)
             panel = str(payload.get("panel") or payload.get("panel_key") or panel)
+            data_date = str(payload.get("data_date") or payload.get("date")
+                            or data_date)
             raw_items = payload.get("images")
             if raw_items is None and payload.get("name"):
                 raw_items = [payload]
@@ -652,7 +669,8 @@ class DashboardAPI:
         try:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
                                           title=title, panel=panel,
-                                          machine=self._writer_name(req))
+                                          machine=self._writer_name(req),
+                                          data_date=data_date)
         except BundleError as e:
             return Response.error(str(e), 400)
         except ValueError as e:                    # 多图共用 K2 等参数问题

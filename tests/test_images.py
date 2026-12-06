@@ -9,6 +9,7 @@
 import asyncio
 import base64
 import io
+import json
 import os
 
 import pytest
@@ -125,13 +126,41 @@ class FakeClient:
     def __init__(self):
         self.events = []
 
-    def push_image_sync(self, tab, name, data, *, title=""):
-        self.events.append(("image", tab, name, bytes(data)))
+    def push_image_sync(self, tab, name, data, *, title="", date="", **kw):
+        self.events.append(("image", tab, name, bytes(data), title, date))
         return {"ok": True}
 
     def sync_bundle_sync(self, payload):
         self.events.append(("bundle", payload))
         return {"ok": True}
+
+
+def test_put_images_records_data_date_and_available(tmp_path):
+    """收图时带的数据日期要落库；GET 列表用 available 告诉客户端文件是否还在。"""
+    d = _dash(tmp_path, token="tkn")
+    name = "hd__img1__20261120.png"
+    got = d.put_images("charts", [(name, PNG)], title="历史图",
+                       data_date="2026-11-20")
+    assert got["images"][0]["data_date"] == "2026-11-20"
+
+    api = d.api()
+    def listing():
+        res = asyncio.run(api.handle(_req(path="/api/v1/images",
+                                          headers={"x-dashboard-token": "tkn"})))
+        assert res.status == 200
+        return json.loads(res.body.decode())["images"]
+
+    rows = listing()
+    assert rows[0]["data_date"] == "2026-11-20" and rows[0]["available"] is True
+
+    # 文件被容器重启清掉（但登记行还在）→ available=False，客户端据此补推
+    os.remove(d.image_file("charts", name)[0])
+    assert listing()[0]["available"] is False
+
+    # 内容没变再推一次、只差日期：沿用文件，把缺失的日期补上
+    again = d.put_images("charts", [(name, PNG)], title="历史图",
+                         data_date="2026-11-20")
+    assert again["images"][0]["data_date"] == "2026-11-20"
 
 
 def test_sync_push_images_once_and_skip_same_sha(tmp_path):
