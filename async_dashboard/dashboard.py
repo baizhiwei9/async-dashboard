@@ -659,7 +659,7 @@ class AsyncDashboard:
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
                    height: str = "", panel: str = "",
-                   machine: str = "") -> Dict[str, Any]:
+                   machine: str = "", data_date: str = "") -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
@@ -670,6 +670,9 @@ class AsyncDashboard:
         两级 key 同 :meth:`put_bundle`：``panel`` 是嵌在标签页里的小 key（K2）。
         **一次上传多张图时不能指定同一个 K2**（一个 K2 对应一个窗口），请逐张推，
         或让框架自动生成窗口 key（不传 ``panel``）。
+
+        ``data_date`` 记这张图的数据/产生日期（不是收图时间）；历史补推时
+        收图是今天、数据可能是一个月前，查看页和窗口都按它显示「哪天的图」。
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         if panel and len(items) > 1:
@@ -679,7 +682,8 @@ class AsyncDashboard:
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=owner,
                                        server_id=self.server_id,
-                                       origin=owner, watermark=True)
+                                       origin=owner, watermark=True,
+                                       data_date=data_date)
         # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
         for item in info.get("images") or []:
             self._touch_seq(self.NS_IMAGE,
@@ -705,7 +709,9 @@ class AsyncDashboard:
                           "tab_key": tab_id, "panel_key": pid,
                           "origin": "" if owner == self.machine else owner,
                           "size": item.get("size"),
-                          "sha256": item.get("sha256")}))
+                          "sha256": item.get("sha256"),
+                          "data_date": data_date or item.get("data_date")
+                          or ""}))
                 panels.append(panel_obj.to_row())
         return {"tab": tab_id, "images": info["images"], "panels": panels,
                 "count": info["count"]}
@@ -973,7 +979,8 @@ class AsyncDashboard:
                                 "error": "local file missing"})
                 continue
             got = self.client.push_image_sync(tab, name, data,
-                                              title=doc.get("title") or "")
+                                              title=doc.get("title") or "",
+                                              date=str(doc.get("data_date") or ""))
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_image_synced(tab, name, sha, origin=origin)

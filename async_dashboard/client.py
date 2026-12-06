@@ -354,11 +354,14 @@ class DashboardClient:
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def push_image_sync(self, tab: str, name: str, data: bytes, *,
                         title: str = "", panel: str = "",
-                        blob: bool = False) -> Dict[str, Any]:
+                        blob: bool = False,
+                        date: str = "") -> Dict[str, Any]:
         """推单张图片：body 为原始字节，文件名走 query；``panel`` 是窗口 key（K2）。
 
         ``blob=True`` 带 ``?blob=1``，告诉新服务「即使看内容是 HTML 也按图片
         附件存」——``web push`` 的内联自包含页依赖这个，回读/iframe 语义不变。
+        ``date``（``YYYY-MM-DD``）是这张图的数据/产生日期，和收图时间分开记，
+        历史补推时查看页才能说清「这张图是哪天的」。
 
         两种服务都能收：我们的 Server 走 ``/api/v1/images/<tab>?name=``，
         precious-server 走同一路径（它的 ``<task_key>`` 就是 tab），响应由
@@ -371,6 +374,8 @@ class DashboardClient:
         query = {"name": str(name or ""),
                  "title": str(title or ""),
                  "panel": panel or ""}
+        if date:
+            query["date"] = str(date)
         if blob:
             query["blob"] = "1"
         query = urllib.parse.urlencode(query)
