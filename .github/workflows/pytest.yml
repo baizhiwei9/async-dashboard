@@ -16,7 +16,9 @@ permissions:
 jobs:
   pytest:
     name: pytest (py${{ matrix.python }})
-    runs-on: ubuntu-latest
+    # ubuntu-latest 已滚到 26.04，setup-python 暂无 3.9 构建；
+    # 固定 24.04，覆盖 pyproject 声明的最低版本。
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
