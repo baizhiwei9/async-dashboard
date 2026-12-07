@@ -249,3 +249,14 @@ def test_sync_bundles_once_dedups_by_sha(tmp_path):
     second = d.sync_bundles_once()
     assert second["pushed"] == 0 and second["skipped_count"] == 1
     assert len(fake.calls) == 1
+
+
+def test_intraday_tab_type():
+    """盘中雷达用裸 TAB_ID="intraday"；顶层要有「盘中」，面板按 section 归位。"""
+    from async_dashboard.render import TYPE_ORDER, TYPE_TITLES, _tab_type, _panel_type
+    assert TYPE_TITLES["intraday"] == "盘中"
+    assert TYPE_ORDER[0] == "intraday"
+    assert _tab_type({"id": "intraday"}) == "intraday"
+    assert _tab_type({"id": "p_intraday"}) == "intraday"
+    assert _panel_type({"title": "盘中股票", "meta": {"section": "intraday"}},
+                       {"id": "intraday"}) == "intraday"

@@ -1098,10 +1098,15 @@ def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 # ── 按资产类型组织页面（顶层不再按机器分） ──────────────────────────────
 # 用户要的是「大类型 → 来源 → 日期」，机器只作为类型内的来源筛选。
-TYPE_ORDER = ("realestate", "stock", "allocation", "bond", "macro", "fiscal",
+TYPE_ORDER = (
+    # 2026-12-07：盘中雷达推 TAB_ID="intraday"，线上已上线；仓库补齐，
+    # 否则 precious-server 的 vendored 副本同步后会把线上「盘中」冲掉。
+    "intraday",
+    "realestate", "stock", "allocation", "bond", "macro", "fiscal",
               "liquidity",
               "factor", "futures", "image", "overview", "misc")
-TYPE_TITLES = {"realestate": "地产", "stock": "股票", "bond": "债券",
+TYPE_TITLES = {"intraday": "盘中",
+               "realestate": "地产", "stock": "股票", "bond": "债券",
                "macro": "宏观",
                # 2026-12-07 用户要求：财政政策要能作为顶层 tab，不和债券/宏观混。
                "fiscal": "财政政策",
@@ -1113,6 +1118,8 @@ TYPE_TITLES = {"realestate": "地产", "stock": "股票", "bond": "债券",
 TYPE_RANK = {k: i for i, k in enumerate(TYPE_ORDER)}
 
 _SECTION_ALIASES = {
+    "intraday": "intraday", "盘中": "intraday",
+    "intraday_radar": "intraday",
     "realestate": "realestate", "house": "realestate", "housing": "realestate",
     "property": "realestate", "地产": "realestate",
     "stock": "stock", "equity": "stock", "股票": "stock",
@@ -1204,6 +1211,9 @@ def _tab_type(tab: Dict[str, Any]) -> str:
         if got:
             return got
     base = str(tab.get("id") or "").split("@", 1)[0]
+    got = _norm_section(base)          # 裸 id 也认（radar 用 TAB_ID="intraday"）
+    if got:
+        return got
     for prefix in ("p_", "sec_"):
         if base.startswith(prefix):
             got = _norm_section(base[len(prefix):])
