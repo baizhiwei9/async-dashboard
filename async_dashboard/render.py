@@ -1102,11 +1102,14 @@ TYPE_ORDER = (
     # 2026-12-07：盘中雷达推 TAB_ID="intraday"，线上已上线；仓库补齐，
     # 否则 precious-server 的 vendored 副本同步后会把线上「盘中」冲掉。
     "intraday",
-    "realestate", "stock", "allocation", "bond", "macro", "fiscal",
+    "realestate", "stock", "allocation", "bond", "credit", "macro", "fiscal",
               "liquidity",
               "factor", "futures", "image", "overview", "misc")
 TYPE_TITLES = {"intraday": "盘中",
                "realestate": "地产", "stock": "股票", "bond": "债券",
+               # 2026-12-07 用户要求：信用（境内 CDS / 中债利差 / 美国信用压力）
+               # 单独成顶层 tab，不再并进债券。
+               "credit": "信用",
                "macro": "宏观",
                # 2026-12-07 用户要求：财政政策要能作为顶层 tab，不和债券/宏观混。
                "fiscal": "财政政策",
@@ -1123,7 +1126,10 @@ _SECTION_ALIASES = {
     "realestate": "realestate", "house": "realestate", "housing": "realestate",
     "property": "realestate", "地产": "realestate",
     "stock": "stock", "equity": "stock", "股票": "stock",
-    "bond": "bond", "credit": "bond", "rate": "bond", "债券": "bond",
+    "bond": "bond", "rate": "bond", "债券": "bond",
+    # 2026-12-07：信用从 bond 别名里拆出，单独成 tab（中国/美国两个子页同归这里）
+    "credit": "credit", "credit_cn": "credit", "credit_us": "credit",
+    "信用": "credit", "信用与流动性": "credit",
     "macro": "macro", "宏观": "macro",
     # 财政政策单列（财政收支两本账、地方债/化债、专项债、土地出让、MPA 等）
     "fiscal": "fiscal", "fiscal_policy": "fiscal", "财政": "fiscal",
@@ -1149,8 +1155,12 @@ _TASK_TYPES = {
     # 选股域（pick）与客户端 _section_key 同口径：都归资产配置
     "twosigma_rotation": "allocation", "sector_rotation": "allocation",
     "tda_spd": "allocation", "xi_d_rrg": "allocation",
-    "bond_three_factor": "bond", "credit_weekly": "bond",
-    "term_premium": "bond", "cds_weekly": "bond",
+    "bond_three_factor": "bond",
+    "term_premium": "bond",
+    # 信用线整体归「信用」tab（2026-12-07 用户要求拆分）
+    "credit_weekly": "credit", "cds_weekly": "credit",
+    "cn_credit_weekly": "credit", "us_credit_weekly": "credit",
+    "credit_trend": "credit",
     # 银行理财全景监测主体是债券内容（中债新综合 MA20、10Y 国债、二永 5Y 利差、
     # 股债性价比），task.json 自己也声明 section=bond，归债券；宏观别抢。
     "wealth_monitor": "bond", "macro_four_dim": "macro",
@@ -1178,8 +1188,9 @@ _TASK_TYPES = {
 _TITLE_TYPE_RULES = (
     (("财政", "两本账", "政府性基金", "土地出让", "专项债", "化债", "mpa",
       "内需", "外需", "出口", "进口"), "fiscal"),
-    (("期限溢价", "信用利差", "利率", "债券", "国债", "企业债", "中债",
-      "cds"), "bond"),
+    # 信用先于债券：标题含「信用 / CDS」的窗口归信用 tab，不再落债券
+    (("信用", "cds"), "credit"),
+    (("期限溢价", "利率", "债券", "国债", "企业债", "中债"), "bond"),
     (("流动性", "资金面", "两融", "融资", "回购", "shibor", "同业"),
      "liquidity"),
     (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
