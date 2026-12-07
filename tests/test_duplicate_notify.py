@@ -126,6 +126,52 @@ def test_notify_throttled_per_machine_key():
     assert len(sent) == 2
 
 
+def test_notify_daily_cap_stops_after_five():
+    """同一个 key 一天最多 5 条。
+
+    节流管的是「短时间内的重试」，日上限管的是「这台机器今天到底往这边写了
+    几轮」——客户端整天反复覆盖同一个 key 时，飞书不能跟着响一整天。
+    """
+    sent = []
+    n = FeishuNotifier("", sink=sent.append, throttle=0)
+    for _ in range(8):
+        n.notify_write(machine="nas-1", key="xq_brief", kind="bundle")
+    assert len(sent) == 5
+    got = n.notify_write(machine="nas-1", key="xq_brief", kind="bundle")
+    assert got.get("skipped") == "daily_cap"
+
+
+def test_notify_daily_cap_counts_per_key():
+    """日上限按 (机器, key, key2, 类型) 各自算，不互相挤占。"""
+    sent = []
+    n = FeishuNotifier("", sink=sent.append, throttle=0, daily_cap=2)
+    for _ in range(3):
+        n.notify_write(machine="nas-1", key="a", kind="bundle")
+        n.notify_write(machine="nas-1", key="b", kind="bundle")
+    assert len(sent) == 4                     # a 两条 + b 两条
+
+
+def test_notify_daily_cap_zero_means_unlimited():
+    """``daily_cap <= 0`` 关掉日上限，只保留节流。"""
+    sent = []
+    n = FeishuNotifier("", sink=sent.append, throttle=0, daily_cap=0)
+    for _ in range(10):
+        n.notify_write(machine="nas-1", key="a", kind="bundle")
+    assert len(sent) == 10
+
+
+def test_dashboard_duplicate_daily_cap_from_env(tmp_path, monkeypatch):
+    """环境变量 ASYNC_DASHBOARD_DUPLICATE_DAILY_CAP 能压住重复写入提醒。"""
+    monkeypatch.setenv("ASYNC_DASHBOARD_DUPLICATE_DAILY_CAP", "1")
+    dash, sent = _dash(tmp_path)
+    api = dash.api()
+    hdr = {**AUTH, "content-type": "image/png"}
+    for _ in range(3):
+        _call(api, method="POST", path="/api/v1/images/chart",
+              query={"name": "a.png"}, body=PNG, headers=hdr)
+    assert len(sent) == 1                     # 第一次是新写不提醒，后两次只放 1 条
+
+
 def test_feishu_webhook_payload(monkeypatch):
     captured = {}
 

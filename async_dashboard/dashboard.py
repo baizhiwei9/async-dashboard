@@ -107,7 +107,8 @@ class AsyncDashboard:
                  password: str = "", sync_policy=None, bundle_root: str = "",
                  image_retention_days=None, write_retry_after=None,
                  feishu_webhook=None, duplicate_notify=True,
-                 duplicate_throttle=DEFAULT_THROTTLE, notify_sink=None,
+                 duplicate_throttle=DEFAULT_THROTTLE,
+                 duplicate_daily_cap=None, notify_sink=None,
                  machine_tokens=None, sync_mode: str = "push",
                  allow_ingest: Optional[bool] = None, pull_origins=None,
                  allowed_machines=None):
@@ -203,9 +204,15 @@ class AsyncDashboard:
                 feishu_webhook = os.environ.get("ASYNC_DASHBOARD_FEISHU_WEBHOOK") or ""
         self.feishu_webhook = str(feishu_webhook or "")
         self.duplicate_notify = bool(duplicate_notify)
+        # 重复写入提醒每天最多几条：参数 > 环境变量 > 默认 5
+        if duplicate_daily_cap is None:
+            _cap = (os.environ.get("ASYNC_DASHBOARD_DUPLICATE_DAILY_CAP") or "").strip()
+            duplicate_daily_cap = int(_cap) if _cap.lstrip("-").isdigit() else None
         self.notifier = FeishuNotifier(self.feishu_webhook,
                                        sink=notify_sink,
-                                       throttle=duplicate_throttle)
+                                       throttle=duplicate_throttle,
+                                       **({"daily_cap": duplicate_daily_cap}
+                                          if duplicate_daily_cap is not None else {}))
         self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
