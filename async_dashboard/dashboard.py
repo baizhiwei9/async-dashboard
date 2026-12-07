@@ -2375,7 +2375,11 @@ def _ts_of(value: Any) -> float:
         except ValueError:
             return 0.0
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        # Python <3.11 的 fromisoformat 不认 ``+0800``（只认 ``+08:00``），
+        # 先补冒号，避免无时区 fallback 把它当成本地时间。
+        iso = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2",
+                     s.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(iso)
     except ValueError:
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
             try:
