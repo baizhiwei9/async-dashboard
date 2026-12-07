@@ -387,6 +387,9 @@ def test_panel_type_rules():
     assert _panel_type({"title": "银行理财全景监测 · 报告",
                         "meta": {"task": "wealth_monitor"}},
                        {"id": "p_bond"}) == "bond"
+    # #78：CDS 归信用，即使父标签声明 bond 也不再落债券
+    assert _panel_type({"title": "2026-12-08_cds_panel", "meta": {}},
+                       {"id": "p_bond", "meta": {"section": "bond"}}) == "credit"
 
 
 def test_panel_date_from_image_title_or_filename():
@@ -396,9 +399,11 @@ def test_panel_date_from_image_title_or_filename():
     compact = iso.replace("-", "")
     tabs = [{"id": "p_bond", "title": "债券", "machine": "domate",
              "server_id": "", "meta": {"section": "bond"}, "panels": [
-                 {"id": "cds_panel_%s" % compact,
-                  "title": "%s_cds_panel" % iso, "kind": "image",
-                  "source": "/files/bundles/p_bond/cds.png", "meta": {}},
+                 # CDS 自 #78 起归「信用」；这条用例只验证日期抽取，
+                 # 用无类型歧义的债券面板，避免把归档规则也混进来。
+                 {"id": "term_premium_%s" % compact,
+                  "title": "%s_term_premium" % iso, "kind": "image",
+                  "source": "/files/bundles/p_bond/term_premium.png", "meta": {}},
              ]}]
     html = render_dashboard(_state(tabs))
     assert 'data-date="%s"' % iso in html
