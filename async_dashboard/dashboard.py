@@ -203,6 +203,19 @@ class AsyncDashboard:
                 feishu_webhook = os.environ.get("ASYNC_DASHBOARD_FEISHU_WEBHOOK") or ""
         self.feishu_webhook = str(feishu_webhook or "")
         self.duplicate_notify = bool(duplicate_notify)
+        # 重复写入提醒的「次数闸」：同一个 (机器, key, 窗口, 类型) 一天内写超过 N 次
+        # 才发一次飞书，避免客户端每分钟重推把飞书刷爆（用户口径 2026-12-07：
+        # 最多 5 次，超了才预警）。ASYNC_DASHBOARD_DUPLICATE_ALERT_AFTER 可覆盖，
+        # 设 0 表示关掉这类提醒。
+        _after = (os.environ.get("ASYNC_DASHBOARD_DUPLICATE_ALERT_AFTER") or "").strip()
+        try:
+            self.duplicate_alert_after = max(0, int(_after)) if _after else 0
+        except ValueError:
+            self.duplicate_alert_after = 0
+        self._dup_lock = threading.Lock()
+        self._dup_day = ""
+        self._dup_counts: Dict[str, int] = {}
+        self._dup_alerted: Set[str] = set()
         self.notifier = FeishuNotifier(self.feishu_webhook,
                                        sink=notify_sink,
                                        throttle=duplicate_throttle)
@@ -659,7 +672,7 @@ class AsyncDashboard:
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
                    height: str = "", panel: str = "",
-                   machine: str = "", data_date: str = "") -> Dict[str, Any]:
+                   machine: str = "") -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
@@ -670,9 +683,6 @@ class AsyncDashboard:
         两级 key 同 :meth:`put_bundle`：``panel`` 是嵌在标签页里的小 key（K2）。
         **一次上传多张图时不能指定同一个 K2**（一个 K2 对应一个窗口），请逐张推，
         或让框架自动生成窗口 key（不传 ``panel``）。
-
-        ``data_date`` 记这张图的数据/产生日期（不是收图时间）；历史补推时
-        收图是今天、数据可能是一个月前，查看页和窗口都按它显示「哪天的图」。
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         if panel and len(items) > 1:
@@ -682,8 +692,7 @@ class AsyncDashboard:
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=owner,
                                        server_id=self.server_id,
-                                       origin=owner, watermark=True,
-                                       data_date=data_date)
+                                       origin=owner, watermark=True)
         # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
         for item in info.get("images") or []:
             self._touch_seq(self.NS_IMAGE,
@@ -709,9 +718,7 @@ class AsyncDashboard:
                           "tab_key": tab_id, "panel_key": pid,
                           "origin": "" if owner == self.machine else owner,
                           "size": item.get("size"),
-                          "sha256": item.get("sha256"),
-                          "data_date": data_date or item.get("data_date")
-                          or ""}))
+                          "sha256": item.get("sha256")}))
                 panels.append(panel_obj.to_row())
         return {"tab": tab_id, "images": info["images"], "panels": panels,
                 "count": info["count"]}
@@ -777,19 +784,69 @@ class AsyncDashboard:
                 return True
         return False
 
+    def _dup_tick(self, machine: str, key: str, key2: str, kind: str):
+        """重复写入计数：返回 (今天的次数, 是否该发提醒)。
+
+        按 (机器, key, 窗口, 类型) 每天计数；前 ``duplicate_alert_after`` 次只回告
+        不提醒，第 N+1 次发一条提醒（当天只发这一次）。``duplicate_alert_after``
+        为 0 时完全不提醒。
+        """
+        after = int(getattr(self, "duplicate_alert_after", 0) or 0)
+        if after <= 0:                                   # 0 = 老行为：每次都提醒
+            return 0, True
+        day = datetime.now().strftime("%Y%m%d")
+        with self._dup_lock:
+            if day != self._dup_day:                     # 跨天清账
+                self._dup_day = day
+                self._dup_counts.clear()
+                self._dup_alerted.clear()
+            ck = "%s|%s|%s|%s" % (machine or "", key or "", key2 or "", kind or "")
+            n = self._dup_counts.get(ck, 0) + 1
+            self._dup_counts[ck] = n
+            if n <= after or ck in self._dup_alerted:
+                return n, False
+            self._dup_alerted.add(ck)
+            return n, True
+
+    def _alert_sync_quota(self, domain: str, date: str, ok_today: int) -> None:
+        """同步次数用满配额：每 (任务, 日期) 只发一次飞书，不静默也不刷屏。"""
+        if not getattr(self.notifier, "enabled", False):
+            return
+        ck = "quota|%s|%s" % (domain or "", date or "")
+        with self._dup_lock:
+            if ck in self._dup_alerted:
+                return
+            self._dup_alerted.add(ck)
+        try:
+            self.notifier.send(
+                "【看板同步配额用尽】机器 %s 的任务 %s 在 %s 已成功同步 %d 次"
+                "（上限 %d），后续更新已暂停，明天自动恢复。"
+                % (self.machine or "未知机器", domain or "?", date or "今天",
+                   int(ok_today or 0), int(getattr(self.sync_policy, "daily_limit", 0) or 0)),
+                dedupe_key=ck)
+        except Exception as e:                                    # noqa: BLE001
+            print("[sync] 配额提醒发送失败（忽略）：%s: %s" % (type(e).__name__, e))
+
     def note_duplicate_write(self, machine: str, key: str, kind: str,
                              exists: bool, title: str = "",
                              key2: str = "") -> Dict[str, Any]:
-        """写的是已有 key：回告结果（响应里带 exists）+ 发飞书（节流）。"""
+        """写的是已有 key：回告结果（响应里带 exists）；超过次数闸才发飞书。"""
         if not exists or not self.duplicate_notify:
             return {"ok": False, "skipped": "not duplicate" if not exists else "disabled"}
+        count, alert = self._dup_tick(str(machine or ""), str(key or ""),
+                                      str(key2 or ""), str(kind or ""))
+        base = {"exists": True, "key": str(key or ""), "key2": str(key2 or ""),
+                "kind": str(kind or ""), "count_today": count,
+                "alert_after": int(getattr(self, "duplicate_alert_after", 5) or 0)}
+        if not alert:
+            return {**base, "ok": True, "skipped": "within_limit"}
         got = self.notifier.notify_write(machine=str(machine or ""),
                                          key=str(key or ""),
                                          kind=str(kind or ""),
                                          title=str(title or ""),
-                                         exists=True, key2=str(key2 or ""))
-        return {**got, "exists": True, "key": str(key or ""),
-                "key2": str(key2 or ""), "kind": str(kind or "")}
+                                         exists=True, key2=str(key2 or ""),
+                                         count=count)
+        return {**got, **base}
 
     # ── 写文件忙/重试 ──
     def write_busy(self) -> Dict[str, Any]:
@@ -979,8 +1036,7 @@ class AsyncDashboard:
                                 "error": "local file missing"})
                 continue
             got = self.client.push_image_sync(tab, name, data,
-                                              title=doc.get("title") or "",
-                                              date=str(doc.get("data_date") or ""))
+                                              title=doc.get("title") or "")
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_image_synced(tab, name, sha, origin=origin)
@@ -1484,6 +1540,7 @@ class AsyncDashboard:
                 # 今天已经成功够次数了：标 skipped，不再占用尝试次数
                 self.ledger.skip(e.domain, e.date, e.target, reason=why,
                                  machine=e.machine)
+                self._alert_sync_quota(e.domain, e.date, ok_by_domain.get(e.domain, 0))
         todo.sort(key=lambda e: (e.status != "pending", e.date, e.domain))
         todo = todo[:max(1, limit)]
         if not todo:

@@ -90,7 +90,8 @@ class FeishuNotifier:
 
     def notify_write(self, *, machine: str, key: str, kind: str,
                      title: str = "", exists: bool = True,
-                     action: str = "", key2: str = "") -> Dict[str, Any]:
+                     action: str = "", key2: str = "",
+                     count: int = 0) -> Dict[str, Any]:
         """告诉用户：某台机器在往这边写一个已经存在的 key。
 
         ``key`` 是 tab 页 key（K1），``key2`` 是嵌在里面的窗口 key（K2，可空）。
@@ -103,6 +104,8 @@ class FeishuNotifier:
                    ("：" + action) if action else ""))
         if key2:
             text += "｜窗口 key=%s" % key2
+        if count:
+            text += "｜今日第 %d 次" % int(count)
         if title:
             text += "｜标题：%s" % str(title)[:80]
         return self.send(text, dedupe_key="%s|%s|%s|%s"
