@@ -213,6 +213,10 @@ class AsyncDashboard:
                                        throttle=duplicate_throttle,
                                        **({"daily_cap": duplicate_daily_cap}
                                           if duplicate_daily_cap is not None else {}))
+        # 配额用尽提醒的去重状态：每个 (任务, 日期) 只发一条，跨天清账
+        self._quota_lock = threading.RLock()
+        self._quota_day = ""
+        self._quota_alerted = set()
         self.ledger = SyncLedger(self.storage, self.server_id, self.machine)
         self.client = (DashboardClient(self.upstream, self.token,
                                        timeout=self.sync_timeout,
@@ -783,6 +787,36 @@ class AsyncDashboard:
             if item == "message" and self._label_for(key):
                 return True
         return False
+
+    def _alert_sync_quota(self, domain: str, date: str, ok_today: int) -> None:
+        """同步次数用满当天配额：每个 (任务, 日期) 只提醒一条。
+
+        配额挡的是「当天再成功的次数」，数据本身已经落库、只是不再往主站推，
+        所以文案是「已暂停、明天自动恢复」而不是报错。不提醒等于静默停更，
+        连着提醒又变成刷屏——按天去重是这两头中间唯一说得清的口径。
+        """
+        if not getattr(self.notifier, "enabled", False):
+            return
+        day = time.strftime("%Y%m%d")
+        ck = "%s|%s" % (domain or "", date or "")
+        with self._quota_lock:
+            if day != self._quota_day:          # 跨天清账，常驻进程里不会越攒越大
+                self._quota_day = day
+                self._quota_alerted.clear()
+            if ck in self._quota_alerted:
+                return
+            self._quota_alerted.add(ck)
+        try:
+            self.notifier.send(
+                "【看板同步配额用尽】机器 %s 的任务 %s 在 %s 已成功同步 %d 次"
+                "（上限 %d），后续更新已暂停，明天自动恢复。"
+                % (self.machine or "未知机器", domain or "?", date or "今天",
+                   int(ok_today or 0),
+                   int(getattr(self.sync_policy, "daily_limit", 0) or 0)),
+                dedupe_key="quota|%s|%s" % (ck, day))
+        except Exception as e:                                # noqa: BLE001
+            print("[sync] 配额用尽提醒发送失败（忽略）：%s: %s"
+                  % (type(e).__name__, e))
 
     def note_duplicate_write(self, machine: str, key: str, kind: str,
                              exists: bool, title: str = "",
@@ -1491,6 +1525,8 @@ class AsyncDashboard:
                 # 今天已经成功够次数了：标 skipped，不再占用尝试次数
                 self.ledger.skip(e.domain, e.date, e.target, reason=why,
                                  machine=e.machine)
+                # 静默停更比报错更糟：配额用尽要出声，每任务每天一条
+                self._alert_sync_quota(e.domain, e.date, ok_by_domain.get(e.domain, 0))
         todo.sort(key=lambda e: (e.status != "pending", e.date, e.domain))
         todo = todo[:max(1, limit)]
         if not todo:
