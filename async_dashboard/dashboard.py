@@ -73,12 +73,6 @@ _LOG = logging.getLogger(__name__)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def strict_tabs_enabled() -> bool:
-    """未知 tab 是否直接拒绝（``ASYNC_DASHBOARD_STRICT_TABS=1``，默认关）。"""
-    return str(os.environ.get("ASYNC_DASHBOARD_STRICT_TABS") or "").strip().lower() \
-        in ("1", "true", "yes", "on")
-
-
 def safe_label_title(title: Any, fallback: str = "") -> str:
     """自动建标签页时用的标题：去控制字符、收窄空白、长度截断。"""
     text = _CTRL_RE.sub("", str(title or ""))
@@ -549,11 +543,6 @@ class AsyncDashboard:
         key2 = str(panel or "").strip()
         owner = str(machine or self.machine)
         old = self._label_for(tab_id, owner)
-        known = bool(old) or self.bundles.has(tab_id, origin=owner)
-        if not known and strict_tabs_enabled():
-            # 严格模式：未知 tab 直接拒，不建页面/标签/包（默认关，老调用方不受影响）
-            raise BundleError("tab 不存在：%s（请先注册标签页，或关掉 "
-                              "ASYNC_DASHBOARD_STRICT_TABS）" % tab_id)
         # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
         info = self.bundles.put(tab_id, data, entry=entry, machine=owner,
                                key2=key2, server_id=self.server_id,
