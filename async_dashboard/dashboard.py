@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import socket
@@ -67,6 +68,22 @@ def _expired(expires_at, ref=None) -> bool:
 
 
 _ORIGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+
+_LOG = logging.getLogger(__name__)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def strict_tabs_enabled() -> bool:
+    """未知 tab 是否直接拒绝（``ASYNC_DASHBOARD_STRICT_TABS=1``，默认关）。"""
+    return str(os.environ.get("ASYNC_DASHBOARD_STRICT_TABS") or "").strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+def safe_label_title(title: Any, fallback: str = "") -> str:
+    """自动建标签页时用的标题：去控制字符、收窄空白、长度截断。"""
+    text = _CTRL_RE.sub("", str(title or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:120] or str(fallback or "")[:120]
 
 
 class AsyncDashboard:
@@ -531,6 +548,12 @@ class AsyncDashboard:
         """
         key2 = str(panel or "").strip()
         owner = str(machine or self.machine)
+        old = self._label_for(tab_id, owner)
+        known = bool(old) or self.bundles.has(tab_id, origin=owner)
+        if not known and strict_tabs_enabled():
+            # 严格模式：未知 tab 直接拒，不建页面/标签/包（默认关，老调用方不受影响）
+            raise BundleError("tab 不存在：%s（请先注册标签页，或关掉 "
+                              "ASYNC_DASHBOARD_STRICT_TABS）" % tab_id)
         # K2 落到磁盘：同 tab 下两个窗口各占一个子目录，不会互相删掉对方的文件
         info = self.bundles.put(tab_id, data, entry=entry, machine=owner,
                                key2=key2, server_id=self.server_id,
@@ -541,10 +564,15 @@ class AsyncDashboard:
         self._touch_seq(self.NS_BUNDLE,
                         ("%s/%s" % (info["tab"], key2)) if key2 else info["tab"],
                         owner)
-        old = self._label_for(tab_id, owner)
-        if not old:
-            self.register_label(Label(id=tab_id, title=title or tab_id,
-                                      server_id="", machine=owner))   # 全局标签：各机器都能看到
+        tab_auto_created = not old
+        if tab_auto_created:
+            shown = safe_label_title(title, tab_id)
+            self.register_label(Label(id=tab_id, title=shown,
+                                      server_id="", machine=owner,
+                                      meta={"auto_created": True}))   # 全局标签：各机器都能看到
+            # 自动建页必须留痕：tab_id 拼错时客户端/日志都能看见（不打印正文）
+            _LOG.warning("[bundles] 自动新建标签页 tab=%s title=%s origin=%s",
+                         tab_id, shown, owner)
         pid = key2 or ("bundle__%s" % info["tab"])
         url = self.bundle_url(owner, info["tab"], key2, info["entry"])
         page = url
@@ -568,7 +596,8 @@ class AsyncDashboard:
                   # 到期时间落到面板上：清理线程还没跑时，渲染侧也能先把它滤掉
                   "expires_at": str(info.get("expires_at") or ""),
                   "retention_days": int(info.get("retention_days") or 0)}))
-        info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page)
+        info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page,
+                    tab_auto_created=bool(tab_auto_created))
         return info
 
     @staticmethod

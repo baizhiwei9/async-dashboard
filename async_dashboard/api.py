@@ -530,6 +530,8 @@ class DashboardAPI:
         key2 = str(info.get("key2") or "")
         body = {"ok": True, "bundle": info,
                 "key": tab, "key2": key2,
+                # 标签页是这次上传时凭空建的吗（客户端据此提醒 tab_id 可能拼错）
+                "tab_auto_created": bool(info.get("tab_auto_created")),
                 "page": info.get("page") or "/files/bundles/%s/%s"
                 % (info["tab"], info["entry"])}
         if panel_existed:
