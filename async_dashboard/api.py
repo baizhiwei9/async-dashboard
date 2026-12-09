@@ -546,9 +546,17 @@ class DashboardAPI:
             body.update(exists=True,
                         message="本地已有该 tab key=%s（网页包），已覆盖" % tab)
         if existed and (panel_existed or not panel):
+            # 提醒里写「任务/页面标题」，不是入口文件名（index.html）。
+            # 优先用本次请求的 title；没带就回退到库里该窗口的标题；再退到
+            # 窗口/标签 key。entry 只用于打包/访问，不进提醒文案。
+            notify_title = str(title or "").strip()
+            if not notify_title:
+                panel_doc = await asyncio.to_thread(
+                    self.dash._panel_for, tab, pid_guess, writer) or {}
+                notify_title = str(panel_doc.get("title") or "").strip()
             body["notify"] = await asyncio.to_thread(
-                self.dash.note_duplicate_write, self._writer_name(req), tab,
-                "bundle", True, str((info or {}).get("entry") or ""), key2)
+                self.dash.note_duplicate_write, writer, tab,
+                "bundle", True, notify_title or key2 or tab, key2)
         return Response.json(body)
 
     async def _images(self, req: Request) -> Response:

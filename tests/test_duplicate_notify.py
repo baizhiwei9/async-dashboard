@@ -62,6 +62,39 @@ def test_second_bundle_reports_exists_and_feishu(tmp_path):
     assert "看板重复写入" in sent[0]
 
 
+def test_duplicate_bundle_notify_uses_title_not_entry(tmp_path):
+    """重复写入提醒写任务标题，不能把入口文件名 index.html 当标题。"""
+    dash, sent = _dash(tmp_path)
+    api = dash.api()
+    hdr = {**AUTH, "content-type": "application/zip"}
+    title = "雪球实盘 · 每日简版"
+    for _ in range(2):
+        got = _call(api, method="POST", path="/api/v1/bundles/p_stock",
+                    body=_zip(), query={"title": title, "panel": "p_stock"},
+                    headers=hdr)
+        assert got.status == 200
+    assert len(sent) == 1
+    text = sent[0]
+    assert title in text
+    assert "任务：" in text and "标签 key=p_stock" in text
+    assert "index.html" not in text
+
+
+def test_duplicate_bundle_notify_falls_back_to_panel_title(tmp_path):
+    """本次请求没带 title 时，回退到库里该窗口已有标题，仍不写 index.html。"""
+    dash, sent = _dash(tmp_path)
+    api = dash.api()
+    hdr = {**AUTH, "content-type": "application/zip"}
+    _call(api, method="POST", path="/api/v1/bundles/p_stock",
+          body=_zip(), query={"title": "盘中总览", "panel": "p_stock"},
+          headers=hdr)
+    _call(api, method="POST", path="/api/v1/bundles/p_stock",
+          body=_zip(), query={"panel": "p_stock"}, headers=hdr)
+    assert len(sent) == 1
+    assert "任务：盘中总览" in sent[0]
+    assert "index.html" not in sent[0]
+
+
 def test_second_image_reports_exists(tmp_path):
     dash, sent = _dash(tmp_path)
     api = dash.api()
