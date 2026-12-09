@@ -123,12 +123,17 @@ class FeishuNotifier:
         if not exists:
             return {"ok": False, "skipped": "not duplicate"}
         label = KIND_LABEL.get(str(kind or ""), str(kind or "内容"))
-        text = ("【看板重复写入】机器 %s 向主站写 tab key=%s（%s，本地已有%s）"
-                % (machine or "未知机器", key or "?", label,
-                   ("：" + action) if action else ""))
+        # 任务名和窗口分开写清楚：标题为空时退回窗口/标签 key，绝不拿入口
+        # 文件名（index.html）冒充标题。
+        name = str(title or "").strip() or str(key2 or key or "?")
+        parts = ["【看板重复写入】机器 %s" % (machine or "未知机器"),
+                 "任务：%s" % name[:80],
+                 "标签 key=%s" % (key or "?")]
         if key2:
-            text += "｜窗口 key=%s" % key2
-        if title:
-            text += "｜标题：%s" % str(title)[:80]
+            parts.append("窗口 key=%s" % key2)
+        parts.append("内容：%s" % label)
+        if action:
+            parts.append(str(action))
+        text = " ｜ ".join(parts)
         return self.send(text, dedupe_key="%s|%s|%s|%s"
                          % (machine, key, key2, kind))
