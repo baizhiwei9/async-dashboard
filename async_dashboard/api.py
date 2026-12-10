@@ -1073,7 +1073,10 @@ class DashboardAPI:
         existed = bool(self.dash.storage.get(self.dash.NS_LABEL, msg.tab_id))
         got = await asyncio.to_thread(self.dash.write_message, msg)
         body = {"ok": True, **got}
-        if existed:
+        # ``mode=replace`` 是「整页替换」的既定语义：日更每天覆盖同一个页签属于正常
+        # 用法（2026-12-10 主人：Precious 每日向主站同步页签 HTML），不应按「重复写入」
+        # 发飞书打扰。只有 upsert / append 写已有 key 才提醒。
+        if existed and msg.mode != "replace":
             body.update(exists=True,
                         message="本地已有该 tab key=%s（标签），已追加面板" % msg.tab_id)
             body["notify"] = await asyncio.to_thread(
