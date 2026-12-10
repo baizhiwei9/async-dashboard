@@ -26,6 +26,8 @@ PANEL_KINDS = (
     "legend",    # 图例（content 为 JSON 列表）
     "template",  # 模板样例（content 为模板，sample 为样例）
     "htmlzip",   # HTML 压缩包：source 指向 /files/bundles/<tab>/<entry>
+    "table",     # 结构化表格：data.columns + data.rows，只排版不加工
+    "metrics",   # 指标卡网格：data.items[{label,value,unit,tone,hint}]
 )
 
 VISIBILITIES = ("public", "private")
