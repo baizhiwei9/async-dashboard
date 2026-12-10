@@ -1084,11 +1084,16 @@ class DashboardAPI:
         got = await asyncio.to_thread(self.dash.write_message, msg)
         body = {"ok": True, **got}
         if existed:
+            # replace 是「整页替换」的既定语义：日更每天覆盖同一页签属正常用法
+            # （2026-12-10 主人：Precious 每日向主站同步页签 HTML）→ 仍回 exists 信息，
+            # 只是不按「重复写入」发飞书；upsert / append 写已有 key 照旧提醒。
             body.update(exists=True,
-                        message="本地已有该 tab key=%s（标签），已追加面板" % msg.tab_id)
-            body["notify"] = await asyncio.to_thread(
-                self.dash.note_duplicate_write, self._writer_name(req),
-                msg.tab_id, "message", True, msg.tab_title)
+                        message="本地已有该 tab key=%s（标签），已按 mode=%s 处理"
+                                % (msg.tab_id, msg.mode))
+            if msg.mode != "replace":
+                body["notify"] = await asyncio.to_thread(
+                    self.dash.note_duplicate_write, self._writer_name(req),
+                    msg.tab_id, "message", True, msg.tab_title)
         return Response.json(body, 201)
 
     async def _write_label(self, payload: Any, req: Request) -> Response:
