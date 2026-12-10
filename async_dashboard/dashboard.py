@@ -688,7 +688,8 @@ class AsyncDashboard:
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
                    height: str = "", panel: str = "",
-                   machine: str = "", data_date: str = "") -> Dict[str, Any]:
+                   machine: str = "", data_date: str = "",
+                   blob: bool = False) -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
@@ -702,6 +703,9 @@ class AsyncDashboard:
 
         ``data_date`` 记这张图的数据/产生日期（不是收图时间）；历史补推时
         收图是今天、数据可能是一个月前，查看页和窗口都按它显示「哪天的图」。
+
+        ``blob=True``（``web push`` 用）：允许收 ``.html/.htm`` 附件，按附件登记、
+        **不注册图片窗口**、不打水印；回读按 ``text/html`` 原样给（issue #34）。
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         if panel and len(items) > 1:
@@ -711,8 +715,13 @@ class AsyncDashboard:
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=owner,
                                        server_id=self.server_id,
-                                       origin=owner, watermark=True,
-                                       data_date=data_date)
+                                       origin=owner,
+                                       watermark=not blob,
+                                       data_date=data_date, blob=blob)
+        # 网页附件只登记附件行、不当图片窗口：渲染层按 <img> 显示会裂图，
+        # 怎么用这个附件由调用方决定（issue #34）。
+        if blob:
+            register = False
         # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
         for item in info.get("images") or []:
             self._touch_seq(self.NS_IMAGE,

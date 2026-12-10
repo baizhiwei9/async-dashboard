@@ -596,6 +596,18 @@ class DashboardAPI:
         if req.method == "GET":
             if not self._read_ok(req):
                 return Response.error("密钥/token 不对", 401)
+            # ``GET /api/v1/images/<tab>/<name>``：单文件回读，``web get`` 走这条。
+            # 只看 ``rest[0]`` 会把文件名丢掉、回一个列表 JSON，网页本体永远取不回（#34）。
+            if len(rest) > 1:
+                name = "/".join(rest[1:])
+                rows = await asyncio.to_thread(self.dash.images, tab)
+                origin = next((self.dash.origin_of(d) for d in rows
+                               if str(d.get("name") or "") == name), "")
+                full, err = await asyncio.to_thread(
+                    self.dash.bundles._file_existing, tab, name, "", origin)
+                if err or not full:
+                    return Response.error("没有这个附件：%s" % name, 404)
+                return await self._serve_static(full)
             got = await asyncio.to_thread(self.dash.images, tab)
             for doc in got:
                 doc["url"] = self.dash.bundle_url(self.dash.origin_of(doc),
@@ -680,7 +692,8 @@ class DashboardAPI:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
                                           title=title, panel=panel,
                                           machine=self._writer_name(req),
-                                          data_date=data_date)
+                                          data_date=data_date,
+                                          blob=wants_blob)
         except BundleError as e:
             return Response.error(str(e), 400)
         except ValueError as e:                    # 多图共用 K2 等参数问题
