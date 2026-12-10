@@ -49,6 +49,9 @@ ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
+# ``?blob=1``（``web push`` 内联后的自包含页）允许按附件收的网页扩展名：
+# 只登记成附件行、不建 image 面板，回读按 ``text/html`` 原样给（issue #34）。
+WEB_EXT = {".html", ".htm"}
 DEFAULT_IMAGE_RETENTION_DAYS = 7    # 服务端收到别家图片的默认保留期
 # 上限 31 天：看板要能回看“近 30 天”的按日图片（客户端每天一张），
 # 默认仍是 7 天，只有显式配置（如 precious 主站）才放宽到 31。
@@ -743,7 +746,7 @@ class BundleStore:
     def put_images(self, tab: str, items, *, title: str = "",
                    machine: str = "", server_id: str = "",
                    origin: str = "", watermark: bool = False,
-                   data_date: str = "") -> Dict[str, Any]:
+                   data_date: str = "", blob: bool = False) -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<name>``。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
@@ -774,7 +777,8 @@ class BundleStore:
         for raw_name, data in items:
             rel = _safe_rel(raw_name)
             ext = os.path.splitext(rel)[1].lower()
-            if ext not in IMAGE_EXT:
+            is_web = bool(blob) and ext in WEB_EXT
+            if ext not in IMAGE_EXT and not is_web:
                 raise BundleError("不支持的图片类型：%s" % rel)
             raw = bytes(data or b"")
             if not raw:
@@ -812,6 +816,9 @@ class BundleStore:
                    "server_id": str(server_id or ""),
                    "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
+            if is_web:
+                # 网页附件：回读按 text/html 原样给，不按图片渲染、不建 image 面板
+                doc["mime"] = "text/html; charset=utf-8"
             if data_date:
                 doc["data_date"] = str(data_date).strip()
             self.storage.put(NS_IMAGE, key, doc)
@@ -1091,7 +1098,8 @@ class BundleStore:
             rel = _safe_rel(name)
         except BundleError:
             return False
-        if os.path.splitext(rel)[1].lower() not in IMAGE_EXT:
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in IMAGE_EXT and ext not in WEB_EXT:
             return False
         body = bytes(data or b"")
         if not body or len(body) > self.max_image:

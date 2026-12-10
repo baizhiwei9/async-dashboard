@@ -78,15 +78,38 @@ def test_real_images_still_go_image_path(tmp_path):
     assert "bundle" not in got
 
 
-def test_blob_flag_skips_webpage_delegation(tmp_path):
-    """``?blob=1``（web push 用）：仍走图片附件分支，不被转成网页包。"""
+def test_blob_html_accepted_as_attachment(tmp_path):
+    """``?blob=1``（web push 用）：.html 按附件收，不转网页包、不注册图片窗口（#34）。"""
     d = _dash(tmp_path)
     resp = _call(d, method="POST", path="/api/v1/images/web4",
                  query={"name": "page.html", "blob": "1"}, body=HTML)
-    assert resp.status == 400
-    assert "图片" in _body(resp)["error"]
-    assert _call(d, path="/files/bundles/web4/index.html").status == 404
+    assert resp.status == 200
+    got = _body(resp)
+    assert got["ok"] and got["count"] == 1
+    assert got["images"][0]["name"] == "page.html"
+    assert got["images"][0]["mime"] == "text/html; charset=utf-8"
+    assert got["panels"] == []                     # 不当图片窗口，免渲染成裂图
     assert not d.storage.list(d.NS_PANEL, "web4/")
+    assert _call(d, path="/files/bundles/web4/index.html").status == 404
+
+
+def test_blob_html_read_back_as_html(tmp_path):
+    """回读 ``GET /api/v1/images/<tab>/<name>``：拿到 HTML 本体，不是列表 JSON。"""
+    d = _dash(tmp_path)
+    _call(d, method="POST", path="/api/v1/images/web5",
+          query={"name": "page.html", "blob": "1"}, body=HTML)
+    got = _call(d, path="/api/v1/images/web5/page.html")
+    assert got.status == 200
+    assert got.body == HTML
+    assert "html" in (got.headers or {}).get("Content-Type", "").lower()
+
+
+def test_blob_only_whitelists_web_ext(tmp_path):
+    """``blob=1`` 只放行 .html/.htm；其它非图片扩展名仍拒。"""
+    d = _dash(tmp_path)
+    resp = _call(d, method="POST", path="/api/v1/images/web6",
+                 query={"name": "note.txt", "blob": "1"}, body=b"plain")
+    assert resp.status == 400
 
 
 def test_non_image_gibberish_still_rejected(tmp_path):
