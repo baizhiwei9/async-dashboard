@@ -42,7 +42,7 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
-from .bundles import IMAGE_EXT, BundleError, _sniff_kind
+from .bundles import IMAGE_EXT, WEB_EXT, BundleError, _sniff_kind
 from .http import Request, Response
 from .model import Label, Message, Panel, facts_from_pr237_payload
 
@@ -652,10 +652,18 @@ class DashboardAPI:
             # 老节点转发 ``.html`` 附件时不会带 blob（#87 P1-1）。主站若已有同一
             # tab/name 的 text/html image 行，说明它本来就是附件，继续按附件收；
             # 否则会被当成网页包，建出 htmlzip 窗口且 web get 永远 404。
+            ext = os.path.splitext(raw_name)[1].lower()
             prior = next((d for d in self.dash.bundles.images(tab)
                           if str(d.get("name") or "") == raw_name
                           and str(d.get("mime") or "").startswith("text/html")), None)
-            if prior:
+            # 新 tab / 行被 purge 后没有 prior 行，#87 仍会复发。老节点同步
+            # 附件时 ``push_image_sync`` 一律带 ``Content-Type: text/html``；
+            # 而 README 里的「只开图片接口的部署」推网页包用 curl --data-binary，
+            # 默认不是 text/html。用请求头补上这个区分，保留两条老路径。
+            html_attachment_push = (
+                ext in WEB_EXT
+                and (req.header("content-type") or "").lower().startswith("text/html"))
+            if prior or html_attachment_push:
                 wants_blob = True
         if (not wants_blob
                 and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT
