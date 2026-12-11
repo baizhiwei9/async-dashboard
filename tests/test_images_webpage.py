@@ -128,3 +128,68 @@ def test_two_web_posts_in_a_row_do_not_deadlock_gate(tmp_path):
                           body=HTML))
         assert got["ok"], got
     assert not d.write_gate.busy
+
+
+def test_attachment_without_blob_stays_attachment(tmp_path):
+    """老节点转发附件不带 blob：库里已有 text/html 行时仍按附件收（#87 P1-1）。"""
+    d = _dash(tmp_path)
+    first = _body(_call(d, method="POST", path="/api/v1/images/oldsync",
+                        query={"name": "daily.html", "blob": "1"}, body=HTML))
+    assert first["count"] == 1
+    # 同一 tab/name，这次不带 blob：不能重新解释成网页包
+    again = _body(_call(d, method="POST", path="/api/v1/images/oldsync",
+                        query={"name": "daily.html"}, body=HTML))
+    assert again.get("count") == 1 and "bundle" not in again
+    panels = d.storage.list(d.NS_PANEL, "oldsync/")
+    assert not any(p.get("kind") == "htmlzip" for p in panels)
+
+
+def test_blob_png_still_registers_panel(tmp_path):
+    """blob=1 只对网页附件生效；同一请求里的 PNG 仍要有图片窗口（#87 P3-1）。"""
+    d = _dash(tmp_path)
+    got = _body(_call(d, method="POST", path="/api/v1/images/picblob",
+                      query={"name": "a.png", "blob": "1"}, body=PNG))
+    assert got["count"] == 1
+    image = got["images"][0]
+    assert not image.get("mime")
+    assert got["panels"], "PNG 带 blob=1 也必须注册窗口"
+    assert any(p.get("kind") == "image"
+               for p in d.storage.list(d.NS_PANEL, "picblob/"))
+
+
+def test_unicode_attachment_name_read_back(tmp_path):
+    """非 ASCII 文件名：push 用 quote(safe="")，回读必须解码后才能命中（#87 P2-1）。"""
+    import urllib.parse
+    d = _dash(tmp_path)
+    name = "期权风控 日报.html"
+    _body(_call(d, method="POST", path="/api/v1/images/unicode",
+                query={"name": name, "blob": "1"}, body=HTML))
+    quoted = urllib.parse.quote(name, safe="")
+    got = _call(d, path="/api/v1/images/unicode/%s" % quoted)
+    assert got.status == 200
+    assert got.body == HTML
+
+
+class _SyncClient:
+    def __init__(self):
+        self.calls = []
+
+    def push_image_sync(self, tab, name, data, *, title="", date="",
+                        panel="", blob=False):
+        self.calls.append({"tab": tab, "name": name, "blob": blob})
+        return {"ok": True}
+
+
+def test_sync_forwards_blob_for_html_attachments(tmp_path):
+    """节点同步 .html 附件时要带 blob，否则主站会把它变成网页包（#87 P1-1）。"""
+    d = AsyncDashboard(MemoryBackend(), role="distributed", server_id="nas",
+                       bundle_root=str(tmp_path))
+    d.put_images("websync", [("daily.html", HTML)], blob=True)
+    d.put_images("websync", [("a.png", PNG)])
+    client = _SyncClient()
+    d.client = client
+    got = d.sync_images_once()
+    assert got["ok"] and got["pushed"] == 2
+    by_name = {c["name"]: c["blob"] for c in client.calls}
+    assert by_name["daily.html"] is True
+    assert by_name["a.png"] is False

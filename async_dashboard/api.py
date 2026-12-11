@@ -582,7 +582,9 @@ class DashboardAPI:
         只补推缺失的图，已有且可读的不重复覆盖。
         """
         parts = _split(req.path)
-        rest = parts[3:] if len(parts) > 3 else []
+        # 路径段默认不解码：客户端 quote(name, safe="") 上传，名字带中文/空格/
+        # 斜杠时只有解码后才能和库里的 name 对上（#87 P2-1）。查询参数已由 HTTP 层解码。
+        rest = [unquote(p) for p in parts[3:]] if len(parts) > 3 else []
         if rest[:1] == ["purge"]:                      # 保留期清理（服务端运维口）
             if req.method != "POST":
                 return Response.error("只支持 POST", 405)
@@ -645,6 +647,16 @@ class DashboardAPI:
         raw_name = str(req.query.get("name") or "")
         raw_body = req.body or b""
         wants_blob = str(req.query.get("blob") or "").lower() in ("1", "true", "yes")
+        if (not wants_blob and raw_name
+                and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT):
+            # 老节点转发 ``.html`` 附件时不会带 blob（#87 P1-1）。主站若已有同一
+            # tab/name 的 text/html image 行，说明它本来就是附件，继续按附件收；
+            # 否则会被当成网页包，建出 htmlzip 窗口且 web get 永远 404。
+            prior = next((d for d in self.dash.bundles.images(tab)
+                          if str(d.get("name") or "") == raw_name
+                          and str(d.get("mime") or "").startswith("text/html")), None)
+            if prior:
+                wants_blob = True
         if (not wants_blob
                 and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT
                 and _sniff_kind(raw_body) in ("zip", "gzip", "html")):

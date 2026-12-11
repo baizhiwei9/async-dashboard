@@ -817,8 +817,10 @@ class BundleStore:
                    "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
             if is_web:
-                # 网页附件：回读按 text/html 原样给，不按图片渲染、不建 image 面板
+                # 网页附件：回读按 text/html 原样给，不按图片渲染、不建 image 面板。
+                # ``web`` 供同步/窗口注册逐文件判断，不靠请求级 blob 一刀切（#87）。
                 doc["mime"] = "text/html; charset=utf-8"
+                doc["web"] = True
             if data_date:
                 doc["data_date"] = str(data_date).strip()
             self.storage.put(NS_IMAGE, key, doc)

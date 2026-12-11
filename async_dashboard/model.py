@@ -30,6 +30,12 @@ PANEL_KINDS = (
     "metrics",   # 指标卡网格：data.items[{label,value,unit,tone,hint}]
 )
 
+#: table/metrics 的 data 是第一批「体积由 data 决定」的窗口。落库前就截断，
+#: 否则一张 18 万行的表会同时撑爆库、/api/v1/state 和每次渲染（#87 P2-2）。
+DATA_MAX_TABLE_ROWS = 2000
+DATA_MAX_TABLE_COLS = 64
+DATA_MAX_METRIC_ITEMS = 200
+
 VISIBILITIES = ("public", "private")
 ROLES = ("main", "distributed")
 
@@ -128,6 +134,26 @@ class Label:
         return cls(**{k: d[k] for k in d if k in cls.__dataclass_fields__}).clean()
 
 
+def _cap_panel_data(kind: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """给体积随 data 增长的窗口设上限，超出部分留计数供渲染器提示。"""
+    data = dict(data)
+    if kind == "table":
+        cols = data.get("columns")
+        if isinstance(cols, (list, tuple)) and len(cols) > DATA_MAX_TABLE_COLS:
+            data["columns"] = list(cols[:DATA_MAX_TABLE_COLS])
+            data["truncated_cols"] = len(cols) - DATA_MAX_TABLE_COLS
+        rows = data.get("rows")
+        if isinstance(rows, (list, tuple)) and len(rows) > DATA_MAX_TABLE_ROWS:
+            data["rows"] = list(rows[:DATA_MAX_TABLE_ROWS])
+            data["truncated_rows"] = len(rows) - DATA_MAX_TABLE_ROWS
+    elif kind == "metrics":
+        items = data.get("items")
+        if isinstance(items, (list, tuple)) and len(items) > DATA_MAX_METRIC_ITEMS:
+            data["items"] = list(items[:DATA_MAX_METRIC_ITEMS])
+            data["truncated_items"] = len(items) - DATA_MAX_METRIC_ITEMS
+    return data
+
+
 @dataclass
 class Panel:
     id: str
@@ -164,6 +190,8 @@ class Panel:
         self.sample = str(self.sample or "")[:400000]
         if not isinstance(self.data, dict):
             self.data = {"raw": str(self.data)[:2000]}
+        else:
+            self.data = _cap_panel_data(self.kind, self.data)
         self.width = str(self.width or "")[:32]
         self.height = str(self.height or "")[:32]
         self.server_id = as_id(self.server_id, fallback="main") if self.server_id else ""

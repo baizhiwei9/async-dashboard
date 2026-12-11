@@ -53,6 +53,8 @@
 | `legend` | `content` 或 `data` | JSON 列表 / `{"items":[...]}` |
 | `xml` | `content` | `<panel><embed type="iframe" src="..."/></panel>` 或 `<legend><item .../></legend>` |
 | `template` | `content` + `data` + `sample` | 占位符 `{{key}}` / `${key}`；没数据时顶部展示 `sample` |
+| `table` | `data.columns` + `data.rows` | 只排版：列 `{key,title,align}`，行 dict / 数组；`align` ∈ left/right/center。**落库上限 2000 行 / 64 列**，超出显示「还有 N 行未显示」 |
+| `metrics` | `data.items` + `data.cols` | 指标卡：`items[{label,value,unit,tone,hint}]`，`cols` 1–8。**上限 200 项**，超出显示「还有 N 项未显示」 |
 
 ### 三种写入模式
 

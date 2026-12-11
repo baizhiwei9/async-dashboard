@@ -719,9 +719,8 @@ class AsyncDashboard:
                                        watermark=not blob,
                                        data_date=data_date, blob=blob)
         # 网页附件只登记附件行、不当图片窗口：渲染层按 <img> 显示会裂图，
-        # 怎么用这个附件由调用方决定（issue #34）。
-        if blob:
-            register = False
+        # 怎么用这个附件由调用方决定（issue #34）。但同一请求里的普通图片
+        # 仍然要注册窗口，不能因为请求带了 blob 就整批跳过（#87 P3-1）。
         # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
         for item in info.get("images") or []:
             self._touch_seq(self.NS_IMAGE,
@@ -732,6 +731,8 @@ class AsyncDashboard:
         panels = []
         if register:
             for n, item in enumerate(info["images"]):
+                if item.get("web") or str(item.get("mime") or "").startswith("text/html"):
+                    continue
                 digest = hashlib.sha1(item["name"].encode("utf-8")).hexdigest()[:8]
                 stem = slug(os.path.splitext(item["name"])[0].replace("/", "_"))[:20]
                 pid = str(panel or "").strip() or ("img__%s__%s_%s"
@@ -922,7 +923,10 @@ class AsyncDashboard:
                     continue
                 got = self.client.push_image_sync(
                     tab, str(doc.get("name") or ""), data,
-                    title=str(doc.get("title") or ""))
+                    title=str(doc.get("title") or ""),
+                    # 附件行必须带上 blob，否则主站按内容把 .html 重解释成网页包
+                    blob=bool(doc.get("web")
+                              or str(doc.get("mime") or "").startswith("text/html")))
             else:
                 self.retries.give_up(rid, "未知类型：%s" % kind)
                 out["dead"] += 1
@@ -1046,9 +1050,12 @@ class AsyncDashboard:
                 results.append({"tab": tab, "name": name, "ok": False,
                                 "error": "local file missing"})
                 continue
-            got = self.client.push_image_sync(tab, name, data,
-                                              title=doc.get("title") or "",
-                                              date=str(doc.get("data_date") or ""))
+            got = self.client.push_image_sync(
+                tab, name, data, title=doc.get("title") or "",
+                date=str(doc.get("data_date") or ""),
+                # .html 附件同步时同样要带 blob：主站不然会当成网页包（#87 P1-1）
+                blob=bool(doc.get("web")
+                          or str(doc.get("mime") or "").startswith("text/html")))
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_image_synced(tab, name, sha, origin=origin)

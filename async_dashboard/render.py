@@ -148,11 +148,14 @@ table.tbl th,table.tbl td{padding:7px 10px;border-bottom:1px solid var(--line);
 text-align:left;white-space:nowrap}
 table.tbl th{color:var(--dim);font-weight:600;background:rgba(255,255,255,.02)}
 table.tbl td.num{text-align:right;font-variant-numeric:tabular-nums}
+table.tbl th.left,table.tbl td.left{text-align:left}
+table.tbl th.right,table.tbl td.right{text-align:right}
+table.tbl th.center,table.tbl td.center{text-align:center}
 table.tbl td.up,div.metric.up .m-value{color:var(--risk)}
 table.tbl td.down,div.metric.down .m-value{color:var(--ok)}
 table.tbl td.warn,div.metric.warn .m-value{color:var(--warn)}
 table.tbl td.muted,div.metric.muted .m-value{color:var(--dim)}
-div.metrics{display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:10px}
+div.metrics{display:grid;grid-template-columns:repeat(var(--cols,4),minmax(140px,1fr));gap:10px}
 @media (max-width:900px){div.metrics{grid-template-columns:repeat(2,minmax(120px,1fr))}}
 @media (max-width:520px){div.metrics{grid-template-columns:1fr}}
 div.metric{border:1px solid var(--line);border-radius:10px;padding:10px 12px;
@@ -437,7 +440,7 @@ def _looks_number(text: str) -> bool:
         return False
 
 
-def _cell_html(value: Any) -> str:
+def _cell_html(value: Any, align: str = "") -> str:
     """表格单元格：标量直出；dict 形如 {"v", "tone", "title"}。
 
     只决定对齐与颜色类，不换算数值、不推断涨跌——tone 由数据方给。
@@ -450,6 +453,8 @@ def _cell_html(value: Any) -> str:
         text = "" if value is None else str(value)
         tone, title = "", ""
     cls = ["num"] if _looks_number(text) else []
+    if align in ("left", "right", "center"):
+        cls.append(align)
     if tone in _TONES:
         cls.append(tone)
     attrs = []
@@ -492,12 +497,20 @@ def _render_table(data: Dict[str, Any]) -> str:
     body = []
     for row in rows:
         if isinstance(row, dict):
-            cells = [_cell_html(row.get(k)) for k in keys]
+            cells = [_cell_html(row.get(k), a) for k, a in zip(keys, aligns)]
         elif isinstance(row, (list, tuple)):
-            cells = [_cell_html(v) for v in row]
+            cells = [_cell_html(v, aligns[i] if i < len(aligns) else "")
+                     for i, v in enumerate(row)]
         else:
-            cells = [_cell_html(row)]
+            cells = [_cell_html(row, aligns[0] if aligns else "")]
         body.append("<tr>%s</tr>" % "".join(cells))
+    try:
+        hidden_rows = int(data.get("truncated_rows") or 0)
+    except (TypeError, ValueError):
+        hidden_rows = 0
+    if hidden_rows > 0:
+        body.append('<tr><td colspan="%d" class="muted">还有 %d 行未显示</td></tr>'
+                    % (max(1, len(heads)), hidden_rows))
     caption = str(data.get("caption") or "")
     note = str(data.get("note") or "")
     head = ("<caption>%s</caption>" % esc(caption)) if caption else ""
@@ -536,10 +549,18 @@ def _render_metrics(data: Dict[str, Any]) -> str:
     try:
         n = int(data.get("cols"))
         if 1 <= n <= 8:
-            style = ' style="grid-template-columns:repeat(%d,minmax(120px,1fr))"' % n
+            # 用自定义属性而不是内联 grid-template-columns：内联样式会压过
+            # @media，窄屏就不再降列（#87 P3-2）。
+            style = ' style="--cols:%d"' % n
     except (TypeError, ValueError):
         pass
-    return '<div class="metrics"%s>%s</div>' % (style, "".join(cards))
+    try:
+        hidden_items = int(data.get("truncated_items") or 0)
+    except (TypeError, ValueError):
+        hidden_items = 0
+    note = ('<div class="tab-note">还有 %d 项未显示</div>' % hidden_items
+            if hidden_items > 0 else "")
+    return '<div class="metrics"%s>%s</div>%s' % (style, "".join(cards), note)
 
 
 def _render_template(content: str, data: Dict[str, Any]) -> tuple:
