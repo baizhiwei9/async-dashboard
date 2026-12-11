@@ -90,7 +90,7 @@ def test_metrics_renders_cards():
          "hint": "较昨日 +2%"},
         {"label": "活跃占比", "value": "0.86", "unit": "%"},
     ], "cols": 2}))
-    assert '<div class="metrics" style="grid-template-columns:repeat(2,minmax(120px,1fr))">' in html
+    assert '<div class="metrics" style="--cols:2">' in html
     assert "核心成交额" in html and "563.52" in html and "亿" in html
     assert "较昨日 +2%" in html
     assert 'class="metric warn"' in html
@@ -110,3 +110,42 @@ def test_metrics_without_data_shows_sample():
 def test_existing_kinds_unaffected():
     html = render_panel(_panel("markdown", content="# 标题"))
     assert "标题" in html
+
+def test_table_column_align_applied_to_header_and_cells():
+    html = render_panel(_panel("table", {
+        "columns": [{"key": "code", "title": "代码", "align": "right"},
+                    {"key": "pct", "title": "涨跌", "align": "center"}],
+        "rows": [{"code": "sh510300", "pct": "1.0"}],
+    }))
+    assert '<th class="right">代码</th>' in html
+    assert '<th class="center">涨跌</th>' in html
+    assert '<td class="right">sh510300</td>' in html
+    assert '<td class="num center">1.0</td>' in html
+
+
+def test_metrics_cols_uses_css_variable_not_inline_grid():
+    html = render_panel(_panel("metrics", {"cols": 3,
+                                           "items": [{"label": "x", "value": 1}]}))
+    assert "--cols:3" in html
+    assert "grid-template-columns" not in html
+
+
+def test_table_data_is_capped_with_visible_note():
+    from async_dashboard.model import DATA_MAX_TABLE_ROWS
+    rows = [[i] for i in range(DATA_MAX_TABLE_ROWS + 5)]
+    p = Panel(id="p", label_id="t", kind="table",
+              data={"columns": ["n"], "rows": rows}).clean()
+    assert len(p.data["rows"]) == DATA_MAX_TABLE_ROWS
+    assert p.data["truncated_rows"] == 5
+    html = render_panel(p.to_row())
+    assert "还有 5 行未显示" in html
+
+
+def test_metrics_items_capped_with_visible_note():
+    from async_dashboard.model import DATA_MAX_METRIC_ITEMS
+    items = [{"label": "x%d" % i, "value": i} for i in range(DATA_MAX_METRIC_ITEMS + 3)]
+    p = Panel(id="p", label_id="t", kind="metrics",
+              data={"items": items}).clean()
+    assert len(p.data["items"]) == DATA_MAX_METRIC_ITEMS
+    html = render_panel(p.to_row())
+    assert "还有 3 项未显示" in html

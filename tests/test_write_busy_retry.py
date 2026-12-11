@@ -134,7 +134,7 @@ def test_process_retries_busy_then_ok(tmp_path, monkeypatch):
     dash.retries.storage.put("retry", doc["id"], doc)      # 直接到期，不等 5 分钟
     waits = []
 
-    def fake_push(tab, name, data, title=""):
+    def fake_push(tab, name, data, title="", **kw):
         waits.append((tab, name, len(data)))
         if len(waits) == 1:
             return {"ok": False, "busy": True, "retry_after": 77}
