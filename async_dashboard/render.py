@@ -511,10 +511,17 @@ def _render_table(data: Dict[str, Any]) -> str:
     if hidden_rows > 0:
         body.append('<tr><td colspan="%d" class="muted">还有 %d 行未显示</td></tr>'
                     % (max(1, len(heads)), hidden_rows))
+    # 列截断同样要给可见提示（#89 P3）：只计数不提示的话，用户会以为表就这么窄。
+    try:
+        hidden_cols = int(data.get("truncated_cols") or 0)
+    except (TypeError, ValueError):
+        hidden_cols = 0
     caption = str(data.get("caption") or "")
     note = str(data.get("note") or "")
     head = ("<caption>%s</caption>" % esc(caption)) if caption else ""
     tail = ('<div class="tab-note">%s</div>' % esc(note)) if note else ""
+    if hidden_cols > 0:
+        tail += '<div class="tab-note">还有 %d 列未显示</div>' % hidden_cols
     return ('<div class="tbl-wrap"><table class="tbl">%s<thead><tr>%s</tr></thead>'
             "<tbody>%s</tbody></table></div>%s" % (head, "".join(th), "".join(body), tail))
 

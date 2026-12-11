@@ -112,6 +112,31 @@ def test_blob_only_whitelists_web_ext(tmp_path):
     assert resp.status == 400
 
 
+def test_html_attachment_without_blob_new_tab_becomes_image(tmp_path):
+    """老节点同步不带 blob、且新 tab 没有 prior 行：按 Content-Type 认作附件（#89 P2）。"""
+    d = _dash(tmp_path)
+    resp = _call(d, method="POST", path="/api/v1/images/web7",
+                 query={"name": "daily.html"},
+                 headers={"content-type": "text/html"}, body=HTML)
+    got = _body(resp)
+    assert got["ok"] and got["count"] == 1, got
+    assert got["images"][0]["name"] == "daily.html"
+    assert got["images"][0]["mime"].startswith("text/html")
+    assert got["panels"] == []                     # 不能建出 htmlzip 占位窗口
+    assert not d.storage.list(d.NS_PANEL, "web7/")
+    page = _call(d, path="/api/v1/images/web7/daily.html")
+    assert page.status == 200 and page.body == HTML
+
+
+def test_legacy_html_bundle_push_without_blob_still_bundles(tmp_path):
+    """README 老路径：curl --data-binary 推 index.html（非 text/html 头）仍按网页包收。"""
+    d = _dash(tmp_path)
+    got = _body(_call(d, method="POST", path="/api/v1/images/web8",
+                      query={"name": "index.html"}, body=HTML))
+    assert got["ok"] and got["bundle"]["entry"] == "index.html"
+    assert _call(d, path="/files/bundles/web8/index.html").status == 200
+
+
 def test_non_image_gibberish_still_rejected(tmp_path):
     d = _dash(tmp_path)
     resp = _call(d, method="POST", path="/api/v1/images/bad",

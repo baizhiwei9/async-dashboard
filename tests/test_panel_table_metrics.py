@@ -141,6 +141,18 @@ def test_table_data_is_capped_with_visible_note():
     assert "还有 5 行未显示" in html
 
 
+def test_table_cols_capped_with_visible_note():
+    from async_dashboard.model import DATA_MAX_TABLE_COLS
+    cols = ["c%d" % i for i in range(DATA_MAX_TABLE_COLS + 2)]
+    row = list(range(DATA_MAX_TABLE_COLS + 2))
+    p = Panel(id="p", label_id="t", kind="table",
+              data={"columns": cols, "rows": [row]}).clean()
+    assert len(p.data["columns"]) == DATA_MAX_TABLE_COLS
+    assert p.data["truncated_cols"] == 2
+    html = render_panel(p.to_row())
+    assert "还有 2 列未显示" in html
+
+
 def test_metrics_items_capped_with_visible_note():
     from async_dashboard.model import DATA_MAX_METRIC_ITEMS
     items = [{"label": "x%d" % i, "value": i} for i in range(DATA_MAX_METRIC_ITEMS + 3)]
