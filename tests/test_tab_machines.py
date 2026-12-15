@@ -251,6 +251,28 @@ def test_sync_bundles_once_dedups_by_sha(tmp_path):
     assert len(fake.calls) == 1
 
 
+def test_sync_bundles_once_marks_foreign_origin_doc_synced(tmp_path):
+    """外机 origin 的遗留包也要写回 synced_sha，否则会每轮重复推送。"""
+    d = _dash(tmp_path, role="distributed", server_id="coze", machine="coze")
+    d.put_bundle("p_realestate", _zip({"index.html": "<h1>legacy</h1>"}),
+                 panel="house_page__report__20261207", machine="NAS")
+    key = "NAS/p_realestate/house_page__report__20261207"
+    doc = d.storage.get(d.NS_BUNDLE, key)
+    assert doc and doc.get("server_id") == "coze"
+    assert not doc.get("synced_sha")
+
+    fake = _FakeClient()
+    d.client = fake
+    first = d.sync_bundles_once()
+    assert first["pushed"] == 1 and first["failed"] == 0
+    doc = d.storage.get(d.NS_BUNDLE, key)
+    assert doc["synced_sha"] == doc["sha256"]
+
+    second = d.sync_bundles_once()
+    assert second["pushed"] == 0 and second["skipped_count"] == 1
+    assert len(fake.calls) == 1
+
+
 def test_intraday_tab_type():
     """盘中雷达用裸 TAB_ID="intraday"；顶层要有「盘中」，面板按 section 归位。"""
     from async_dashboard.render import TYPE_ORDER, TYPE_TITLES, _tab_type, _panel_type
