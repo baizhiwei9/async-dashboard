@@ -1113,7 +1113,7 @@ class AsyncDashboard:
                 data_time=str((panel_doc.get("meta") or {}).get("data_time") or ""))
             ok = bool(got.get("ok"))
             if ok:
-                self.bundles.mark_bundle_synced(tab, key2, sha)
+                self.bundles.mark_bundle_synced(tab, key2, sha, origin=origin)
                 pushed += 1
             else:
                 failed += 1
