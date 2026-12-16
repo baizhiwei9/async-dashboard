@@ -441,3 +441,16 @@ def test_plain_html_fragment_still_inline():
     ]))
     assert '<div class="kpi">48.2</div>' in html
     assert "srcdoc" not in html
+
+
+def test_industry_is_own_top_level_type():
+    """行业要独立成一类：p_industry 的窗口落「行业」区块，不并进股票/其他。"""
+    from async_dashboard.render import _panel_type, _tab_type
+    tab = {"id": "p_industry", "title": "行业", "machine": "NAS",
+           "meta": {"section": "industry", "tasks": ["industry_matrix"]}}
+    assert _tab_type(tab) == "industry"
+    assert _panel_type({"title": "行业多空分析表",
+                        "meta": {"task": "industry_matrix"}}, tab) == "industry"
+    assert _panel_type({"title": "行业多空分析表", "meta": {}}, tab) == "industry"
+    assert _panel_type({"title": "随便什么", "meta": {}},
+                       {"id": "p_industry"}) == "industry"
