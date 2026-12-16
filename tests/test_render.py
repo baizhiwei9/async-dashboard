@@ -229,7 +229,11 @@ def test_undated_hidden_when_dated_exists():
 
 
 def test_login_panel_not_rendered_with_dated_report():
-    """扫码登录只是操作入口，不是数据；任务停用后不该再占版面。"""
+    """扫码登录只是操作入口，不是数据；任务停用后不该再占版面。
+
+    2026-12-17 起雪球自选股监控（xq_watch）整块不展示（用户：内容有误、别展示），
+    按日窗口也不再渲染。
+    """
     from async_dashboard.render import _cst_today
     d = _day(_cst_today(), 0)
     iso = "%s-%s-%s" % (d[:4], d[4:6], d[6:])
@@ -241,7 +245,7 @@ def test_login_panel_not_rendered_with_dated_report():
     ]}]
     html = render_dashboard(_state(tabs))
     assert 'id="panel-xq_watch__login"' not in html
-    assert 'id="panel-xq_watch__report__%s"' % d in html
+    assert 'id="panel-xq_watch__report__%s"' % d not in html
 
 
 def test_old_dated_panels_dropped():
@@ -441,3 +445,31 @@ def test_plain_html_fragment_still_inline():
     ]))
     assert '<div class="kpi">48.2</div>' in html
     assert "srcdoc" not in html
+
+
+def test_industry_is_own_top_level_type():
+    """行业要独立成一类：p_industry 的窗口落「行业」区块，不并进股票/其他。"""
+    from async_dashboard.render import _panel_type, _tab_type
+    tab = {"id": "p_industry", "title": "行业", "machine": "NAS",
+           "meta": {"section": "industry", "tasks": ["industry_matrix"]}}
+    assert _tab_type(tab) == "industry"
+    assert _panel_type({"title": "行业多空分析表",
+                        "meta": {"task": "industry_matrix"}}, tab) == "industry"
+    assert _panel_type({"title": "行业多空分析表", "meta": {}}, tab) == "industry"
+    assert _panel_type({"title": "随便什么", "meta": {}},
+                       {"id": "p_industry"}) == "industry"
+
+
+def test_hidden_task_key_not_rendered():
+    """用户点名「错了、别展示」的任务（如雪球自选股监控）渲染层直接隐掉。"""
+    from async_dashboard.render import _cst_today
+    d = _cst_today().strftime("%Y%m%d")
+    tabs = [{"id": "p_stock", "title": "股票", "machine": "coze",
+             "server_id": "coze", "panels": [
+                 _htmlzip("xq_watch__report", "雪球实盘 · 自选股监控", "2026-12-04 02:09"),
+                 _htmlzip("northbound_page__report__%s" % d, "北向方向估算",
+                          "2026-12-16 16:00"),
+             ]}]
+    html = render_dashboard(_state(tabs))
+    assert "xq_watch__report" not in html
+    assert "北向方向估算" in html

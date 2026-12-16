@@ -1098,6 +1098,31 @@ def _split_by_machine(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+# 用户明确要求「这个错了、别展示了」的任务：窗口一律不渲染。
+# 2026-12-17：雪球实盘 · 自选股监控（xq_watch）—— 内容是登录占位页、任务已停用；
+# 采集端删了包但老节点每次同步还会把它推回来，所以在渲染层直接隐掉。
+HIDDEN_TASK_KEYS = {"xq_watch"}
+
+
+def _drop_hidden_tasks(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按任务键隐藏窗口（不删数据，改回 HIDDEN_TASK_KEYS 即可恢复）。"""
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = []
+        for p in tab.get("panels") or []:
+            task = str((p.get("meta") or {}).get("task") or "")
+            if not task:
+                pid = str(p.get("id") or "")
+                task = pid.split("__", 1)[0] if "__" in pid else ""
+            if task in HIDDEN_TASK_KEYS:
+                continue
+            panels.append(p)
+        row = dict(tab)
+        row["panels"] = panels
+        out.append(row)
+    return out
+
+
 def _drop_stale_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """任务没产出后，它以前推上来的窗口不再显示。
 
@@ -1240,9 +1265,9 @@ def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if not str(t.get("id") or "").split("@", 1)[0].startswith("zz_")]
 
 
-_CANONICAL_SECTION_TABS = {"p_realestate", "p_stock", "p_bond", "p_macro",
-                           "p_liquidity", "p_factor", "p_futures", "p_image",
-                           "p_macro_bond", "p_misc"}
+_CANONICAL_SECTION_TABS = {"p_realestate", "p_industry", "p_stock", "p_bond",
+                           "p_macro", "p_liquidity", "p_factor", "p_futures",
+                           "p_image", "p_macro_bond", "p_misc"}
 
 
 def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1278,11 +1303,16 @@ TYPE_ORDER = (
     # 2026-12-07：盘中雷达推 TAB_ID="intraday"，线上已上线；仓库补齐，
     # 否则 precious-server 的 vendored 副本同步后会把线上「盘中」冲掉。
     "intraday",
-    "realestate", "stock", "allocation", "bond", "credit", "macro", "fiscal",
+    # 2026-12-17：行业单独成顶层 tab（行业多空分析表等）。采集端 precious_dashboard
+    # 已注册 p_industry（section=industry, order=15）；渲染端不认这个类型时窗口会被
+    # 丢进「其他」，页面顶部看不见「行业」。
+    "realestate", "industry", "stock", "allocation", "bond", "credit", "macro",
+    "fiscal",
               "liquidity",
               "factor", "futures", "image", "overview", "misc")
 TYPE_TITLES = {"intraday": "盘中",
-               "realestate": "地产", "stock": "股票", "bond": "债券",
+               "realestate": "地产", "industry": "行业",
+               "stock": "股票", "bond": "债券",
                # 2026-12-07 用户要求：信用（境内 CDS / 中债利差 / 美国信用压力）
                # 单独成顶层 tab，不再并进债券。
                "credit": "信用",
@@ -1301,6 +1331,8 @@ _SECTION_ALIASES = {
     "intraday_radar": "intraday",
     "realestate": "realestate", "house": "realestate", "housing": "realestate",
     "property": "realestate", "地产": "realestate",
+    # 2026-12-17：行业层（industry_matrix 等）单独成 tab，不再并入股票
+    "industry": "industry", "sector": "industry", "行业": "industry",
     "stock": "stock", "equity": "stock", "股票": "stock",
     "bond": "bond", "rate": "bond", "债券": "bond",
     # 2026-12-07：信用从 bond 别名里拆出，单独成 tab（中国/美国两个子页同归这里）
@@ -1331,6 +1363,8 @@ _TASK_TYPES = {
     # 选股域（pick）与客户端 _section_key 同口径：都归资产配置
     "twosigma_rotation": "allocation", "sector_rotation": "allocation",
     "tda_spd": "allocation", "xi_d_rrg": "allocation",
+    # 2026-12-17：行业层任务归「行业」tab
+    "industry_matrix": "industry",
     "bond_three_factor": "bond",
     "term_premium": "bond",
     # 信用线整体归「信用」tab（2026-12-07 用户要求拆分）
@@ -1563,8 +1597,9 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     tabs = _drop_test_tabs(_drop_retired_tabs(_drop_placeholder_panels(
         _drop_non_data_panels(_drop_superseded_errors(
             _drop_undated_when_dated(_dedupe_panels(
-                _drop_old_dated_panels(_split_by_machine(_drop_stale_panels(
-                    _drop_legacy_pending(state.get("tabs") or [])))))))))))
+                _drop_old_dated_panels(_split_by_machine(_drop_hidden_tasks(
+                    _drop_stale_panels(
+                        _drop_legacy_pending(state.get("tabs") or []))))))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")
