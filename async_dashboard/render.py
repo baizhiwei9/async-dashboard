@@ -1098,6 +1098,31 @@ def _split_by_machine(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+# 用户明确要求「这个错了、别展示了」的任务：窗口一律不渲染。
+# 2026-12-17：雪球实盘 · 自选股监控（xq_watch）—— 内容是登录占位页、任务已停用；
+# 采集端删了包但老节点每次同步还会把它推回来，所以在渲染层直接隐掉。
+HIDDEN_TASK_KEYS = {"xq_watch"}
+
+
+def _drop_hidden_tasks(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按任务键隐藏窗口（不删数据，改回 HIDDEN_TASK_KEYS 即可恢复）。"""
+    out: List[Dict[str, Any]] = []
+    for tab in tabs:
+        panels = []
+        for p in tab.get("panels") or []:
+            task = str((p.get("meta") or {}).get("task") or "")
+            if not task:
+                pid = str(p.get("id") or "")
+                task = pid.split("__", 1)[0] if "__" in pid else ""
+            if task in HIDDEN_TASK_KEYS:
+                continue
+            panels.append(p)
+        row = dict(tab)
+        row["panels"] = panels
+        out.append(row)
+    return out
+
+
 def _drop_stale_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """任务没产出后，它以前推上来的窗口不再显示。
 
@@ -1572,8 +1597,9 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     tabs = _drop_test_tabs(_drop_retired_tabs(_drop_placeholder_panels(
         _drop_non_data_panels(_drop_superseded_errors(
             _drop_undated_when_dated(_dedupe_panels(
-                _drop_old_dated_panels(_split_by_machine(_drop_stale_panels(
-                    _drop_legacy_pending(state.get("tabs") or [])))))))))))
+                _drop_old_dated_panels(_split_by_machine(_drop_hidden_tasks(
+                    _drop_stale_panels(
+                        _drop_legacy_pending(state.get("tabs") or []))))))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")
