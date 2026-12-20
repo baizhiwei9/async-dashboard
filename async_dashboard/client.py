@@ -293,7 +293,8 @@ class DashboardClient:
     def push_bundle_sync(self, tab: str, data: bytes, *, entry: str = "index.html",
                          title: str = "", panel: str = "",
                          retention_days: int = 0, source: str = "",
-                         data_date: str = "", data_time: str = "") -> Dict[str, Any]:
+                         data_date: str = "", data_time: str = "",
+                         store_blob: bool = False) -> Dict[str, Any]:
         """推一个网页包；``panel`` 是嵌在标签页里的窗口 key（K2）。
 
         ``source`` / ``data_date``：数据源与数据日期，服务端会把它们写进页面
@@ -312,7 +313,8 @@ class DashboardClient:
                                         "source": source or "",
                                         "data_date": data_date or "",
                                         "data_time": data_time or "",
-                                        "retention_days": int(retention_days or 0)})
+                                        "retention_days": int(retention_days or 0),
+                                        "store_blob": "1" if store_blob else "0"})
         path = "/api/v1/bundles/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                           query)
         got = self._request_raw(path, bytes(data or b""), kind="bundle")

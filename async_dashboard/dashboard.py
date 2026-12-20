@@ -116,7 +116,8 @@ class AsyncDashboard:
                  sync_targets=None, max_sync_attempts: int = 5,
                  machine: str = "", client_id: str = "", client_secret: str = "",
                  password: str = "", sync_policy=None, bundle_root: str = "",
-                 image_retention_days=None, write_retry_after=None,
+                 image_retention_days=None, panel_retention_days=None,
+                 write_retry_after=None,
                  feishu_webhook=None, duplicate_notify=True,
                  duplicate_throttle=DEFAULT_THROTTLE,
                  duplicate_daily_cap=None, notify_sink=None,
@@ -196,6 +197,14 @@ class AsyncDashboard:
         if image_retention_days is None:
             image_retention_days = os.environ.get("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS")
         self.image_retention_days = normalize_retention_days(image_retention_days)
+        # 文字/网页面板（按日归档的 markdown/html 窗口）保留期：默认 30 天，0=关掉
+        if panel_retention_days is None:
+            panel_retention_days = os.environ.get("ASYNC_DASHBOARD_PANEL_RETENTION_DAYS")
+        try:
+            days = int(float(str(panel_retention_days).strip())) if panel_retention_days not in (None, "") else 30
+        except (TypeError, ValueError):
+            days = 30
+        self.panel_retention_days = 0 if days <= 0 else min(days, 365)
         self.bundles = BundleStore(self.storage, bundle_root,
                                    image_retention_days=self.image_retention_days,
                                    local_machine=self.machine)
@@ -526,7 +535,8 @@ class AsyncDashboard:
                    title: str = "", height: str = "720px",
                    panel: str = "", machine: str = "",
                    retention_days: int = 0, source: str = "",
-                   data_date: str = "", data_time: str = "") -> Dict[str, Any]:
+                   data_date: str = "", data_time: str = "",
+                   store_blob: bool = True) -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -548,7 +558,7 @@ class AsyncDashboard:
                                key2=key2, server_id=self.server_id,
                                retention_days=retention_days,
                                source=source, data_date=data_date,
-                               origin=owner)
+                               origin=owner, store_blob=store_blob)
         # 网页包行必须带 seq，否则进不了 /changes，pull 端永远看不到它（issue #53）
         self._touch_seq(self.NS_BUNDLE,
                         ("%s/%s" % (info["tab"], key2)) if key2 else info["tab"],
@@ -688,8 +698,7 @@ class AsyncDashboard:
     def put_images(self, tab_id: str, files, *, title: str = "",
                    register: bool = True, order: int = 5,
                    height: str = "", panel: str = "",
-                   machine: str = "", data_date: str = "",
-                   blob: bool = False) -> Dict[str, Any]:
+                   machine: str = "", data_date: str = "") -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
@@ -703,9 +712,6 @@ class AsyncDashboard:
 
         ``data_date`` 记这张图的数据/产生日期（不是收图时间）；历史补推时
         收图是今天、数据可能是一个月前，查看页和窗口都按它显示「哪天的图」。
-
-        ``blob=True``（``web push`` 用）：允许收 ``.html/.htm`` 附件，按附件登记、
-        **不注册图片窗口**、不打水印；回读按 ``text/html`` 原样给（issue #34）。
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         if panel and len(items) > 1:
@@ -715,12 +721,8 @@ class AsyncDashboard:
         info = self.bundles.put_images(tab_id, items, title=title,
                                        machine=owner,
                                        server_id=self.server_id,
-                                       origin=owner,
-                                       watermark=not blob,
-                                       data_date=data_date, blob=blob)
-        # 网页附件只登记附件行、不当图片窗口：渲染层按 <img> 显示会裂图，
-        # 怎么用这个附件由调用方决定（issue #34）。但同一请求里的普通图片
-        # 仍然要注册窗口，不能因为请求带了 blob 就整批跳过（#87 P3-1）。
+                                       origin=owner, watermark=True,
+                                       data_date=data_date)
         # 图片行同样要带 seq：没有 seq 的图片不会出现在 /changes 里（issue #53）
         for item in info.get("images") or []:
             self._touch_seq(self.NS_IMAGE,
@@ -731,8 +733,6 @@ class AsyncDashboard:
         panels = []
         if register:
             for n, item in enumerate(info["images"]):
-                if item.get("web") or str(item.get("mime") or "").startswith("text/html"):
-                    continue
                 digest = hashlib.sha1(item["name"].encode("utf-8")).hexdigest()[:8]
                 stem = slug(os.path.splitext(item["name"])[0].replace("/", "_"))[:20]
                 pid = str(panel or "").strip() or ("img__%s__%s_%s"
@@ -865,6 +865,10 @@ class AsyncDashboard:
         """服务端此刻在写文件吗？返回的状态直接给客户端/运维看。"""
         got = self.write_gate.status()
         got["retry_after"] = self.write_retry_after
+        try:
+            got["writer"] = self.bundles._writer.status()
+        except Exception:                                        # noqa: BLE001
+            pass
         return got
 
     def enqueue_retry(self, kind: str, **fields) -> Dict[str, Any]:
@@ -923,10 +927,7 @@ class AsyncDashboard:
                     continue
                 got = self.client.push_image_sync(
                     tab, str(doc.get("name") or ""), data,
-                    title=str(doc.get("title") or ""),
-                    # 附件行必须带上 blob，否则主站按内容把 .html 重解释成网页包
-                    blob=bool(doc.get("web")
-                              or str(doc.get("mime") or "").startswith("text/html")))
+                    title=str(doc.get("title") or ""))
             else:
                 self.retries.give_up(rid, "未知类型：%s" % kind)
                 out["dead"] += 1
@@ -974,6 +975,13 @@ class AsyncDashboard:
         渲染会给模板样例占位。
         """
         got = self.bundles.purge_bundles(now=now)
+        # 再按文件时间扫一遍解包目录：库里那行没写上/丢了，磁盘也不会一直涨
+        try:
+            days = int(getattr(self.bundles, "image_retention_days",
+                               DEFAULT_IMAGE_RETENTION_DAYS) or 0)
+            got["dirs"] = self.bundles.purge_bundle_dirs(days=days, now=now)
+        except Exception:                                        # noqa: BLE001
+            pass
         scopes = {(str(x.get("tab") or ""), str(x.get("key2") or "")):
                   str(x.get("origin") or "") for x in got.get("removed_scopes") or []}
         for item in got.get("removed_items") or []:
@@ -989,6 +997,93 @@ class AsyncDashboard:
                             reason="retention")
         got["labels_kept"] = True
         return got
+
+    # ── 文字面板保留期：按日归档的 markdown/html 窗口到期自动删 ──
+    def purge_panels(self, days=None, now=None) -> Dict[str, Any]:
+        """删掉超过保留期的「按日归档」文字面板（kind=markdown/html）。
+
+        图片窗口由 :meth:`purge_images` 跟着图片一起删，这里不碰；没写日期
+        （``meta.data_date`` / ``meta.date``）的常驻窗口（如 smc_watch 最新播报）
+        也不碰。删除写 tombstone，主站收到后一起撤。返回 ``removed`` 计数。
+        """
+        days = self.panel_retention_days if days is None else int(days or 0)
+        if days <= 0:
+            return {"skipped": "disabled", "removed": 0}
+        cutoff = (now or time.time()) - days * 86400
+        removed: List[Dict[str, Any]] = []
+        for doc in list(self.storage.list(self.NS_PANEL)):
+            kind = str(doc.get("kind") or "html").lower()
+            if kind in ("image", "iframe"):
+                continue
+            meta = doc.get("meta") or {}
+            if meta.get("keep") or meta.get("pinned"):
+                continue
+            raw = meta.get("data_date") or meta.get("date") or ""
+            ts = _ts_of(raw) or _ts_of(doc.get("updated_at") or "")
+            if not ts or ts >= cutoff:
+                continue
+            tab = str(doc.get("label_id") or doc.get("tab") or "")
+            pid = str(doc.get("id") or "")
+            if not (tab and pid):
+                continue
+            try:
+                self._delete_with_tombstone(self.NS_PANEL, doc, "panel",
+                                            "%s/%s" % (tab, pid),
+                                            tab=tab, panel=pid,
+                                            reason="retention")
+                removed.append({"tab": tab, "panel": pid, "kind": kind})
+            except Exception:                                  # noqa: BLE001
+                continue
+        out: Dict[str, Any] = {"removed": len(removed),
+                               "days": days, "items": removed[:50]}
+        # 删完让 SQLite 把空间还给磁盘（只删行不回收，db 文件只会一直涨）
+        vac = getattr(self.storage, "vacuum", None)
+        if removed and callable(vac):
+            try:
+                out["vacuum"] = vac()
+            except Exception as e:                             # noqa: BLE001
+                out["vacuum"] = {"ok": False, "error": str(e)[:120]}
+        return out
+
+    # ── 墓碑保留期：删行记录本身也得清，不然 tombstones 表只增不减 ──
+    def purge_tombstones(self, days: float = 14.0) -> Dict[str, Any]:
+        """删掉超过保留期的墓碑（默认 14 天，`deleted_at` 判定）。
+
+        墓碑用来把「删除」同步给别台，删除事件隔十几天早该传到（同步 60s 一轮），
+        留着只是让表无限长。``days<=0`` 关闭。
+        """
+        if not days or float(days) <= 0:
+            return {"skipped": "disabled", "removed": 0}
+        cutoff = time.time() - float(days) * 86400
+        removed = 0
+        for doc in list(self.storage.list(self.NS_TOMB)):
+            ts = _ts_of(doc.get("deleted_at") or "")
+            if not ts or ts >= cutoff:
+                continue
+            key = "%s/%s/%s" % (doc.get("origin") or "", doc.get("kind") or "",
+                                doc.get("key") or "")
+            try:
+                if self.storage.delete(self.NS_TOMB, key):
+                    removed += 1
+            except Exception:                                  # noqa: BLE001
+                continue
+        return {"removed": removed, "days": float(days)}
+
+    def panel_purge_worker(self, interval: float = PURGE_INTERVAL,
+                           once: bool = False) -> Dict[str, Any]:
+        """常驻清理线程：定期删到期文字面板（``panel_retention_days`` 控制）。"""
+        if self.panel_retention_days <= 0:
+            return {"skipped": "disabled"}
+        last: Dict[str, Any] = {}
+        while True:
+            try:
+                last = self.purge_panels()
+                last["tombstones"] = self.purge_tombstones()
+            except Exception as e:                             # noqa: BLE001
+                last = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
+            if once:
+                return last
+            time.sleep(max(600.0, float(interval)))
 
     def bundle_purge_worker(self, interval: float = PURGE_INTERVAL,
                             once: bool = False) -> Dict[str, Any]:
@@ -1050,12 +1145,9 @@ class AsyncDashboard:
                 results.append({"tab": tab, "name": name, "ok": False,
                                 "error": "local file missing"})
                 continue
-            got = self.client.push_image_sync(
-                tab, name, data, title=doc.get("title") or "",
-                date=str(doc.get("data_date") or ""),
-                # .html 附件同步时同样要带 blob：主站不然会当成网页包（#87 P1-1）
-                blob=bool(doc.get("web")
-                          or str(doc.get("mime") or "").startswith("text/html")))
+            got = self.client.push_image_sync(tab, name, data,
+                                              title=doc.get("title") or "",
+                                              date=str(doc.get("data_date") or ""))
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_image_synced(tab, name, sha, origin=origin)
@@ -1106,14 +1198,20 @@ class AsyncDashboard:
                 continue
             title = str(self._label_for(tab).get("title") or "")
             panel_doc = self._panel_for(tab, key2 or ("bundle__%s" % tab)) or {}
-            got = self.client.push_bundle_sync(
-                tab, data, entry=str(doc.get("entry") or "index.html"),
+            push_kw = dict(
+                entry=str(doc.get("entry") or "index.html"),
                 title=title, panel=key2,
                 retention_days=int(doc.get("retention_days") or 0),
+                store_blob=bool(doc.get("store_blob", True)),
                 data_time=str((panel_doc.get("meta") or {}).get("data_time") or ""))
+            try:
+                got = self.client.push_bundle_sync(tab, data, **push_kw)
+            except TypeError:                    # 老客户端不认 store_blob
+                push_kw.pop("store_blob", None)
+                got = self.client.push_bundle_sync(tab, data, **push_kw)
             ok = bool(got.get("ok"))
             if ok:
-                self.bundles.mark_bundle_synced(tab, key2, sha, origin=origin)
+                self.bundles.mark_bundle_synced(tab, key2, sha)
                 pushed += 1
             else:
                 failed += 1
@@ -2343,7 +2441,9 @@ class AsyncDashboard:
     def purge_now(self, days: int = 30) -> Dict[str, Any]:
         """子类钩子：``POST /api/v1/purge``。默认清图片 + 到期网页包。"""
         return {"images": self.purge_images(days=days),
-                "bundles": self.purge_bundles(now=None)}
+                "bundles": self.purge_bundles(now=None),
+                "panels": self.purge_panels(days=days),
+                "tombstones": self.purge_tombstones()}
 
     def mount_routes(self, app) -> None:
         """子类钩子：注册项目独有 / 历史兼容路由（在兜底转发之前）。"""
@@ -2354,9 +2454,13 @@ class AsyncDashboard:
         if self.role == "main" and self.image_retention_days > 0:
             threading.Thread(target=self.image_purge_worker, daemon=True,
                              name="image-purge").start()
-        if self.role == "main":
-            threading.Thread(target=self.bundle_purge_worker, daemon=True,
-                             name="bundle-purge").start()
+        # 网页包/文字面板的清理所有角色都跑（同步服务走的是这条 serve()）：
+        # 分布式节点本机 dashboard/bundles 里的一次性包不清就会一直堆着。
+        threading.Thread(target=self.bundle_purge_worker, daemon=True,
+                         name="bundle-purge").start()
+        if self.panel_retention_days > 0:
+            threading.Thread(target=self.panel_purge_worker, daemon=True,
+                             name="panel-purge").start()
         if sync_every and float(sync_every) > 0:
             threading.Thread(target=self.sync_worker,
                              args=(float(sync_every), False, ""),
@@ -2381,13 +2485,23 @@ class AsyncDashboard:
                 pass
             await asyncio.sleep(max(60.0, float(interval)))
 
+    async def _panel_purge_loop(self, interval: float = PURGE_INTERVAL) -> None:
+        """异步版文字面板清理：到期归档窗口定时删，异常吞掉不影响服务。"""
+        while True:
+            try:
+                await asyncio.to_thread(self.purge_panels)
+            except Exception:                                  # noqa: BLE001
+                pass
+            await asyncio.sleep(max(600.0, float(interval)))
+
     async def serve_async(self) -> None:
         from .http import AsyncHTTPServer
         self.bootstrap()
         if self.role == "main" and self.image_retention_days > 0:
             asyncio.create_task(self._image_purge_loop())
-        if self.role == "main":
-            asyncio.create_task(self._bundle_purge_loop())
+        asyncio.create_task(self._bundle_purge_loop())
+        if self.panel_retention_days > 0:
+            asyncio.create_task(self._panel_purge_loop())
         srv = AsyncHTTPServer(self.host, self.port, self.api().handle)
         await srv.serve_forever()
 

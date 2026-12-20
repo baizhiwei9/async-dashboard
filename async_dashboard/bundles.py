@@ -24,6 +24,7 @@ import io
 import json
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import tempfile
@@ -49,13 +50,10 @@ ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
-# ``?blob=1``（``web push`` 内联后的自包含页）允许按附件收的网页扩展名：
-# 只登记成附件行、不建 image 面板，回读按 ``text/html`` 原样给（issue #34）。
-WEB_EXT = {".html", ".htm"}
-DEFAULT_IMAGE_RETENTION_DAYS = 7    # 服务端收到别家图片的默认保留期
+DEFAULT_IMAGE_RETENTION_DAYS = 28   # 服务端收到别家图片的默认保留期（4 周）
 # 上限 31 天：看板要能回看“近 30 天”的按日图片（客户端每天一张），
 # 默认仍是 7 天，只有显式配置（如 precious 主站）才放宽到 31。
-MAX_IMAGE_RETENTION_DAYS = 31
+MAX_IMAGE_RETENTION_DAYS = 28   # 4 周；图片最多留一个月，再大也压到这里
 PURGE_INTERVAL = 3600                # 自动清理扫描间隔（秒）
 EXTRACT_META = ".extract-meta.json"  # 解包落盘标记：记 sha，判断磁盘是否还是这一版
 DEFAULT_BLOB_RETENTION_DAYS = 1      # 一次性 Blob（每天重传）建议保留 1 天
@@ -129,11 +127,34 @@ def _parse_ts(value) -> Optional["datetime"]:
         return None
 
 
-def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS) -> int:
-    """图片保留天数归一：非法值回落默认，负数按默认，**上限 31 天**。
+def _find_image(out_dir: str, rel: str) -> str:
+    """图片在磁盘上的真实路径：先按月份子目录找（新布局），再退回老平铺。"""
+    if not out_dir or not os.path.isdir(out_dir):
+        return ""
+    for ent in sorted(os.listdir(out_dir), reverse=True):
+        if len(ent) == 7 and ent[4] == "-":
+            cand = os.path.join(out_dir, ent, rel)
+            if os.path.isfile(cand):
+                return cand
+    flat = os.path.join(out_dir, rel)
+    return flat if os.path.isfile(flat) else ""
 
-    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。默认仍是一周；
-    需要按日回看一个月的主站（如 precious）显式传 31，超过的压到 31。
+
+def _month_bucket(day: str = "", fallback: Optional["datetime"] = None) -> str:
+    """图片落盘用的月份目录名（``YYYY-MM``）：优先用数据日期，其次收图时间。"""
+    raw = str(day or "").strip()
+    m = re.match(r"^(\d{4})[-/]?(\d{2})", raw)
+    if m:
+        return "%s-%s" % (m.group(1), m.group(2))
+    ref = fallback or datetime.now()
+    return ref.strftime("%Y-%m")
+
+
+def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS) -> int:
+    """图片保留天数归一：非法值回落默认，负数按默认，**上限 28 天（4 周）**。
+
+    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。默认 4 周；
+    按日回看一个月的主站（如 precious）最多也就是 28 天，超过的压到 28。
     """
     if value in (None, ""):
         return default
@@ -374,6 +395,70 @@ def default_root(storage) -> str:
     return os.path.join(tempfile.gettempdir(), "async-dashboard-bundles")
 
 
+class WriteQueue:
+    """单写线程的落盘队列：并发收包只排队，不同时打磁盘。
+
+    多个任务同时推送时，每个请求不再各自开线程抢 IO —— 全部排一队，由这一个
+    空闲写线程顺序落盘（解包 / 写图片），队列空了它就等着。``submit`` 是同步
+    语义：调用方拿结果（或异常），只是写入阶段被串行化了。
+    """
+
+    def __init__(self, name: str = "bundle-writer"):
+        self._q: "queue.Queue" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._guard = threading.Lock()
+        self._pending = 0
+        self._done = 0
+        self._name = name
+
+    def _ensure(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._guard:
+            if self._thread is None or not self._thread.is_alive():
+                t = threading.Thread(target=self._run, name=self._name,
+                                     daemon=True)
+                t.start()
+                self._thread = t
+
+    def _run(self) -> None:
+        while True:
+            job = self._q.get()
+            if job is None:
+                self._q.task_done()
+                return
+            fn, args, kw, box, ev = job
+            try:
+                box["result"] = fn(*args, **kw)
+            except BaseException as e:                          # noqa: BLE001
+                box["error"] = e
+            finally:
+                with self._guard:
+                    self._pending -= 1
+                    self._done += 1
+                ev.set()
+                self._q.task_done()
+
+    def submit(self, fn, *args, **kwargs):
+        """排进写队列并等结果；异常原样抛给调用方。"""
+        self._ensure()
+        ev = threading.Event()
+        box: Dict[str, Any] = {}
+        with self._guard:
+            self._pending += 1
+        self._q.put((fn, args, kwargs, box, ev))
+        ev.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def status(self) -> Dict[str, Any]:
+        with self._guard:
+            alive = bool(self._thread and self._thread.is_alive())
+            return {"pending": self._pending, "done": self._done,
+                    "writer_alive": alive}
+
+
 class BundleStore:
     def __init__(self, storage, root: str = "", *, max_zip: int = MAX_ZIP,
                  max_unzip: int = MAX_UNZIP, max_files: int = MAX_FILES,
@@ -390,6 +475,8 @@ class BundleStore:
         self.max_image = int(max_image)
         self._locks: Dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        # 落盘写统一排这一个写线程（多个 task 同时推也顺序写，不抢 IO）
+        self._writer = WriteQueue("bundle-writer")
         try:
             os.makedirs(self.root, exist_ok=True)
         except OSError:
@@ -481,7 +568,8 @@ class BundleStore:
     def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
             machine: str = "", key2: str = "", server_id: str = "",
             retention_days: int = 0, source: str = "",
-            data_date: str = "", origin: str = "") -> Dict[str, Any]:
+            data_date: str = "", origin: str = "",
+            store_blob: bool = True) -> Dict[str, Any]:
         """收 HTML 内容：**zip 字节 / gzip / base64（转义）/ 单个 HTML** 自动识别。
 
         value 不该把裸 HTML 直接塞进 JSON，所以这里几种形态都收：
@@ -515,17 +603,22 @@ class BundleStore:
             # 单 HTML：注入「数据源 ｜ 数据日期」，inject 后的字节才是落盘/入库的那份
             data = inject_data_meta(data, source, data_date)
         owner = self._origin(origin or machine or "")
-        with self._lock_for(tab, key2, owner):
-            if kind != "zip":
-                entry, files = self._write_html_entry(tab, key2, data, entry,
+
+        def _write():
+            with self._lock_for(tab, key2, owner):
+                if kind != "zip":
+                    ent, fls = self._write_html_entry(tab, key2, data, entry,
                                                       replace=True, origin=owner)
-            else:
-                entry, files = self._extract_zip(tab, key2, data, entry,
+                else:
+                    ent, fls = self._extract_zip(tab, key2, data, entry,
                                                  replace=True, origin=owner)
-        return self._save(tab, data, entry, files, machine, kind, key2=key2,
-                          server_id=server_id,
-                          retention_days=normalize_bundle_retention(retention_days),
-                          source=source, data_date=data_date, origin=owner)
+            return self._save(tab, data, ent, fls, machine, kind, key2=key2,
+                              server_id=server_id,
+                              retention_days=normalize_bundle_retention(retention_days),
+                              source=source, data_date=data_date, origin=owner,
+                              store_blob=store_blob)
+
+        return self._writer.submit(_write)
 
     def _extract_zip(self, tab: str, key2: str, data: bytes, entry: str,
                      *, replace: bool = True, origin: str = "") -> Tuple[str, int]:
@@ -637,14 +730,14 @@ class BundleStore:
     def _save(self, tab: str, data: bytes, entry: str, files: int,
               machine: str, kind: str, key2: str = "",
               server_id: str = "", retention_days: int = 0,
-              source: str = "", data_date: str = "", origin: str = "") -> Dict[str, Any]:
+              source: str = "", data_date: str = "", origin: str = "",
+              store_blob: bool = True) -> Dict[str, Any]:
         key2 = str(key2 or "").strip()
         owner = self._origin(origin or machine or "")
         uploaded_at = _now()
         doc = {"tab": tab, "key2": key2, "entry": entry, "size": len(data),
                "files": files,
                "kind": kind, "sha256": hashlib.sha256(data).hexdigest(),
-               "zip_b64": base64.b64encode(data).decode("ascii"),
                "machine": str(machine or ""),
                "origin": owner or self.local_machine,
                "key": "%s/%s" % (tab, key2) if key2 else tab,
@@ -652,6 +745,12 @@ class BundleStore:
                "synced_sha": "", "uploaded_at": uploaded_at,
                "source": str(source or "").strip(),
                "data_date": str(data_date or "").strip()}
+        doc["store_blob"] = bool(store_blob)
+        if store_blob:
+            # 默认：本体也写库（容器重启后能按库恢复）。``store_blob=False`` 时
+            # 只在磁盘留解包目录，库行只有元数据——报告这类「网页文件」走这条，
+            # 不在库里存正文（2026-12-20 大佬定）。
+            doc["zip_b64"] = base64.b64encode(data).decode("ascii")
         if retention_days > 0:
             doc["retention_days"] = int(retention_days)
             doc["expires_at"] = (datetime.now().astimezone()
@@ -746,7 +845,7 @@ class BundleStore:
     def put_images(self, tab: str, items, *, title: str = "",
                    machine: str = "", server_id: str = "",
                    origin: str = "", watermark: bool = False,
-                   data_date: str = "", blob: bool = False) -> Dict[str, Any]:
+                   data_date: str = "") -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<name>``。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
@@ -773,12 +872,22 @@ class BundleStore:
         owner = self._origin(origin or machine)
         out = os.path.join(self.root, owner, tab) if owner else os.path.join(self.root, tab)
         os.makedirs(out, exist_ok=True)
+        return self._writer.submit(
+            self._put_images_write, tab, items, out, owner,
+            watermark=bool(watermark), data_date=str(data_date or ""),
+            title=str(title or ""), machine=str(machine or ""),
+            server_id=str(server_id or ""))
+
+    def _put_images_write(self, tab: str, items, out: str, owner: str,
+                          *, watermark: bool, data_date: str,
+                          title: str, machine: str,
+                          server_id: str) -> Dict[str, Any]:
+        """put_images 的落盘部分：统一由写队列（单线程）顺序执行。"""
         saved: List[Dict[str, Any]] = []
         for raw_name, data in items:
             rel = _safe_rel(raw_name)
             ext = os.path.splitext(rel)[1].lower()
-            is_web = bool(blob) and ext in WEB_EXT
-            if ext not in IMAGE_EXT and not is_web:
+            if ext not in IMAGE_EXT:
                 raise BundleError("不支持的图片类型：%s" % rel)
             raw = bytes(data or b"")
             if not raw:
@@ -786,13 +895,16 @@ class BundleStore:
             if len(raw) > self.max_image:
                 raise BundleError("图片太大：%s（%d > %d 字节）"
                                   % (rel, len(raw), self.max_image))
-            dest = os.path.join(out, rel)
             key = self._doc_key(tab, rel, owner)
             prev = self.storage.get(NS_IMAGE, key) or {}
+            bucket = str(prev.get("bucket") or "") or _month_bucket(
+                data_date or prev.get("data_date") or "", prev.get("uploaded_at"))
+            dest = os.path.join(out, bucket, rel)
             source_sha = hashlib.sha256(raw).hexdigest()
             # 同一张源图重复收集 / 重复转发：沿用上次结果，不重写文件，也不
             # 重新计时——否则每分钟一次收集会让水印时间和文件 sha 一直变。
-            if prev.get("source_sha256") == source_sha and os.path.isfile(dest):
+            old_path = _find_image(out, rel)
+            if prev.get("source_sha256") == source_sha and old_path:
                 # 内容没变，但这次带了数据日期而旧行没有：补上，别让历史图
                 # 一直显示成“不知道哪天的”。
                 if data_date and str(prev.get("data_date") or "") != data_date:
@@ -808,6 +920,7 @@ class BundleStore:
             os.replace(tmp, dest)
             base = "%s/%s" % (tab, rel)
             doc = {"tab": tab, "name": rel, "size": len(body),
+                   "bucket": bucket,
                    "key": base, "origin": owner or self.local_machine,
                    "sha256": hashlib.sha256(body).hexdigest(),
                    "source_sha256": source_sha,
@@ -816,11 +929,6 @@ class BundleStore:
                    "server_id": str(server_id or ""),
                    "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
-            if is_web:
-                # 网页附件：回读按 text/html 原样给，不按图片渲染、不建 image 面板。
-                # ``web`` 供同步/窗口注册逐文件判断，不靠请求级 blob 一刀切（#87）。
-                doc["mime"] = "text/html; charset=utf-8"
-                doc["web"] = True
             if data_date:
                 doc["data_date"] = str(data_date).strip()
             self.storage.put(NS_IMAGE, key, doc)
@@ -875,14 +983,21 @@ class BundleStore:
             base = self._dir(tab, origin=origin)   # tab 也过 TAB_RE，越界抛 BundleError
         except BundleError:
             return False
-        try:
-            os.remove(os.path.join(base, rel))
-        except OSError:
-            pass
+        found = _find_image(base, rel)
+        for fp in ([found] if found else []):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
         return self.storage.delete(NS_IMAGE, self._doc_key(tab, rel, origin))
 
     def purge_images(self, days: Optional[int] = None,
                      now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """删图：排进写队列（跟写文件同一条单线程，删/写不撞车）。"""
+        return self._writer.submit(self._purge_images_do, days, now)
+
+    def _purge_images_do(self, days: Optional[int] = None,
+                         now: Optional["datetime"] = None) -> Dict[str, Any]:
         """删掉超过保留期的图片（文件 + 登记行）。
 
         保留期默认取 ``self.image_retention_days``，可通过 ``days`` 临时覆盖；
@@ -932,7 +1047,47 @@ class BundleStore:
                 "scanned": scanned, "removed": removed, "kept": kept,
                 "failed": failed}
 
+    def purge_bundle_dirs(self, days: int = 28,
+                          now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """按文件时间扫超期解包目录：同样排进写队列。"""
+        return self._writer.submit(self._purge_bundle_dirs_do, days, now)
+
+    def _purge_bundle_dirs_do(self, days: int = 28,
+                              now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """按**文件时间**扫掉超期的解包目录（不依赖库里的行）。
+
+        网页包正文只在磁盘上：目录里带 ``.extract-meta.json`` 的就是一个解包
+        包（图片目录不算）。超过 ``days`` 天没动过就整目录删掉——库里那行就算
+        丢了/没写上，磁盘也不会一直涨。
+        """
+        if days <= 0:
+            return {"days": 0, "removed": 0, "failed": 0}
+        ref = now or datetime.now()
+        cutoff = ref.timestamp() - days * 86400
+        removed = failed = 0
+        for dirpath, dirnames, files in os.walk(self.root, topdown=True):
+            if EXTRACT_META not in files:
+                continue
+            try:
+                mtime = os.path.getmtime(os.path.join(dirpath, EXTRACT_META))
+            except OSError:
+                continue
+            if mtime >= cutoff:
+                dirnames[:] = []          # 包目录里的子目录不用再找
+                continue
+            try:
+                shutil.rmtree(dirpath)
+                removed += 1
+            except OSError:
+                failed += 1
+            dirnames[:] = []
+        return {"days": int(days), "removed": removed, "failed": failed}
+
     def purge_bundles(self, now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """删过期网页包：排进写队列（单线程，删/写串行）。"""
+        return self._writer.submit(self._purge_bundles_do, now)
+
+    def _purge_bundles_do(self, now: Optional["datetime"] = None) -> Dict[str, Any]:
         """删掉已过期的网页包（只有上传时声明了 ``retention_days`` 的才会过期）。
 
         一次性 Blob 传 ``retention_days=1``，第二天新包来之前旧包自动清掉；
@@ -1011,12 +1166,40 @@ class BundleStore:
         doc, found = self._find_bundle(tab, key2)
         if not doc and origin:
             doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2, origin))
-        if not doc or not doc.get("zip_b64"):
+        if not doc:
             return None
+        raw = doc.get("zip_b64")
+        if raw:
+            try:
+                return base64.b64decode(raw)
+            except (ValueError, TypeError):
+                return None
+        # 文件型网页包（store_blob=False）：库里只有元数据，本体在磁盘上，
+        # 同步时现场按解包目录打一份 zip 出来。
         try:
-            return base64.b64decode(doc["zip_b64"])
-        except (ValueError, TypeError):
+            base = self._dir(tab, key2, origin or doc.get("origin") or "")
+        except BundleError:
             return None
+        if not base or not os.path.isdir(base):
+            return None
+        return self._zip_tree(base)
+
+    @staticmethod
+    def _zip_tree(src_dir: str) -> bytes:
+        """把解包目录打回 zip（固定时间戳，内容不变 sha 就不变）。"""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, _dirs, files in os.walk(src_dir):
+                for fn in sorted(files):
+                    if fn == EXTRACT_META:
+                        continue
+                    full = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(full, src_dir).replace(os.sep, "/")
+                    info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with open(full, "rb") as f:
+                        zf.writestr(info, f.read())
+        return buf.getvalue()
 
     # ── 内容寻址：按 sha256 取/收文件本体（pull 方向，issue #53） ──
     def blob(self, sha: str) -> Optional[Dict[str, Any]]:
@@ -1100,8 +1283,7 @@ class BundleStore:
             rel = _safe_rel(name)
         except BundleError:
             return False
-        ext = os.path.splitext(rel)[1].lower()
-        if ext not in IMAGE_EXT and ext not in WEB_EXT:
+        if os.path.splitext(rel)[1].lower() not in IMAGE_EXT:
             return False
         body = bytes(data or b"")
         if not body or len(body) > self.max_image:
@@ -1169,6 +1351,13 @@ class BundleStore:
         full = os.path.realpath(os.path.join(base, safe))
         if not full.startswith(os.path.realpath(base) + os.sep):
             return "", "路径不合法"
+        if not os.path.isfile(full) and os.path.splitext(safe)[1].lower() in IMAGE_EXT:
+            # 图片按月份分桶存：``<tab>/<YYYY-MM>/<文件名>``，URL 仍是老样子
+            found = _find_image(base, safe)
+            if found:
+                full = os.path.realpath(found)
+                if not full.startswith(os.path.realpath(base) + os.sep):
+                    return "", "路径不合法"
         if not os.path.isfile(full):
             return "", "文件不存在"
         return full, ""

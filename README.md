@@ -645,14 +645,32 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 `retry list / run / clear` 可以看和催；文件没了或超过 8 次判 `dead`。
 `GET /api/v1/write-status` 能查服务端此刻忙不忙。
 
-### 服务端保留期：最多一周，到期自动删
+### 网页包正文只在磁盘（默认 `store_blob=False`）
+
+**主站收包默认只落文件**：`push_bundle_sync` 默认 `store_blob=False`（HTTP
+`?store_blob=0`），主站解包到 `<bundle_root>/<origin>/<tab>/<key2>/` 后，库里那
+行只有元数据（`sha256` / `entry` / `store_blob=false`），**不写 `zip_b64`**；
+页面用 iframe 指向 `/files/bundles/...` 这个静态文件，正文不进库、不占库表写锁。
+`sync_bundles_once` 需要本体时现场按目录打 zip，内容不变 sha 就不变。
+
+需要「容器重启、临时盘被清后还能按库恢复」的包，显式传 `store_blob=True`。
+
+**落盘写在写队列里**：`BundleStore._writer`（`WriteQueue`）是**单个写线程**，
+所有解包/写图片都排这一队顺序写——多个 task 同时推只排队，不会各自抢磁盘 IO。
+`GET /api/v1/write-status` 的 `writer` 字段能看 `pending/done`。
+
+**清理按文件时间也会扫**：`purge_bundle_dirs(days)` 扫 `.extract-meta.json`
+超期的解包目录直接删（库里那行丢了也不怕），和按行到期删（`purge_bundles`）一起跑。
+
+### 服务端保留期：最多 4 周，到期自动删
 
 别人推上来的图片不长期占盘：主 Server 每小时扫一次 `images`，把超过保留期的
-**文件 + 登记行一起删**。
+**文件 + 登记行一起删**。图片按月份分桶存：`<tab>/<YYYY-MM>/<文件名>`（URL 与
+登记的逻辑 `name` 不变，老平铺文件照样能读、能删）。
 
 | 项 | 值 |
 |---|---|
-| 默认 / 上限 | **7 天**（配 8、30 也只按 7 算） |
+| 默认 / 上限 | **28 天（4 周）**（配 30、90 也只按 28 算） |
 | 关掉 | 填 `0`（不推荐） |
 | 配置 | `--image-retention-days` > `ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS` > `center.image_retention_days` |
 | 手动清 | `POST /api/v1/images/purge`（要 admin token）或 `image purge` |

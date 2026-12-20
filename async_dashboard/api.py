@@ -42,7 +42,7 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
-from .bundles import IMAGE_EXT, WEB_EXT, BundleError, _sniff_kind
+from .bundles import IMAGE_EXT, BundleError, _sniff_kind
 from .http import Request, Response
 from .model import Label, Message, Panel, facts_from_pr237_payload
 
@@ -67,6 +67,8 @@ def _match(path: str) -> tuple:
     rest = parts[1:]
     if head == "tabs" and rest:
         return ("tab", {"tab": rest[0]})
+    if head == "panels" and rest == ["purge"]:
+        return ("panels", {})                       # 运维口：面板保留期清理
     if head == "panels" and rest:
         return ("panel", {"panel": rest[0]})
     return (head, {})
@@ -378,6 +380,19 @@ class DashboardAPI:
         return Response.json(got)
 
     async def _panels(self, req: Request) -> Response:
+        # 运维口：POST /api/v1/panels/purge[?days=N] 立刻清掉超过保留期的
+        # 按日归档文字面板（默认取 panel_retention_days，0=关）
+        if req.method == "POST" and str(req.path).rstrip("/").endswith("/purge"):
+            if not self._write_ok(req):
+                return Response.error("清理需要 token（X-Dashboard-Token）", 401)
+            try:
+                days = req.query.get("days")
+                days = int(days) if days not in (None, "") else None
+            except (TypeError, ValueError):
+                days = None
+            got = await asyncio.to_thread(self.dash.purge_panels, days)
+            got.update(ok=True)
+            return Response.json(got)
         tab_id = (req.query.get("tab") or req.query.get("label") or "").strip()
         if not tab_id:
             return Response.error("缺少 tab 参数", 400)
@@ -498,6 +513,8 @@ class DashboardAPI:
         retention = req.query.get("retention_days") or req.query.get("ttl_days") or 0
         source = str(req.query.get("source") or "").strip()
         data_date = str(req.query.get("data_date") or req.query.get("date") or "").strip()
+        sb = req.query.get("store_blob")
+        store_blob = str(sb if sb is not None else "1") not in ("0", "false", "no")
         raw = req.body or b""
         if "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
@@ -510,6 +527,8 @@ class DashboardAPI:
             source = str(payload.get("source") or source).strip()
             data_date = str(payload.get("data_date") or payload.get("date")
                             or data_date).strip()
+            if "store_blob" in payload:
+                store_blob = bool(payload.get("store_blob"))
             # value 不一定是压缩包：zip 的 base64、HTML 的 base64、HTML 原文/转义都收，
             # 具体解码交给 BundleStore（zip 魔数 / base64 / html.unescape 自动识别）
             for key in ("zip_b64", "content_b64", "html_b64", "html", "content", "value"):
@@ -522,6 +541,7 @@ class DashboardAPI:
                                            panel=panel, retention_days=retention,
                                            source=source, data_date=data_date,
                                            data_time=data_time,
+                                           store_blob=store_blob,
                                            machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)
@@ -582,9 +602,7 @@ class DashboardAPI:
         只补推缺失的图，已有且可读的不重复覆盖。
         """
         parts = _split(req.path)
-        # 路径段默认不解码：客户端 quote(name, safe="") 上传，名字带中文/空格/
-        # 斜杠时只有解码后才能和库里的 name 对上（#87 P2-1）。查询参数已由 HTTP 层解码。
-        rest = [unquote(p) for p in parts[3:]] if len(parts) > 3 else []
+        rest = parts[3:] if len(parts) > 3 else []
         if rest[:1] == ["purge"]:                      # 保留期清理（服务端运维口）
             if req.method != "POST":
                 return Response.error("只支持 POST", 405)
@@ -598,18 +616,6 @@ class DashboardAPI:
         if req.method == "GET":
             if not self._read_ok(req):
                 return Response.error("密钥/token 不对", 401)
-            # ``GET /api/v1/images/<tab>/<name>``：单文件回读，``web get`` 走这条。
-            # 只看 ``rest[0]`` 会把文件名丢掉、回一个列表 JSON，网页本体永远取不回（#34）。
-            if len(rest) > 1:
-                name = "/".join(rest[1:])
-                rows = await asyncio.to_thread(self.dash.images, tab)
-                origin = next((self.dash.origin_of(d) for d in rows
-                               if str(d.get("name") or "") == name), "")
-                full, err = await asyncio.to_thread(
-                    self.dash.bundles._file_existing, tab, name, "", origin)
-                if err or not full:
-                    return Response.error("没有这个附件：%s" % name, 404)
-                return await self._serve_static(full)
             got = await asyncio.to_thread(self.dash.images, tab)
             for doc in got:
                 doc["url"] = self.dash.bundle_url(self.dash.origin_of(doc),
@@ -647,24 +653,6 @@ class DashboardAPI:
         raw_name = str(req.query.get("name") or "")
         raw_body = req.body or b""
         wants_blob = str(req.query.get("blob") or "").lower() in ("1", "true", "yes")
-        if (not wants_blob and raw_name
-                and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT):
-            # 老节点转发 ``.html`` 附件时不会带 blob（#87 P1-1）。主站若已有同一
-            # tab/name 的 text/html image 行，说明它本来就是附件，继续按附件收；
-            # 否则会被当成网页包，建出 htmlzip 窗口且 web get 永远 404。
-            ext = os.path.splitext(raw_name)[1].lower()
-            prior = next((d for d in self.dash.bundles.images(tab)
-                          if str(d.get("name") or "") == raw_name
-                          and str(d.get("mime") or "").startswith("text/html")), None)
-            # 新 tab / 行被 purge 后没有 prior 行，#87 仍会复发。老节点同步
-            # 附件时 ``push_image_sync`` 一律带 ``Content-Type: text/html``；
-            # 而 README 里的「只开图片接口的部署」推网页包用 curl --data-binary，
-            # 默认不是 text/html。用请求头补上这个区分，保留两条老路径。
-            html_attachment_push = (
-                ext in WEB_EXT
-                and (req.header("content-type") or "").lower().startswith("text/html"))
-            if prior or html_attachment_push:
-                wants_blob = True
         if (not wants_blob
                 and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT
                 and _sniff_kind(raw_body) in ("zip", "gzip", "html")):
@@ -712,8 +700,7 @@ class DashboardAPI:
             got = await asyncio.to_thread(self.dash.put_images, tab, files,
                                           title=title, panel=panel,
                                           machine=self._writer_name(req),
-                                          data_date=data_date,
-                                          blob=wants_blob)
+                                          data_date=data_date)
         except BundleError as e:
             return Response.error(str(e), 400)
         except ValueError as e:                    # 多图共用 K2 等参数问题
@@ -1117,16 +1104,11 @@ class DashboardAPI:
         got = await asyncio.to_thread(self.dash.write_message, msg)
         body = {"ok": True, **got}
         if existed:
-            # replace 是「整页替换」的既定语义：日更每天覆盖同一页签属正常用法
-            # （2026-12-10 主人：Precious 每日向主站同步页签 HTML）→ 仍回 exists 信息，
-            # 只是不按「重复写入」发飞书；upsert / append 写已有 key 照旧提醒。
             body.update(exists=True,
-                        message="本地已有该 tab key=%s（标签），已按 mode=%s 处理"
-                                % (msg.tab_id, msg.mode))
-            if msg.mode != "replace":
-                body["notify"] = await asyncio.to_thread(
-                    self.dash.note_duplicate_write, self._writer_name(req),
-                    msg.tab_id, "message", True, msg.tab_title)
+                        message="本地已有该 tab key=%s（标签），已追加面板" % msg.tab_id)
+            body["notify"] = await asyncio.to_thread(
+                self.dash.note_duplicate_write, self._writer_name(req),
+                msg.tab_id, "message", True, msg.tab_title)
         return Response.json(body, 201)
 
     async def _write_label(self, payload: Any, req: Request) -> Response:
