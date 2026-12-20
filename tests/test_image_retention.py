@@ -162,3 +162,61 @@ def test_put_bundle_store_blob_false_keeps_db_meta_only(tmp_path):
     again = d.bundles.data("p_bond", "t__report__20261220")
     assert again and "报告" in zipfile.ZipFile(io.BytesIO(again)).read(
         "index.html").decode("utf-8")
+
+
+def test_write_queue_is_single_writer(tmp_path):
+    """落盘写统一排在写队列里：并发调用不会同时写（顺序执行）。"""
+    import threading
+    import time
+    from async_dashboard import AsyncDashboard
+
+    d = AsyncDashboard(MemoryBackend(), role="distributed", server_id="NAS",
+                       bundle_root=str(tmp_path), machine="NAS")
+    active = {"n": 0, "max": 0}
+    guard = threading.Lock()
+
+    def job(i):
+        with guard:
+            active["n"] += 1
+            active["max"] = max(active["max"], active["n"])
+        time.sleep(0.02)
+        with guard:
+            active["n"] -= 1
+        return i
+
+    got = {}
+    def call(i):
+        got[i] = d.bundles._writer.submit(job, i)
+
+    ts = [threading.Thread(target=call, args=(i,)) for i in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert sorted(got) == list(range(6))
+    assert active["max"] == 1
+
+
+def test_purge_bundle_dirs_by_file_time(tmp_path):
+    """网页包目录按文件时间清理：库里没行也照样清。"""
+    from async_dashboard.bundles import BundleStore, EXTRACT_META
+    import os
+    import time
+
+    store = BundleStore(MemoryBackend(), str(tmp_path))
+    old_dir = tmp_path / "p_bond" / "t__report__20261001"
+    old_dir.mkdir(parents=True)
+    (old_dir / "index.html").write_text("<h1>old</h1>", encoding="utf-8")
+    meta = old_dir / EXTRACT_META
+    meta.write_text("{}", encoding="utf-8")
+    stale = time.time() - 40 * 86400
+    os.utime(meta, (stale, stale))
+    fresh_dir = tmp_path / "p_bond" / "t__report__20261220"
+    fresh_dir.mkdir(parents=True)
+    (fresh_dir / "index.html").write_text("<h1>new</h1>", encoding="utf-8")
+    (fresh_dir / EXTRACT_META).write_text("{}", encoding="utf-8")
+
+    got = store.purge_bundle_dirs(days=28)
+    assert got["removed"] == 1
+    assert not old_dir.exists()
+    assert fresh_dir.exists()

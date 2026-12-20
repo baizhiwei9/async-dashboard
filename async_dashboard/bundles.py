@@ -24,6 +24,7 @@ import io
 import json
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import tempfile
@@ -394,6 +395,70 @@ def default_root(storage) -> str:
     return os.path.join(tempfile.gettempdir(), "async-dashboard-bundles")
 
 
+class WriteQueue:
+    """单写线程的落盘队列：并发收包只排队，不同时打磁盘。
+
+    多个任务同时推送时，每个请求不再各自开线程抢 IO —— 全部排一队，由这一个
+    空闲写线程顺序落盘（解包 / 写图片），队列空了它就等着。``submit`` 是同步
+    语义：调用方拿结果（或异常），只是写入阶段被串行化了。
+    """
+
+    def __init__(self, name: str = "bundle-writer"):
+        self._q: "queue.Queue" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._guard = threading.Lock()
+        self._pending = 0
+        self._done = 0
+        self._name = name
+
+    def _ensure(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._guard:
+            if self._thread is None or not self._thread.is_alive():
+                t = threading.Thread(target=self._run, name=self._name,
+                                     daemon=True)
+                t.start()
+                self._thread = t
+
+    def _run(self) -> None:
+        while True:
+            job = self._q.get()
+            if job is None:
+                self._q.task_done()
+                return
+            fn, args, kw, box, ev = job
+            try:
+                box["result"] = fn(*args, **kw)
+            except BaseException as e:                          # noqa: BLE001
+                box["error"] = e
+            finally:
+                with self._guard:
+                    self._pending -= 1
+                    self._done += 1
+                ev.set()
+                self._q.task_done()
+
+    def submit(self, fn, *args, **kwargs):
+        """排进写队列并等结果；异常原样抛给调用方。"""
+        self._ensure()
+        ev = threading.Event()
+        box: Dict[str, Any] = {}
+        with self._guard:
+            self._pending += 1
+        self._q.put((fn, args, kwargs, box, ev))
+        ev.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def status(self) -> Dict[str, Any]:
+        with self._guard:
+            alive = bool(self._thread and self._thread.is_alive())
+            return {"pending": self._pending, "done": self._done,
+                    "writer_alive": alive}
+
+
 class BundleStore:
     def __init__(self, storage, root: str = "", *, max_zip: int = MAX_ZIP,
                  max_unzip: int = MAX_UNZIP, max_files: int = MAX_FILES,
@@ -410,6 +475,8 @@ class BundleStore:
         self.max_image = int(max_image)
         self._locks: Dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
+        # 落盘写统一排这一个写线程（多个 task 同时推也顺序写，不抢 IO）
+        self._writer = WriteQueue("bundle-writer")
         try:
             os.makedirs(self.root, exist_ok=True)
         except OSError:
@@ -536,18 +603,22 @@ class BundleStore:
             # 单 HTML：注入「数据源 ｜ 数据日期」，inject 后的字节才是落盘/入库的那份
             data = inject_data_meta(data, source, data_date)
         owner = self._origin(origin or machine or "")
-        with self._lock_for(tab, key2, owner):
-            if kind != "zip":
-                entry, files = self._write_html_entry(tab, key2, data, entry,
+
+        def _write():
+            with self._lock_for(tab, key2, owner):
+                if kind != "zip":
+                    ent, fls = self._write_html_entry(tab, key2, data, entry,
                                                       replace=True, origin=owner)
-            else:
-                entry, files = self._extract_zip(tab, key2, data, entry,
+                else:
+                    ent, fls = self._extract_zip(tab, key2, data, entry,
                                                  replace=True, origin=owner)
-        return self._save(tab, data, entry, files, machine, kind, key2=key2,
-                          server_id=server_id,
-                          retention_days=normalize_bundle_retention(retention_days),
-                          source=source, data_date=data_date, origin=owner,
-                          store_blob=store_blob)
+            return self._save(tab, data, ent, fls, machine, kind, key2=key2,
+                              server_id=server_id,
+                              retention_days=normalize_bundle_retention(retention_days),
+                              source=source, data_date=data_date, origin=owner,
+                              store_blob=store_blob)
+
+        return self._writer.submit(_write)
 
     def _extract_zip(self, tab: str, key2: str, data: bytes, entry: str,
                      *, replace: bool = True, origin: str = "") -> Tuple[str, int]:
@@ -801,6 +872,17 @@ class BundleStore:
         owner = self._origin(origin or machine)
         out = os.path.join(self.root, owner, tab) if owner else os.path.join(self.root, tab)
         os.makedirs(out, exist_ok=True)
+        return self._writer.submit(
+            self._put_images_write, tab, items, out, owner,
+            watermark=bool(watermark), data_date=str(data_date or ""),
+            title=str(title or ""), machine=str(machine or ""),
+            server_id=str(server_id or ""))
+
+    def _put_images_write(self, tab: str, items, out: str, owner: str,
+                          *, watermark: bool, data_date: str,
+                          title: str, machine: str,
+                          server_id: str) -> Dict[str, Any]:
+        """put_images 的落盘部分：统一由写队列（单线程）顺序执行。"""
         saved: List[Dict[str, Any]] = []
         for raw_name, data in items:
             rel = _safe_rel(raw_name)
@@ -959,6 +1041,37 @@ class BundleStore:
                 "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "scanned": scanned, "removed": removed, "kept": kept,
                 "failed": failed}
+
+    def purge_bundle_dirs(self, days: int = 28,
+                          now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """按**文件时间**扫掉超期的解包目录（不依赖库里的行）。
+
+        网页包正文只在磁盘上：目录里带 ``.extract-meta.json`` 的就是一个解包
+        包（图片目录不算）。超过 ``days`` 天没动过就整目录删掉——库里那行就算
+        丢了/没写上，磁盘也不会一直涨。
+        """
+        if days <= 0:
+            return {"days": 0, "removed": 0, "failed": 0}
+        ref = now or datetime.now()
+        cutoff = ref.timestamp() - days * 86400
+        removed = failed = 0
+        for dirpath, dirnames, files in os.walk(self.root, topdown=True):
+            if EXTRACT_META not in files:
+                continue
+            try:
+                mtime = os.path.getmtime(os.path.join(dirpath, EXTRACT_META))
+            except OSError:
+                continue
+            if mtime >= cutoff:
+                dirnames[:] = []          # 包目录里的子目录不用再找
+                continue
+            try:
+                shutil.rmtree(dirpath)
+                removed += 1
+            except OSError:
+                failed += 1
+            dirnames[:] = []
+        return {"days": int(days), "removed": removed, "failed": failed}
 
     def purge_bundles(self, now: Optional["datetime"] = None) -> Dict[str, Any]:
         """删掉已过期的网页包（只有上传时声明了 ``retention_days`` 的才会过期）。

@@ -294,7 +294,7 @@ class DashboardClient:
                          title: str = "", panel: str = "",
                          retention_days: int = 0, source: str = "",
                          data_date: str = "", data_time: str = "",
-                         store_blob: bool = True) -> Dict[str, Any]:
+                         store_blob: bool = False) -> Dict[str, Any]:
         """推一个网页包；``panel`` 是嵌在标签页里的窗口 key（K2）。
 
         ``source`` / ``data_date``：数据源与数据日期，服务端会把它们写进页面

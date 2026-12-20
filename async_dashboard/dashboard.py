@@ -865,6 +865,10 @@ class AsyncDashboard:
         """服务端此刻在写文件吗？返回的状态直接给客户端/运维看。"""
         got = self.write_gate.status()
         got["retry_after"] = self.write_retry_after
+        try:
+            got["writer"] = self.bundles._writer.status()
+        except Exception:                                        # noqa: BLE001
+            pass
         return got
 
     def enqueue_retry(self, kind: str, **fields) -> Dict[str, Any]:
@@ -971,6 +975,13 @@ class AsyncDashboard:
         渲染会给模板样例占位。
         """
         got = self.bundles.purge_bundles(now=now)
+        # 再按文件时间扫一遍解包目录：库里那行没写上/丢了，磁盘也不会一直涨
+        try:
+            days = int(getattr(self.bundles, "image_retention_days",
+                               DEFAULT_IMAGE_RETENTION_DAYS) or 0)
+            got["dirs"] = self.bundles.purge_bundle_dirs(days=days, now=now)
+        except Exception:                                        # noqa: BLE001
+            pass
         scopes = {(str(x.get("tab") or ""), str(x.get("key2") or "")):
                   str(x.get("origin") or "") for x in got.get("removed_scopes") or []}
         for item in got.get("removed_items") or []:
