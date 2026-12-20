@@ -162,6 +162,16 @@ ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS=7          # 环境变量
 {"center": {"image_retention_days": 7}}
 ```
 
+### 产物源文件保留期（`artifact_retention_days`）
+
+```bash
+ASYNC_DASHBOARD_ARTIFACT_RETENTION_DAYS=7       # 默认 7，0=关掉，上限 90
+```
+
+看面板上登记的 `meta.src_path`（源文件绝对路径，必须落在 `files_roots` 里）
+和 `meta.data_date` / `meta.date`，到期就删文件并撤掉 `src_path` 字段。
+`role=main` 和 `distributed` 都会跑（各自清各自机器上的那份文件）。
+
 手动立即清理（运维口，需 admin token）：
 
 ```bash

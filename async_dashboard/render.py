@@ -140,30 +140,6 @@ article.panel>header h3{flex:1 1 100%}
 padding:1px 7px}
 .src{font-size:11px;color:var(--warn);border:1px solid rgba(224,163,58,.45);
 border-radius:999px;padding:1px 8px;font-weight:400;white-space:nowrap}
-div.tbl-wrap{overflow-x:auto}
-table.tbl{width:100%;border-collapse:collapse;font-size:13px}
-table.tbl caption{caption-side:top;text-align:left;color:var(--dim);font-size:12px;
-padding:0 0 6px}
-table.tbl th,table.tbl td{padding:7px 10px;border-bottom:1px solid var(--line);
-text-align:left;white-space:nowrap}
-table.tbl th{color:var(--dim);font-weight:600;background:rgba(255,255,255,.02)}
-table.tbl td.num{text-align:right;font-variant-numeric:tabular-nums}
-table.tbl th.left,table.tbl td.left{text-align:left}
-table.tbl th.right,table.tbl td.right{text-align:right}
-table.tbl th.center,table.tbl td.center{text-align:center}
-table.tbl td.up,div.metric.up .m-value{color:var(--risk)}
-table.tbl td.down,div.metric.down .m-value{color:var(--ok)}
-table.tbl td.warn,div.metric.warn .m-value{color:var(--warn)}
-table.tbl td.muted,div.metric.muted .m-value{color:var(--dim)}
-div.metrics{display:grid;grid-template-columns:repeat(var(--cols,4),minmax(140px,1fr));gap:10px}
-@media (max-width:900px){div.metrics{grid-template-columns:repeat(2,minmax(120px,1fr))}}
-@media (max-width:520px){div.metrics{grid-template-columns:1fr}}
-div.metric{border:1px solid var(--line);border-radius:10px;padding:10px 12px;
-background:rgba(255,255,255,.015)}
-div.metric .m-label{font-size:12px;color:var(--dim);margin-bottom:4px}
-div.metric .m-value{font-size:20px;font-weight:650;font-variant-numeric:tabular-nums}
-div.metric .m-unit{font-size:12px;color:var(--dim);margin-left:4px;font-weight:400}
-div.metric .m-hint{font-size:11px;color:var(--dim);margin-top:4px}
 .zoom{font-size:11px;color:var(--accent);border:1px solid rgba(74,144,226,.5);
 border-radius:999px;padding:1px 8px;text-decoration:none;white-space:nowrap}
 .zoom:hover{background:rgba(74,144,226,.12)}
@@ -426,150 +402,6 @@ def _render_legend(content: Any) -> str:
     return '<ul class="legend">%s</ul>' % "".join(lis)
 
 
-_TONES = ("up", "down", "warn", "muted")
-
-
-def _looks_number(text: str) -> bool:
-    s = (text or "").replace(",", "").replace("%", "").strip()
-    if not s:
-        return False
-    try:
-        float(s)
-        return True
-    except ValueError:
-        return False
-
-
-def _cell_html(value: Any, align: str = "") -> str:
-    """表格单元格：标量直出；dict 形如 {"v", "tone", "title"}。
-
-    只决定对齐与颜色类，不换算数值、不推断涨跌——tone 由数据方给。
-    """
-    if isinstance(value, dict):
-        text = "" if value.get("v") is None else str(value.get("v"))
-        tone = str(value.get("tone") or "").lower()
-        title = str(value.get("title") or "")
-    else:
-        text = "" if value is None else str(value)
-        tone, title = "", ""
-    cls = ["num"] if _looks_number(text) else []
-    if align in ("left", "right", "center"):
-        cls.append(align)
-    if tone in _TONES:
-        cls.append(tone)
-    attrs = []
-    if cls:
-        attrs.append('class="%s"' % " ".join(cls))
-    if title:
-        attrs.append('title="%s"' % esc(title))
-    return "<td%s>%s</td>" % ((" " + " ".join(attrs)) if attrs else "", esc(text))
-
-
-def _render_table(data: Dict[str, Any]) -> str:
-    """结构化表格：只排版，不加工数值。
-
-    data = {
-        "columns": [{"key","title","align"} ...] 或 ["代码", "涨跌%"],
-        "rows":    [{"key": 值, ...} ...] 或 [[值, ...] ...],
-        "caption": "可选表题", "note": "可选脚注",
-    }
-    """
-    data = data if isinstance(data, dict) else {}
-    cols = data.get("columns") or []
-    rows = data.get("rows") or []
-    if (not isinstance(cols, (list, tuple)) or not cols
-            or not isinstance(rows, (list, tuple)) or not rows):
-        return ""
-    keys, heads, aligns = [], [], []
-    for i, col in enumerate(cols):
-        if isinstance(col, dict):
-            keys.append(str(col.get("key") if col.get("key") is not None else i))
-            heads.append(str(col.get("title") or col.get("key") or ""))
-            aligns.append(str(col.get("align") or "").lower())
-        else:
-            keys.append(str(i))
-            heads.append(str(col))
-            aligns.append("")
-    th = []
-    for head, align in zip(heads, aligns):
-        cls = ' class="%s"' % align if align in ("left", "right", "center") else ""
-        th.append("<th%s>%s</th>" % (cls, esc(head)))
-    body = []
-    for row in rows:
-        if isinstance(row, dict):
-            cells = [_cell_html(row.get(k), a) for k, a in zip(keys, aligns)]
-        elif isinstance(row, (list, tuple)):
-            cells = [_cell_html(v, aligns[i] if i < len(aligns) else "")
-                     for i, v in enumerate(row)]
-        else:
-            cells = [_cell_html(row, aligns[0] if aligns else "")]
-        body.append("<tr>%s</tr>" % "".join(cells))
-    try:
-        hidden_rows = int(data.get("truncated_rows") or 0)
-    except (TypeError, ValueError):
-        hidden_rows = 0
-    if hidden_rows > 0:
-        body.append('<tr><td colspan="%d" class="muted">还有 %d 行未显示</td></tr>'
-                    % (max(1, len(heads)), hidden_rows))
-    # 列截断同样要给可见提示（#89 P3）：只计数不提示的话，用户会以为表就这么窄。
-    try:
-        hidden_cols = int(data.get("truncated_cols") or 0)
-    except (TypeError, ValueError):
-        hidden_cols = 0
-    caption = str(data.get("caption") or "")
-    note = str(data.get("note") or "")
-    head = ("<caption>%s</caption>" % esc(caption)) if caption else ""
-    tail = ('<div class="tab-note">%s</div>' % esc(note)) if note else ""
-    if hidden_cols > 0:
-        tail += '<div class="tab-note">还有 %d 列未显示</div>' % hidden_cols
-    return ('<div class="tbl-wrap"><table class="tbl">%s<thead><tr>%s</tr></thead>'
-            "<tbody>%s</tbody></table></div>%s" % (head, "".join(th), "".join(body), tail))
-
-
-def _render_metrics(data: Dict[str, Any]) -> str:
-    """指标卡网格：一张卡一个 label/value/unit/hint。
-
-    data = {"items": [{"label","value","unit","tone","hint"}], "cols": 4}
-    tone ∈ up / down / warn / muted，只映射颜色槽，语义由数据方定。
-    """
-    data = data if isinstance(data, dict) else {}
-    items = data.get("items") or []
-    if not isinstance(items, (list, tuple)) or not items:
-        return ""
-    cards = []
-    for it in items:
-        if not isinstance(it, dict):
-            it = {"value": it}
-        tone = str(it.get("tone") or "").lower()
-        cls = "metric%s" % (" " + tone if tone in _TONES else "")
-        label = str(it.get("label") or "")
-        value = "" if it.get("value") is None else str(it.get("value"))
-        unit = str(it.get("unit") or "")
-        hint = str(it.get("hint") or "")
-        cards.append(
-            '<div class="%s"><div class="m-label">%s</div>'
-            '<div class="m-value">%s%s</div>%s</div>'
-            % (cls, esc(label), esc(value),
-               ('<span class="m-unit">%s</span>' % esc(unit)) if unit else "",
-               ('<div class="m-hint">%s</div>' % esc(hint)) if hint else ""))
-    style = ""
-    try:
-        n = int(data.get("cols"))
-        if 1 <= n <= 8:
-            # 用自定义属性而不是内联 grid-template-columns：内联样式会压过
-            # @media，窄屏就不再降列（#87 P3-2）。
-            style = ' style="--cols:%d"' % n
-    except (TypeError, ValueError):
-        pass
-    try:
-        hidden_items = int(data.get("truncated_items") or 0)
-    except (TypeError, ValueError):
-        hidden_items = 0
-    note = ('<div class="tab-note">还有 %d 项未显示</div>' % hidden_items
-            if hidden_items > 0 else "")
-    return '<div class="metrics"%s>%s</div>%s' % (style, "".join(cards), note)
-
-
 def _render_template(content: str, data: Dict[str, Any]) -> tuple:
     """返回 (html, missing)：missing=True 表示没数据，需要展示范本样。"""
     if not content:
@@ -779,14 +611,6 @@ def render_panel(panel: Dict[str, Any], *, src: str = "") -> str:
             if not body.strip():
                 body = sample or DEFAULT_SAMPLE
                 sample_html = ""
-    elif kind == "table":
-        body = _render_table(data)
-        if not body.strip():
-            sample_html = need_sample("表格还没有数据（data.columns / data.rows）")
-    elif kind == "metrics":
-        body = _render_metrics(data)
-        if not body.strip():
-            sample_html = need_sample("指标卡还没有数据（data.items）")
     else:
         body = '<pre class="raw">%s</pre>' % esc(content)
 
@@ -1098,31 +922,6 @@ def _split_by_machine(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-# 用户明确要求「这个错了、别展示了」的任务：窗口一律不渲染。
-# 2026-12-17：雪球实盘 · 自选股监控（xq_watch）—— 内容是登录占位页、任务已停用；
-# 采集端删了包但老节点每次同步还会把它推回来，所以在渲染层直接隐掉。
-HIDDEN_TASK_KEYS = {"xq_watch"}
-
-
-def _drop_hidden_tasks(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """按任务键隐藏窗口（不删数据，改回 HIDDEN_TASK_KEYS 即可恢复）。"""
-    out: List[Dict[str, Any]] = []
-    for tab in tabs:
-        panels = []
-        for p in tab.get("panels") or []:
-            task = str((p.get("meta") or {}).get("task") or "")
-            if not task:
-                pid = str(p.get("id") or "")
-                task = pid.split("__", 1)[0] if "__" in pid else ""
-            if task in HIDDEN_TASK_KEYS:
-                continue
-            panels.append(p)
-        row = dict(tab)
-        row["panels"] = panels
-        out.append(row)
-    return out
-
-
 def _drop_stale_panels(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """任务没产出后，它以前推上来的窗口不再显示。
 
@@ -1266,8 +1065,9 @@ def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 _CANONICAL_SECTION_TABS = {"p_realestate", "p_industry", "p_stock", "p_bond",
-                           "p_macro", "p_liquidity", "p_factor", "p_futures",
-                           "p_image", "p_macro_bond", "p_misc"}
+                           "p_macro",
+                           "p_liquidity", "p_factor", "p_futures", "p_image",
+                           "p_macro_bond", "p_misc"}
 
 
 def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1303,9 +1103,9 @@ TYPE_ORDER = (
     # 2026-12-07：盘中雷达推 TAB_ID="intraday"，线上已上线；仓库补齐，
     # 否则 precious-server 的 vendored 副本同步后会把线上「盘中」冲掉。
     "intraday",
-    # 2026-12-17：行业单独成顶层 tab（行业多空分析表等）。采集端 precious_dashboard
-    # 已注册 p_industry（section=industry, order=15）；渲染端不认这个类型时窗口会被
-    # 丢进「其他」，页面顶部看不见「行业」。
+    # 2026-12-17：行业单独成顶层 tab（行业多空分析表 / 行业层结论），
+    # 采集端 precious_dashboard 已注册 p_industry（section=industry, order=15）；
+    # 渲染端不认这个类型时会被丢进「其他」，页面顶部看不见。
     "realestate", "industry", "stock", "allocation", "bond", "credit", "macro",
     "fiscal",
               "liquidity",
@@ -1331,7 +1131,7 @@ _SECTION_ALIASES = {
     "intraday_radar": "intraday",
     "realestate": "realestate", "house": "realestate", "housing": "realestate",
     "property": "realestate", "地产": "realestate",
-    # 2026-12-17：行业层（industry_matrix 等）单独成 tab，不再并入股票
+    # 2026-12-17：行业层（行业多空分析表等）单独成 tab，不再并入股票
     "industry": "industry", "sector": "industry", "行业": "industry",
     "stock": "stock", "equity": "stock", "股票": "stock",
     "bond": "bond", "rate": "bond", "债券": "bond",
@@ -1597,9 +1397,8 @@ def render_dashboard(state: Dict[str, Any], *, title: str = "") -> str:
     tabs = _drop_test_tabs(_drop_retired_tabs(_drop_placeholder_panels(
         _drop_non_data_panels(_drop_superseded_errors(
             _drop_undated_when_dated(_dedupe_panels(
-                _drop_old_dated_panels(_split_by_machine(_drop_hidden_tasks(
-                    _drop_stale_panels(
-                        _drop_legacy_pending(state.get("tabs") or []))))))))))))
+                _drop_old_dated_panels(_split_by_machine(_drop_stale_panels(
+                    _drop_legacy_pending(state.get("tabs") or [])))))))))))
     role = state.get("role") or "main"
     server = state.get("server_id") or ""
     rev = state.get("revision")

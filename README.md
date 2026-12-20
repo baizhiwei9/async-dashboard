@@ -659,6 +659,22 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 
 清理只在 `role=main` 上自动跑；本地客户端 `out/` 与账本不动。详见 `docs/DEPLOY.md`。
 
+### 产物源文件（报告 md/html）保留期
+
+面板入库后，本机那份源文件不需要一直留着：面板 `meta.src_path` 登记了源文件
+**绝对路径**（必须在 `files_roots` 之内，越界跳过），`data_date` / `date`（没有就
+退回面板 `updated_at`）超过保留期就删掉并把 `src_path` 字段撤掉。
+
+| 项 | 值 |
+|---|---|
+| 默认 | **7 天**（上限 90） |
+| 关掉 | 填 `0` |
+| 配置 | `--artifact-retention-days` > `ASYNC_DASHBOARD_ARTIFACT_RETENTION_DAYS` > 构造参数 `artifact_retention_days` |
+| 规则来源 | **只读库字段**（`meta.src_path` / `data_date` / `updated_at`），所有角色都会跑 |
+
+规则写在字段上，任何进程/机器读同一份面板字段都能按同一条规则清，不需要各自
+再写一份「文件在哪、留多久」的约定。
+
 **分布式节点自动补推**：本机 `put_images()` / `image push` 落库后，跑
 `sync`、`sync-worker` 或 `serve --sync-every N` 时会把本机图片先推到主 Server
 （同一 sha256 不重复推），然后才推 panel —— 主站收到 `source=/files/bundles/...`
