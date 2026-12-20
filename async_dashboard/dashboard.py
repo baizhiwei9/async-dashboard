@@ -535,7 +535,8 @@ class AsyncDashboard:
                    title: str = "", height: str = "720px",
                    panel: str = "", machine: str = "",
                    retention_days: int = 0, source: str = "",
-                   data_date: str = "", data_time: str = "") -> Dict[str, Any]:
+                   data_date: str = "", data_time: str = "",
+                   store_blob: bool = True) -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -557,7 +558,7 @@ class AsyncDashboard:
                                key2=key2, server_id=self.server_id,
                                retention_days=retention_days,
                                source=source, data_date=data_date,
-                               origin=owner)
+                               origin=owner, store_blob=store_blob)
         # 网页包行必须带 seq，否则进不了 /changes，pull 端永远看不到它（issue #53）
         self._touch_seq(self.NS_BUNDLE,
                         ("%s/%s" % (info["tab"], key2)) if key2 else info["tab"],
@@ -1186,11 +1187,17 @@ class AsyncDashboard:
                 continue
             title = str(self._label_for(tab).get("title") or "")
             panel_doc = self._panel_for(tab, key2 or ("bundle__%s" % tab)) or {}
-            got = self.client.push_bundle_sync(
-                tab, data, entry=str(doc.get("entry") or "index.html"),
+            push_kw = dict(
+                entry=str(doc.get("entry") or "index.html"),
                 title=title, panel=key2,
                 retention_days=int(doc.get("retention_days") or 0),
+                store_blob=bool(doc.get("store_blob", True)),
                 data_time=str((panel_doc.get("meta") or {}).get("data_time") or ""))
+            try:
+                got = self.client.push_bundle_sync(tab, data, **push_kw)
+            except TypeError:                    # 老客户端不认 store_blob
+                push_kw.pop("store_blob", None)
+                got = self.client.push_bundle_sync(tab, data, **push_kw)
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_bundle_synced(tab, key2, sha)

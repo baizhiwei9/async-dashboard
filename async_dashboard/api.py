@@ -513,6 +513,8 @@ class DashboardAPI:
         retention = req.query.get("retention_days") or req.query.get("ttl_days") or 0
         source = str(req.query.get("source") or "").strip()
         data_date = str(req.query.get("data_date") or req.query.get("date") or "").strip()
+        sb = req.query.get("store_blob")
+        store_blob = str(sb if sb is not None else "1") not in ("0", "false", "no")
         raw = req.body or b""
         if "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
@@ -525,6 +527,8 @@ class DashboardAPI:
             source = str(payload.get("source") or source).strip()
             data_date = str(payload.get("data_date") or payload.get("date")
                             or data_date).strip()
+            if "store_blob" in payload:
+                store_blob = bool(payload.get("store_blob"))
             # value 不一定是压缩包：zip 的 base64、HTML 的 base64、HTML 原文/转义都收，
             # 具体解码交给 BundleStore（zip 魔数 / base64 / html.unescape 自动识别）
             for key in ("zip_b64", "content_b64", "html_b64", "html", "content", "value"):
@@ -537,6 +541,7 @@ class DashboardAPI:
                                            panel=panel, retention_days=retention,
                                            source=source, data_date=data_date,
                                            data_time=data_time,
+                                           store_blob=store_blob,
                                            machine=self._writer_name(req))
         except BundleError as e:
             return Response.error(str(e), 400)

@@ -135,3 +135,30 @@ def test_api_purge_needs_token_and_reports_retention(tmp_path):
     listed = json.loads(_get(api, path="/api/v1/images",
                              headers={"x-dashboard-token": "tkn"}).body.decode())
     assert listed["retention_days"] == 7 and listed["count"] == 0
+
+def test_put_bundle_store_blob_false_keeps_db_meta_only(tmp_path):
+    """store_blob=False：库里只留元数据，正文在磁盘上；同步要的 zip 现场打。"""
+    from async_dashboard import AsyncDashboard
+    import hashlib
+    import zipfile
+    import io
+
+    d = AsyncDashboard(MemoryBackend(), role="distributed", server_id="NAS",
+                       bundle_root=str(tmp_path), machine="NAS")
+    page = "<html><body><h1>报告</h1><p>正文</p></body></html>".encode("utf-8")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", page)
+    data = buf.getvalue()
+    d.put_bundle("p_bond", data, panel="t__report__20261220", store_blob=False)
+    doc = d.storage.get("bundles", "p_bond/t__report__20261220") or {}
+    assert doc, doc
+    assert "zip_b64" not in doc
+    assert doc.get("store_blob") is False
+    assert doc["sha256"] == hashlib.sha256(data).hexdigest()
+    # 磁盘上有文件
+    assert (tmp_path / "p_bond" / "t__report__20261220" / "index.html").is_file()
+    # 现打 zip 能还原出同一份内容
+    again = d.bundles.data("p_bond", "t__report__20261220")
+    assert again and "报告" in zipfile.ZipFile(io.BytesIO(again)).read(
+        "index.html").decode("utf-8")

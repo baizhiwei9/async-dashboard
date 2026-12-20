@@ -645,6 +645,13 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 `retry list / run / clear` 可以看和催；文件没了或超过 8 次判 `dead`。
 `GET /api/v1/write-status` 能查服务端此刻忙不忙。
 
+### 网页包正文只在磁盘（`store_blob=False`）
+
+`put_bundle(..., store_blob=False)`（HTTP：`?store_blob=0`）时，网页包**只解包到
+bundle 目录**，库里那行只有元数据（`sha256` / `entry` / `store_blob=false`），
+**不写 `zip_b64`**；`sync_bundles_once` 需要本体时现场按目录打 zip，内容不变 sha
+就不变。报告这类「网页文件」用这条：正文不进库、不走库表写锁。
+
 ### 服务端保留期：最多 4 周，到期自动删
 
 别人推上来的图片不长期占盘：主 Server 每小时扫一次 `images`，把超过保留期的

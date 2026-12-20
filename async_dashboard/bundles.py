@@ -501,7 +501,8 @@ class BundleStore:
     def put(self, tab: str, value, entry: str = ENTRY_DEFAULT,
             machine: str = "", key2: str = "", server_id: str = "",
             retention_days: int = 0, source: str = "",
-            data_date: str = "", origin: str = "") -> Dict[str, Any]:
+            data_date: str = "", origin: str = "",
+            store_blob: bool = True) -> Dict[str, Any]:
         """收 HTML 内容：**zip 字节 / gzip / base64（转义）/ 单个 HTML** 自动识别。
 
         value 不该把裸 HTML 直接塞进 JSON，所以这里几种形态都收：
@@ -545,7 +546,8 @@ class BundleStore:
         return self._save(tab, data, entry, files, machine, kind, key2=key2,
                           server_id=server_id,
                           retention_days=normalize_bundle_retention(retention_days),
-                          source=source, data_date=data_date, origin=owner)
+                          source=source, data_date=data_date, origin=owner,
+                          store_blob=store_blob)
 
     def _extract_zip(self, tab: str, key2: str, data: bytes, entry: str,
                      *, replace: bool = True, origin: str = "") -> Tuple[str, int]:
@@ -657,14 +659,14 @@ class BundleStore:
     def _save(self, tab: str, data: bytes, entry: str, files: int,
               machine: str, kind: str, key2: str = "",
               server_id: str = "", retention_days: int = 0,
-              source: str = "", data_date: str = "", origin: str = "") -> Dict[str, Any]:
+              source: str = "", data_date: str = "", origin: str = "",
+              store_blob: bool = True) -> Dict[str, Any]:
         key2 = str(key2 or "").strip()
         owner = self._origin(origin or machine or "")
         uploaded_at = _now()
         doc = {"tab": tab, "key2": key2, "entry": entry, "size": len(data),
                "files": files,
                "kind": kind, "sha256": hashlib.sha256(data).hexdigest(),
-               "zip_b64": base64.b64encode(data).decode("ascii"),
                "machine": str(machine or ""),
                "origin": owner or self.local_machine,
                "key": "%s/%s" % (tab, key2) if key2 else tab,
@@ -672,6 +674,12 @@ class BundleStore:
                "synced_sha": "", "uploaded_at": uploaded_at,
                "source": str(source or "").strip(),
                "data_date": str(data_date or "").strip()}
+        doc["store_blob"] = bool(store_blob)
+        if store_blob:
+            # 默认：本体也写库（容器重启后能按库恢复）。``store_blob=False`` 时
+            # 只在磁盘留解包目录，库行只有元数据——报告这类「网页文件」走这条，
+            # 不在库里存正文（2026-12-20 大佬定）。
+            doc["zip_b64"] = base64.b64encode(data).decode("ascii")
         if retention_days > 0:
             doc["retention_days"] = int(retention_days)
             doc["expires_at"] = (datetime.now().astimezone()
@@ -1031,12 +1039,40 @@ class BundleStore:
         doc, found = self._find_bundle(tab, key2)
         if not doc and origin:
             doc = self.storage.get(NS_BUNDLE, self._doc_key(tab, key2, origin))
-        if not doc or not doc.get("zip_b64"):
+        if not doc:
             return None
+        raw = doc.get("zip_b64")
+        if raw:
+            try:
+                return base64.b64decode(raw)
+            except (ValueError, TypeError):
+                return None
+        # 文件型网页包（store_blob=False）：库里只有元数据，本体在磁盘上，
+        # 同步时现场按解包目录打一份 zip 出来。
         try:
-            return base64.b64decode(doc["zip_b64"])
-        except (ValueError, TypeError):
+            base = self._dir(tab, key2, origin or doc.get("origin") or "")
+        except BundleError:
             return None
+        if not base or not os.path.isdir(base):
+            return None
+        return self._zip_tree(base)
+
+    @staticmethod
+    def _zip_tree(src_dir: str) -> bytes:
+        """把解包目录打回 zip（固定时间戳，内容不变 sha 就不变）。"""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, _dirs, files in os.walk(src_dir):
+                for fn in sorted(files):
+                    if fn == EXTRACT_META:
+                        continue
+                    full = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(full, src_dir).replace(os.sep, "/")
+                    info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with open(full, "rb") as f:
+                        zf.writestr(info, f.read())
+        return buf.getvalue()
 
     # ── 内容寻址：按 sha256 取/收文件本体（pull 方向，issue #53） ──
     def blob(self, sha: str) -> Optional[Dict[str, Any]]:
