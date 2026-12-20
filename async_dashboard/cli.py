@@ -40,8 +40,7 @@ from .webpage import pack_webpage
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
-               "password", "image_retention_days", "panel_retention_days",
-               "artifact_retention_days", "write_retry_after",
+               "password", "image_retention_days", "write_retry_after",
                "machine_tokens", "sync_mode", "allow_ingest", "pull_origins",
                "allowed_machines")
 
@@ -162,12 +161,6 @@ def main(argv=None) -> int:
         sp.add_argument("--image-retention-days", dest="image_retention_days",
                         type=int, default=None,
                         help="服务端图片保留天数（默认 7，上限 7；0=关掉自动清理）")
-        sp.add_argument("--panel-retention-days", dest="panel_retention_days",
-                        type=int, default=None,
-                        help="按日归档文字面板保留天数（默认 30，上限 365；0=关上）")
-        sp.add_argument("--artifact-retention-days", dest="artifact_retention_days",
-                        type=int, default=None,
-                        help="产物源文件（meta.src_path）保留天数（默认 7，0=关上）")
         sp.add_argument("--write-retry-after", dest="write_retry_after",
                         type=int, default=None,
                         help="写文件忙时让客户端等多少秒再来（默认 300）")

@@ -117,7 +117,6 @@ class AsyncDashboard:
                  machine: str = "", client_id: str = "", client_secret: str = "",
                  password: str = "", sync_policy=None, bundle_root: str = "",
                  image_retention_days=None, panel_retention_days=None,
-                 artifact_retention_days=None,
                  write_retry_after=None,
                  feishu_webhook=None, duplicate_notify=True,
                  duplicate_throttle=DEFAULT_THROTTLE,
@@ -206,20 +205,6 @@ class AsyncDashboard:
         except (TypeError, ValueError):
             days = 30
         self.panel_retention_days = 0 if days <= 0 else min(days, 365)
-        # 产物源文件保留期：面板 meta.src_path 指到本机的那份原文件，入库后
-        # 留几天再删（默认 7，0=关掉）。源文件的「归属」用面板字段说清楚：
-        #   meta.src_path  源文件绝对路径（登记在面板上，别的进程读同一份字段
-        #                  也能照同一条规则清，不用各自写死约定）
-        #   meta.data_date 数据日期（没有就退回面板 updated_at）
-        if artifact_retention_days is None:
-            artifact_retention_days = os.environ.get(
-                "ASYNC_DASHBOARD_ARTIFACT_RETENTION_DAYS")
-        try:
-            adays = int(float(str(artifact_retention_days).strip())) \
-                if artifact_retention_days not in (None, "") else 7
-        except (TypeError, ValueError):
-            adays = 7
-        self.artifact_retention_days = 0 if adays <= 0 else min(adays, 90)
         self.bundles = BundleStore(self.storage, bundle_root,
                                    image_retention_days=self.image_retention_days,
                                    local_machine=self.machine)
@@ -550,8 +535,7 @@ class AsyncDashboard:
                    title: str = "", height: str = "720px",
                    panel: str = "", machine: str = "",
                    retention_days: int = 0, source: str = "",
-                   data_date: str = "", data_time: str = "",
-                   meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                   data_date: str = "", data_time: str = "") -> Dict[str, Any]:
         """收一个 zip：解包到 bundle 目录、落库，并注册一个 htmlzip 面板。
 
         两级 key：``tab_id`` 是大 key（K1，标签页），``panel`` 是小 key（K2，
@@ -609,10 +593,7 @@ class AsyncDashboard:
                   "data_date": str(info.get("data_date") or ""),
                   # 到期时间落到面板上：清理线程还没跑时，渲染侧也能先把它滤掉
                   "expires_at": str(info.get("expires_at") or ""),
-                  "retention_days": int(info.get("retention_days") or 0),
-                  # 调用方可以挂自己的字段（例如 meta.src_path=源文件路径），
-                  # 字段名与语义和其它面板一致，别的进程读同一份也能用
-                  **{k: v for k, v in (meta or {}).items() if k}}))
+                  "retention_days": int(info.get("retention_days") or 0)}))
         info = dict(info, key=info["tab"], key2=pid, panel=pid, page=page,
                     tab_auto_created=bool(tab_auto_created))
         return info
@@ -1051,72 +1032,6 @@ class AsyncDashboard:
             except Exception as e:                             # noqa: BLE001
                 out["vacuum"] = {"ok": False, "error": str(e)[:120]}
         return out
-
-    # ── 产物源文件保留期：面板 meta.src_path 指的本机源文件，入库后留几天 ──
-    def purge_artifacts(self, days=None, now=None) -> Dict[str, Any]:
-        """删掉超期的「产物源文件」（面板 meta.src_path 登记过的）。
-
-        规则全部读库里的字段，不靠各进程自己约定：
-          · 路径：``meta.src_path``（绝对路径），必须落在 ``files_roots`` 之内
-            （越界一律跳过，防误删）
-          · 到期：``meta.data_date`` / ``meta.date`` → 没写退回 ``updated_at``
-          · 保留期：``artifact_retention_days``（默认 7 天，0 关闭）
-        文件已经不在、或者还没到期就跳过；删成功后把面板上的 ``src_path``
-        清掉（免得下一轮又试），返回 ``removed`` 计数。
-        """
-        days = self.artifact_retention_days if days is None else float(days or 0)
-        if days <= 0:
-            return {"skipped": "disabled", "removed": 0}
-        cutoff = (now or time.time()) - days * 86400
-        roots = [os.path.realpath(p) for p in (getattr(self, "files_roots", None) or [])]
-        removed, failed = 0, 0
-        for doc in list(self.storage.list(self.NS_PANEL)):
-            meta = doc.get("meta") or {}
-            sp = str(meta.get("src_path") or "").strip()
-            if not sp:
-                continue
-            raw = meta.get("data_date") or meta.get("date") or ""
-            ts = _ts_of(raw) or _ts_of(doc.get("updated_at") or "")
-            if not ts or ts >= cutoff:
-                continue
-            real = os.path.realpath(sp)
-            if roots and not any(real == r or real.startswith(r + os.sep) for r in roots):
-                failed += 1
-                continue
-            try:
-                if os.path.isfile(real):
-                    os.remove(real)
-                    removed += 1
-            except OSError:
-                failed += 1
-                continue
-            # 文件删了（或本来就不在）→ 把登记字段撤掉，语义清楚：src_path 还在
-            # 就代表「这个源文件还没清」
-            try:
-                base = str(doc.get("key") or "")
-                if base:
-                    meta2 = dict(meta)
-                    meta2.pop("src_path", None)
-                    self._put_doc(self.NS_PANEL, base, dict(doc, meta=meta2),
-                                  origin=str(doc.get("origin") or ""))
-            except Exception:                                  # noqa: BLE001
-                pass
-        return {"removed": removed, "failed": failed, "days": days}
-
-    def artifact_purge_worker(self, interval: float = PURGE_INTERVAL,
-                              once: bool = False) -> Dict[str, Any]:
-        """常驻清理线程：定期删到期的产物源文件。"""
-        if self.artifact_retention_days <= 0:
-            return {"skipped": "disabled"}
-        last: Dict[str, Any] = {}
-        while True:
-            try:
-                last = self.purge_artifacts()
-            except Exception as e:                             # noqa: BLE001
-                last = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
-            if once:
-                return last
-            time.sleep(max(600.0, float(interval)))
 
     # ── 墓碑保留期：删行记录本身也得清，不然 tombstones 表只增不减 ──
     def purge_tombstones(self, days: float = 14.0) -> Dict[str, Any]:
@@ -2510,8 +2425,7 @@ class AsyncDashboard:
         return {"images": self.purge_images(days=days),
                 "bundles": self.purge_bundles(now=None),
                 "panels": self.purge_panels(days=days),
-                "tombstones": self.purge_tombstones(),
-                "artifacts": self.purge_artifacts()}
+                "tombstones": self.purge_tombstones()}
 
     def mount_routes(self, app) -> None:
         """子类钩子：注册项目独有 / 历史兼容路由（在兜底转发之前）。"""
@@ -2529,9 +2443,6 @@ class AsyncDashboard:
         if self.panel_retention_days > 0:
             threading.Thread(target=self.panel_purge_worker, daemon=True,
                              name="panel-purge").start()
-        if self.artifact_retention_days > 0:
-            threading.Thread(target=self.artifact_purge_worker, daemon=True,
-                             name="artifact-purge").start()
         if sync_every and float(sync_every) > 0:
             threading.Thread(target=self.sync_worker,
                              args=(float(sync_every), False, ""),
@@ -2556,15 +2467,6 @@ class AsyncDashboard:
                 pass
             await asyncio.sleep(max(60.0, float(interval)))
 
-    async def _artifact_purge_loop(self, interval: float = PURGE_INTERVAL) -> None:
-        """异步版源文件清理。"""
-        while True:
-            try:
-                await asyncio.to_thread(self.purge_artifacts)
-            except Exception:                                  # noqa: BLE001
-                pass
-            await asyncio.sleep(max(600.0, float(interval)))
-
     async def _panel_purge_loop(self, interval: float = PURGE_INTERVAL) -> None:
         """异步版文字面板清理：到期归档窗口定时删，异常吞掉不影响服务。"""
         while True:
@@ -2582,8 +2484,6 @@ class AsyncDashboard:
         asyncio.create_task(self._bundle_purge_loop())
         if self.panel_retention_days > 0:
             asyncio.create_task(self._panel_purge_loop())
-        if self.artifact_retention_days > 0:
-            asyncio.create_task(self._artifact_purge_loop())
         srv = AsyncHTTPServer(self.host, self.port, self.api().handle)
         await srv.serve_forever()
 
