@@ -69,6 +69,33 @@ class SqliteBackend(StorageBackend):
         conn.row_factory = sqlite3.Row
         return conn
 
+
+    def vacuum(self) -> Dict[str, Any]:
+        """回收已删行占的页（VACUUM 需要独占，走写锁；失败不抛）。
+
+        只 DELETE 不 VACUUM 的话 sqlite 文件只会一直变大不回落——看板里按日
+        归档的面板、图片行每天在删在加，久了 db 就是几倍膨胀。
+        """
+        before = 0
+        try:
+            before = os.path.getsize(self.path)
+        except OSError:
+            pass
+        with self.lock.write():
+            conn = self._conn()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+                conn.commit()
+            finally:
+                conn.close()
+        after = 0
+        try:
+            after = os.path.getsize(self.path)
+        except OSError:
+            pass
+        return {"ok": True, "before": before, "after": after}
+
     # ── 项目表：和 docs/meta 同库，表名按项目前缀区分 ──
     MIGRATIONS_TABLE = (
         "CREATE TABLE IF NOT EXISTS schema_migrations ("
