@@ -1033,6 +1033,30 @@ class AsyncDashboard:
                 out["vacuum"] = {"ok": False, "error": str(e)[:120]}
         return out
 
+    # ── 墓碑保留期：删行记录本身也得清，不然 tombstones 表只增不减 ──
+    def purge_tombstones(self, days: float = 14.0) -> Dict[str, Any]:
+        """删掉超过保留期的墓碑（默认 14 天，`deleted_at` 判定）。
+
+        墓碑用来把「删除」同步给别台，删除事件隔十几天早该传到（同步 60s 一轮），
+        留着只是让表无限长。``days<=0`` 关闭。
+        """
+        if not days or float(days) <= 0:
+            return {"skipped": "disabled", "removed": 0}
+        cutoff = time.time() - float(days) * 86400
+        removed = 0
+        for doc in list(self.storage.list(self.NS_TOMB)):
+            ts = _ts_of(doc.get("deleted_at") or "")
+            if not ts or ts >= cutoff:
+                continue
+            key = "%s/%s/%s" % (doc.get("origin") or "", doc.get("kind") or "",
+                                doc.get("key") or "")
+            try:
+                if self.storage.delete(self.NS_TOMB, key):
+                    removed += 1
+            except Exception:                                  # noqa: BLE001
+                continue
+        return {"removed": removed, "days": float(days)}
+
     def panel_purge_worker(self, interval: float = PURGE_INTERVAL,
                            once: bool = False) -> Dict[str, Any]:
         """常驻清理线程：定期删到期文字面板（``panel_retention_days`` 控制）。"""
@@ -1042,6 +1066,7 @@ class AsyncDashboard:
         while True:
             try:
                 last = self.purge_panels()
+                last["tombstones"] = self.purge_tombstones()
             except Exception as e:                             # noqa: BLE001
                 last = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
             if once:
@@ -2399,7 +2424,8 @@ class AsyncDashboard:
         """子类钩子：``POST /api/v1/purge``。默认清图片 + 到期网页包。"""
         return {"images": self.purge_images(days=days),
                 "bundles": self.purge_bundles(now=None),
-                "panels": self.purge_panels(days=days)}
+                "panels": self.purge_panels(days=days),
+                "tombstones": self.purge_tombstones()}
 
     def mount_routes(self, app) -> None:
         """子类钩子：注册项目独有 / 历史兼容路由（在兜底转发之前）。"""
