@@ -993,6 +993,11 @@ class BundleStore:
 
     def purge_images(self, days: Optional[int] = None,
                      now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """删图：排进写队列（跟写文件同一条单线程，删/写不撞车）。"""
+        return self._writer.submit(self._purge_images_do, days, now)
+
+    def _purge_images_do(self, days: Optional[int] = None,
+                         now: Optional["datetime"] = None) -> Dict[str, Any]:
         """删掉超过保留期的图片（文件 + 登记行）。
 
         保留期默认取 ``self.image_retention_days``，可通过 ``days`` 临时覆盖；
@@ -1044,6 +1049,11 @@ class BundleStore:
 
     def purge_bundle_dirs(self, days: int = 28,
                           now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """按文件时间扫超期解包目录：同样排进写队列。"""
+        return self._writer.submit(self._purge_bundle_dirs_do, days, now)
+
+    def _purge_bundle_dirs_do(self, days: int = 28,
+                              now: Optional["datetime"] = None) -> Dict[str, Any]:
         """按**文件时间**扫掉超期的解包目录（不依赖库里的行）。
 
         网页包正文只在磁盘上：目录里带 ``.extract-meta.json`` 的就是一个解包
@@ -1074,6 +1084,10 @@ class BundleStore:
         return {"days": int(days), "removed": removed, "failed": failed}
 
     def purge_bundles(self, now: Optional["datetime"] = None) -> Dict[str, Any]:
+        """删过期网页包：排进写队列（单线程，删/写串行）。"""
+        return self._writer.submit(self._purge_bundles_do, now)
+
+    def _purge_bundles_do(self, now: Optional["datetime"] = None) -> Dict[str, Any]:
         """删掉已过期的网页包（只有上传时声明了 ``retention_days`` 的才会过期）。
 
         一次性 Blob 传 ``retention_days=1``，第二天新包来之前旧包自动清掉；
