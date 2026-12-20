@@ -220,3 +220,142 @@ def test_purge_bundle_dirs_by_file_time(tmp_path):
     assert got["removed"] == 1
     assert not old_dir.exists()
     assert fresh_dir.exists()
+
+
+# ── 4. store_blob=False 的原始正文 / 写队列 / 活目录保护 ──
+
+def test_store_blob_false_blob_returns_exact_original_bytes(tmp_path):
+    """store_blob=False 时 pull/blob 仍要拿到与 sha256 完全一致的原始字节。"""
+    import hashlib
+    import io
+    import os
+    import zipfile
+    from async_dashboard import AsyncDashboard
+
+    d = AsyncDashboard(MemoryBackend(), role="distributed", server_id="NAS",
+                       bundle_root=str(tmp_path), machine="NAS")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", "<h1>x</h1>")
+    data = buf.getvalue()
+    d.put_bundle("p_bond", data, panel="t__report__20261220", store_blob=False)
+    sha = hashlib.sha256(data).hexdigest()
+    doc = d.storage.list("bundles")[0]
+    assert "zip_b64" not in doc
+    assert doc["sha256"] == sha
+    assert d.bundles.data("p_bond", "t__report__20261220") == data
+    blob = d.bundles.blob(sha)
+    assert blob and blob["data"] == data
+    # 删掉解包出来的散文件，原始字节副本仍在，data/blob 不依赖重打包
+    out = d.bundles._dir(doc["tab"], doc["key2"], doc.get("origin") or "")
+    os.remove(os.path.join(out, "index.html"))
+    assert d.bundles.data("p_bond", "t__report__20261220") == data
+    assert d.bundles.blob(sha) and d.bundles.blob(sha)["data"] == data
+
+
+def test_purge_bundle_dirs_skips_live_bundle(tmp_path):
+    """按文件时间清理只能删孤儿目录，库里仍有行指向的活目录必须跳过。"""
+    import io
+    import os
+    import time
+    import zipfile
+    from async_dashboard import AsyncDashboard
+    from async_dashboard.bundles import EXTRACT_META
+
+    d = AsyncDashboard(MemoryBackend(), role="distributed", server_id="NAS",
+                       bundle_root=str(tmp_path), machine="NAS")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", "<h1>live</h1>")
+    d.put_bundle("p_bond", buf.getvalue(), panel="t__report__20261220",
+                 store_blob=False)
+    doc = d.storage.list("bundles")[0]
+    live = tmp_path / d.bundles._dir(doc["tab"], doc["key2"],
+                                     doc.get("origin") or "")
+    live = tmp_path / live if not live.is_absolute() else live
+    meta = live / EXTRACT_META
+    stale = time.time() - 60 * 86400
+    os.utime(meta, (stale, stale))
+
+    orphan = tmp_path / "p_bond" / "t__report__20261001"
+    orphan.mkdir(parents=True)
+    (orphan / "index.html").write_text("<h1>orphan</h1>", encoding="utf-8")
+    (orphan / EXTRACT_META).write_text("{}", encoding="utf-8")
+    os.utime(orphan / EXTRACT_META, (stale, stale))
+
+    got = d.bundles.purge_bundle_dirs(days=28)
+    assert got["removed"] == 1 and got["skipped_live"] == 1, got
+    assert live.exists() and (live / "index.html").is_file()
+    assert not orphan.exists()
+
+
+def test_purge_bundles_expired_runs_through_writer(tmp_path):
+    """到期网页包删走写队列，不重复提交、不卡死。"""
+    import io
+    import zipfile
+    from async_dashboard import AsyncDashboard
+
+    d = AsyncDashboard(MemoryBackend(), role="main", server_id="main",
+                       bundle_root=str(tmp_path), machine="main")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", "<h1>exp</h1>")
+    d.put_bundle("tmp", buf.getvalue(), retention_days=1, store_blob=False)
+    doc = d.storage.list("bundles")[0]
+    doc["uploaded_at"] = "2026-01-01T00:00:00+0800"
+    doc["expires_at"] = "2026-01-02T00:00:00+0800"
+    d.storage.put("bundles", d.bundles._doc_key(
+        doc["tab"], doc.get("key2") or "", doc.get("origin") or ""), doc)
+    got = d.purge_bundles()
+    assert got["removed"] == 1, got
+    assert d.storage.list("bundles") == []
+
+
+def test_api_store_blob_query_and_json_parsing(tmp_path):
+    """HTTP store_blob 支持 0/false 字符串，不把 "false" 当 truthy。"""
+    import io
+    import zipfile
+    from async_dashboard import AsyncDashboard
+
+    d = AsyncDashboard(MemoryBackend(), bundle_root=str(tmp_path), token="tkn",
+                       role="main", server_id="main")
+    api = d.api()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.html", "<h1>q</h1>")
+    raw = buf.getvalue()
+    got = _get(api, method="POST", path="/api/v1/bundles/q1",
+               query={"store_blob": "0"},
+               headers={"x-dashboard-token": "tkn"},
+               body=raw)
+    assert got.status == 200, got.body
+    doc = d.storage.get("bundles", "q1") or {}
+    assert doc.get("store_blob") is False and "zip_b64" not in doc
+
+    payload = json.dumps({"html": "<html><body>json</body></html>",
+                          "store_blob": "false"}).encode("utf-8")
+    got = _get(api, method="POST", path="/api/v1/bundles/q2",
+               headers={"x-dashboard-token": "tkn",
+                        "content-type": "application/json"},
+               body=payload)
+    assert got.status == 200, got.body
+    doc = d.storage.get("bundles", "q2") or {}
+    assert doc.get("store_blob") is False and "zip_b64" not in doc
+
+
+def test_api_images_purge_and_delete_queued_no_deadlock(tmp_path):
+    """删图/清图都走单写线程：并发调用不会嵌套卡死。"""
+    import threading
+    from async_dashboard import AsyncDashboard
+
+    d = AsyncDashboard(MemoryBackend(), bundle_root=str(tmp_path),
+                       role="main", server_id="main")
+    d.put_images("t1", [("a.png", PNG), ("b.png", PNG)], register=False)
+    out = {}
+    ts = [threading.Thread(target=lambda n=n: out.__setitem__(
+        n, d.bundles.delete_image("t1", n))) for n in ("a.png", "b.png")]
+    for t in ts: t.start()
+    for t in ts: t.join(timeout=5)
+    assert not any(t.is_alive() for t in ts)
+    assert out == {"a.png": True, "b.png": True}
+    assert d.bundles.images("t1") == []
