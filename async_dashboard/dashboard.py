@@ -2436,9 +2436,13 @@ class AsyncDashboard:
         if self.role == "main" and self.image_retention_days > 0:
             threading.Thread(target=self.image_purge_worker, daemon=True,
                              name="image-purge").start()
-        if self.role == "main":
-            threading.Thread(target=self.bundle_purge_worker, daemon=True,
-                             name="bundle-purge").start()
+        # 网页包/文字面板的清理所有角色都跑（同步服务走的是这条 serve()）：
+        # 分布式节点本机 dashboard/bundles 里的一次性包不清就会一直堆着。
+        threading.Thread(target=self.bundle_purge_worker, daemon=True,
+                         name="bundle-purge").start()
+        if self.panel_retention_days > 0:
+            threading.Thread(target=self.panel_purge_worker, daemon=True,
+                             name="panel-purge").start()
         if sync_every and float(sync_every) > 0:
             threading.Thread(target=self.sync_worker,
                              args=(float(sync_every), False, ""),
