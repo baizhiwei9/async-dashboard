@@ -49,13 +49,10 @@ ALLOW_EXT = {".html", ".htm", ".css", ".js", ".mjs", ".json", ".map", ".png",
              ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
              ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico"}
-# ``?blob=1``（``web push`` 内联后的自包含页）允许按附件收的网页扩展名：
-# 只登记成附件行、不建 image 面板，回读按 ``text/html`` 原样给（issue #34）。
-WEB_EXT = {".html", ".htm"}
-DEFAULT_IMAGE_RETENTION_DAYS = 7    # 服务端收到别家图片的默认保留期
+DEFAULT_IMAGE_RETENTION_DAYS = 28   # 服务端收到别家图片的默认保留期（4 周）
 # 上限 31 天：看板要能回看“近 30 天”的按日图片（客户端每天一张），
 # 默认仍是 7 天，只有显式配置（如 precious 主站）才放宽到 31。
-MAX_IMAGE_RETENTION_DAYS = 31
+MAX_IMAGE_RETENTION_DAYS = 28   # 4 周；图片最多留一个月，再大也压到这里
 PURGE_INTERVAL = 3600                # 自动清理扫描间隔（秒）
 EXTRACT_META = ".extract-meta.json"  # 解包落盘标记：记 sha，判断磁盘是否还是这一版
 DEFAULT_BLOB_RETENTION_DAYS = 1      # 一次性 Blob（每天重传）建议保留 1 天
@@ -129,11 +126,34 @@ def _parse_ts(value) -> Optional["datetime"]:
         return None
 
 
-def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS) -> int:
-    """图片保留天数归一：非法值回落默认，负数按默认，**上限 31 天**。
+def _find_image(out_dir: str, rel: str) -> str:
+    """图片在磁盘上的真实路径：先按月份子目录找（新布局），再退回老平铺。"""
+    if not out_dir or not os.path.isdir(out_dir):
+        return ""
+    for ent in sorted(os.listdir(out_dir), reverse=True):
+        if len(ent) == 7 and ent[4] == "-":
+            cand = os.path.join(out_dir, ent, rel)
+            if os.path.isfile(cand):
+                return cand
+    flat = os.path.join(out_dir, rel)
+    return flat if os.path.isfile(flat) else ""
 
-    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。默认仍是一周；
-    需要按日回看一个月的主站（如 precious）显式传 31，超过的压到 31。
+
+def _month_bucket(day: str = "", fallback: Optional["datetime"] = None) -> str:
+    """图片落盘用的月份目录名（``YYYY-MM``）：优先用数据日期，其次收图时间。"""
+    raw = str(day or "").strip()
+    m = re.match(r"^(\d{4})[-/]?(\d{2})", raw)
+    if m:
+        return "%s-%s" % (m.group(1), m.group(2))
+    ref = fallback or datetime.now()
+    return ref.strftime("%Y-%m")
+
+
+def normalize_retention_days(value, default: int = DEFAULT_IMAGE_RETENTION_DAYS) -> int:
+    """图片保留天数归一：非法值回落默认，负数按默认，**上限 28 天（4 周）**。
+
+    ``0`` 是唯一能关掉自动清理的值（明确要留档时用）。默认 4 周；
+    按日回看一个月的主站（如 precious）最多也就是 28 天，超过的压到 28。
     """
     if value in (None, ""):
         return default
@@ -746,7 +766,7 @@ class BundleStore:
     def put_images(self, tab: str, items, *, title: str = "",
                    machine: str = "", server_id: str = "",
                    origin: str = "", watermark: bool = False,
-                   data_date: str = "", blob: bool = False) -> Dict[str, Any]:
+                   data_date: str = "") -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<name>``。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
@@ -777,8 +797,7 @@ class BundleStore:
         for raw_name, data in items:
             rel = _safe_rel(raw_name)
             ext = os.path.splitext(rel)[1].lower()
-            is_web = bool(blob) and ext in WEB_EXT
-            if ext not in IMAGE_EXT and not is_web:
+            if ext not in IMAGE_EXT:
                 raise BundleError("不支持的图片类型：%s" % rel)
             raw = bytes(data or b"")
             if not raw:
@@ -786,13 +805,16 @@ class BundleStore:
             if len(raw) > self.max_image:
                 raise BundleError("图片太大：%s（%d > %d 字节）"
                                   % (rel, len(raw), self.max_image))
-            dest = os.path.join(out, rel)
             key = self._doc_key(tab, rel, owner)
             prev = self.storage.get(NS_IMAGE, key) or {}
+            bucket = str(prev.get("bucket") or "") or _month_bucket(
+                data_date or prev.get("data_date") or "", prev.get("uploaded_at"))
+            dest = os.path.join(out, bucket, rel)
             source_sha = hashlib.sha256(raw).hexdigest()
             # 同一张源图重复收集 / 重复转发：沿用上次结果，不重写文件，也不
             # 重新计时——否则每分钟一次收集会让水印时间和文件 sha 一直变。
-            if prev.get("source_sha256") == source_sha and os.path.isfile(dest):
+            old_path = _find_image(out, rel)
+            if prev.get("source_sha256") == source_sha and old_path:
                 # 内容没变，但这次带了数据日期而旧行没有：补上，别让历史图
                 # 一直显示成“不知道哪天的”。
                 if data_date and str(prev.get("data_date") or "") != data_date:
@@ -808,6 +830,7 @@ class BundleStore:
             os.replace(tmp, dest)
             base = "%s/%s" % (tab, rel)
             doc = {"tab": tab, "name": rel, "size": len(body),
+                   "bucket": bucket,
                    "key": base, "origin": owner or self.local_machine,
                    "sha256": hashlib.sha256(body).hexdigest(),
                    "source_sha256": source_sha,
@@ -816,11 +839,6 @@ class BundleStore:
                    "server_id": str(server_id or ""),
                    "uploaded_at": str(prev.get("uploaded_at") or _now()),
                    "updated_at": _now(), "synced_sha": ""}
-            if is_web:
-                # 网页附件：回读按 text/html 原样给，不按图片渲染、不建 image 面板。
-                # ``web`` 供同步/窗口注册逐文件判断，不靠请求级 blob 一刀切（#87）。
-                doc["mime"] = "text/html; charset=utf-8"
-                doc["web"] = True
             if data_date:
                 doc["data_date"] = str(data_date).strip()
             self.storage.put(NS_IMAGE, key, doc)
@@ -875,10 +893,12 @@ class BundleStore:
             base = self._dir(tab, origin=origin)   # tab 也过 TAB_RE，越界抛 BundleError
         except BundleError:
             return False
-        try:
-            os.remove(os.path.join(base, rel))
-        except OSError:
-            pass
+        found = _find_image(base, rel)
+        for fp in ([found] if found else []):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
         return self.storage.delete(NS_IMAGE, self._doc_key(tab, rel, origin))
 
     def purge_images(self, days: Optional[int] = None,
@@ -1100,8 +1120,7 @@ class BundleStore:
             rel = _safe_rel(name)
         except BundleError:
             return False
-        ext = os.path.splitext(rel)[1].lower()
-        if ext not in IMAGE_EXT and ext not in WEB_EXT:
+        if os.path.splitext(rel)[1].lower() not in IMAGE_EXT:
             return False
         body = bytes(data or b"")
         if not body or len(body) > self.max_image:
@@ -1169,6 +1188,13 @@ class BundleStore:
         full = os.path.realpath(os.path.join(base, safe))
         if not full.startswith(os.path.realpath(base) + os.sep):
             return "", "路径不合法"
+        if not os.path.isfile(full) and os.path.splitext(safe)[1].lower() in IMAGE_EXT:
+            # 图片按月份分桶存：``<tab>/<YYYY-MM>/<文件名>``，URL 仍是老样子
+            found = _find_image(base, safe)
+            if found:
+                full = os.path.realpath(found)
+                if not full.startswith(os.path.realpath(base) + os.sep):
+                    return "", "路径不合法"
         if not os.path.isfile(full):
             return "", "文件不存在"
         return full, ""

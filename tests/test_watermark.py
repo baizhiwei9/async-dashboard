@@ -82,7 +82,8 @@ def test_put_images_stamps_and_dedups_same_source(tmp_path):
     src = _png()
     first = d.put_images("charts", [("a.png", src)])
     doc1 = first["images"][0]
-    with open(tmp_path / "charts" / "a.png", "rb") as f:
+    from async_dashboard.bundles import _find_image
+    with open(_find_image(str(tmp_path / "charts"), "a.png"), "rb") as f:
         body1 = f.read()
     assert doc1["source_sha256"]
     assert doc1["sha256"] != doc1["source_sha256"]
@@ -91,7 +92,7 @@ def test_put_images_stamps_and_dedups_same_source(tmp_path):
     # 同一源字节再来一次：不改文件、不重新计时、sha 不变
     again = d.put_images("charts", [("a.png", src)])
     doc2 = again["images"][0]
-    with open(tmp_path / "charts" / "a.png", "rb") as f:
+    with open(_find_image(str(tmp_path / "charts"), "a.png"), "rb") as f:
         body2 = f.read()
     assert body2 == body1
     assert doc2["sha256"] == doc1["sha256"]

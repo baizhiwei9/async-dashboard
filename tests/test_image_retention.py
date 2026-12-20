@@ -44,26 +44,26 @@ def _backdate(store, tab, name, days_ago):
 # ── 1. 归一 ─────────────────────────────────────────────────
 
 def test_retention_days_normalized():
-    assert normalize_retention_days(None) == DEFAULT_IMAGE_RETENTION_DAYS == 7
+    assert normalize_retention_days(None) == DEFAULT_IMAGE_RETENTION_DAYS == 28
     assert normalize_retention_days(3) == 3
     assert normalize_retention_days("5") == 5
-    assert MAX_IMAGE_RETENTION_DAYS == 31                                 # 能回看一个月
-    assert normalize_retention_days(MAX_IMAGE_RETENTION_DAYS + 23) == 31  # 超过压到上限
+    assert MAX_IMAGE_RETENTION_DAYS == 28                                 # 4 周（一个月）
+    assert normalize_retention_days(MAX_IMAGE_RETENTION_DAYS + 23) == 28  # 超过压到上限
     assert normalize_retention_days(0) == 0                              # 关掉
-    assert normalize_retention_days(-3) == 7                             # 负数回落默认
-    assert normalize_retention_days("oops") == 7
+    assert normalize_retention_days(-3) == 28                            # 负数回落默认
+    assert normalize_retention_days("oops") == 28
 
 
 def test_dashboard_default_env_and_param(monkeypatch):
-    assert AsyncDashboard(MemoryBackend()).image_retention_days == 7
+    assert AsyncDashboard(MemoryBackend()).image_retention_days == 28
     monkeypatch.setenv("ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS", "2")
     assert AsyncDashboard(MemoryBackend()).image_retention_days == 2
     assert AsyncDashboard(MemoryBackend(), image_retention_days=5) \
         .image_retention_days == 5                                    # 参数压过环境
-    assert AsyncDashboard(MemoryBackend(), image_retention_days=30) \
-        .image_retention_days == 30                                   # 30 天可用
+    assert AsyncDashboard(MemoryBackend(), image_retention_days=21) \
+        .image_retention_days == 21                                   # 3 周可用
     assert AsyncDashboard(MemoryBackend(), image_retention_days=90) \
-        .image_retention_days == 31                                   # 超上限压到 31
+        .image_retention_days == 28                                   # 超上限压到 28（4 周）
 
 
 # ── 2. 清理 ─────────────────────────────────────────────────
@@ -76,8 +76,10 @@ def test_purge_removes_expired_only(tmp_path):
     assert got["removed"] == 1 and got["kept"] == 1 and got["days"] == 7
     names = {d["name"] for d in store.images("t1")}
     assert names == {"fresh.png"}
-    assert not (tmp_path / "t1" / "old.png").exists()
-    assert (tmp_path / "t1" / "fresh.png").exists()
+    # 图片按月分桶：<tab>/<YYYY-MM>/<文件名>
+    from async_dashboard.bundles import _find_image
+    assert not _find_image(str(tmp_path / "t1"), "old.png")
+    assert _find_image(str(tmp_path / "t1"), "fresh.png")
 
 
 def test_purge_disabled_keeps_everything(tmp_path):

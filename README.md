@@ -645,14 +645,15 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 `retry list / run / clear` 可以看和催；文件没了或超过 8 次判 `dead`。
 `GET /api/v1/write-status` 能查服务端此刻忙不忙。
 
-### 服务端保留期：最多一周，到期自动删
+### 服务端保留期：最多 4 周，到期自动删
 
 别人推上来的图片不长期占盘：主 Server 每小时扫一次 `images`，把超过保留期的
-**文件 + 登记行一起删**。
+**文件 + 登记行一起删**。图片按月份分桶存：`<tab>/<YYYY-MM>/<文件名>`（URL 与
+登记的逻辑 `name` 不变，老平铺文件照样能读、能删）。
 
 | 项 | 值 |
 |---|---|
-| 默认 / 上限 | **7 天**（配 8、30 也只按 7 算） |
+| 默认 / 上限 | **28 天（4 周）**（配 30、90 也只按 28 算） |
 | 关掉 | 填 `0`（不推荐） |
 | 配置 | `--image-retention-days` > `ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS` > `center.image_retention_days` |
 | 手动清 | `POST /api/v1/images/purge`（要 admin token）或 `image purge` |

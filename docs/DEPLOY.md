@@ -141,12 +141,13 @@ python -m async_dashboard status                        # 今天同步成功没�
 
 ## 五、图片保留期（服务端自动清理）
 
-别人推上来的图片**最多留一周**，由主 Server 自己清，不靠外部定时任务：
+别人推上来的图片**最多留 4 周**，由主 Server 自己清，不靠外部定时任务。
+图片按月份分桶落盘：`<tab>/<YYYY-MM>/<文件名>`（逻辑 `name`/URL 不变，老文件仍可读）：
 
 | 项 | 值 |
 |---|---|
-| 默认保留 | **7 天** |
-| 上限 | **7 天**（填 8/30 这类也会被压到 7，不会悄悄留更久） |
+| 默认保留 | **28 天（4 周）** |
+| 上限 | **28 天**（填 30/90 这类也会被压到 28，不会悄悄留更久） |
 | 关掉自动清理 | 填 `0`（不推荐；只在需要留档时用） |
 | 扫描频率 | 每小时一次，启动后先扫一遍 |
 | 清理范围 | 文件 + `images` 登记行一起删；没有时间戳的旧数据不删 |
@@ -156,10 +157,10 @@ python -m async_dashboard status                        # 今天同步成功没�
 
 ```bash
 python -m async_dashboard serve --role main --image-retention-days 7
-ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS=7          # 环境变量
+ASYNC_DASHBOARD_IMAGE_RETENTION_DAYS=28         # 环境变量（4 周）
 ```
 ```json
-{"center": {"image_retention_days": 7}}
+{"center": {"image_retention_days": 28}}
 ```
 
 手动立即清理（运维口，需 admin token）：
