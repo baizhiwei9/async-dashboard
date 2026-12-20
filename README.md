@@ -436,9 +436,12 @@ value 不一定是压缩包，以下几种形态都收（**按内容识别，不
 | GET | `/assets/private/<tab>/<path>` | 老页面引图路径兼容（见下） |
 | DELETE | `/api/v1/bundles/<tab>` | 删掉 |
 
-**内容落库、可从库恢复**：解包后的 zip 本体以 `zip_b64` 存进存储（SQLite/快照），
-磁盘上另写 `.extract-meta.json` 记 sha。容器重启、临时盘被清后，`/files/bundles/...`
-第一次访问会按库里的这一份自动重新解包，tab 页不会变成 404。
+**落库可选（默认只落磁盘）**：主站收包时客户端默认传 `store_blob=False`，
+解包后的原始字节副本落在解包目录的 `.bundle-body`，库里只留元数据（`sha256` /
+`entry` / `store_blob=false`），不写 `zip_b64`。需要「容器重启、临时盘被清后还能
+按库恢复」的包，显式传 `store_blob=True`，本体才以 `zip_b64` 存进存储（SQLite/快照），
+磁盘上另写 `.extract-meta.json` 记 sha；重启后 `/files/bundles/...` 第一次访问
+会按库里的这一份自动重新解包，tab 页不会变成 404。
 
 **老页面引图路径**：业务页常写 `assets/private/<task_key>/<文件名>`（如
 `house_watch_chart/house_watch_latest-2.png`）。两种写法都兼容：
@@ -648,19 +651,36 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 ### 网页包正文只在磁盘（默认 `store_blob=False`）
 
 **主站收包默认只落文件**：`push_bundle_sync` 默认 `store_blob=False`（HTTP
-`?store_blob=0`），主站解包到 `<bundle_root>/<origin>/<tab>/<key2>/` 后，库里那
-行只有元数据（`sha256` / `entry` / `store_blob=false`），**不写 `zip_b64`**；
-页面用 iframe 指向 `/files/bundles/...` 这个静态文件，正文不进库、不占库表写锁。
-`sync_bundles_once` 需要本体时现场按目录打 zip，内容不变 sha 就不变。
+`?store_blob=0` 或 JSON `{"store_blob": false}`），主站解包到
+`<bundle_root>/<origin>/<tab>/<key2>/` 后，库里那行只有元数据（`sha256` / `entry` /
+`store_blob=false`），**不写 `zip_b64`**；同时把上传的**原始字节**原子写入解包目录的
+`.bundle-body`。页面用 iframe 指向 `/files/bundles/...` 这个静态文件，正文不进库、
+不占库表写锁；`sync_bundles_once` / `/api/v1/blobs/<sha>` 需要本体时读这份原始字节，
+摘要与 `sha256` 完全一致（不再现场重打包导致 sha 变化）。只有老数据缺原字节时才
+按解包目录做固定时间戳/顺序的 zip 兜底。
 
 需要「容器重启、临时盘被清后还能按库恢复」的包，显式传 `store_blob=True`。
 
 **落盘写在写队列里**：`BundleStore._writer`（`WriteQueue`）是**单个写线程**，
-所有解包/写图片都排这一队顺序写——多个 task 同时推只排队，不会各自抢磁盘 IO。
+所有解包/写图片/删除都排这一队顺序写——多个 task 同时推只排队，不会各自抢磁盘 IO。
 `GET /api/v1/write-status` 的 `writer` 字段能看 `pending/done`。
 
 **清理按文件时间也会扫**：`purge_bundle_dirs(days)` 扫 `.extract-meta.json`
-超期的解包目录直接删（库里那行丢了也不怕），和按行到期删（`purge_bundles`）一起跑。
+超期的解包目录，但**库里仍有 bundle 行指向的活目录会跳过**（`skipped_live`），
+只清理库行丢失后的孤儿目录；和按行到期删（`purge_bundles`）一起跑。
+
+### 文字面板保留期：按日归档窗口自动清理
+
+`kind=html/markdown` 且 `meta.data_date` / `meta.date` 超过保留期（默认 30 天）的
+文字面板会被 `purge_panels` 删除并写 tombstone（`keep`/`pinned` 不动；图片、iframe、
+htmlzip、embed、template、table/metrics 等不归它管；没有显式日期、只靠
+`updated_at` 的常驻窗口绝不删）。墓碑默认保留 14 天后由 `purge_tombstones` 清理。
+
+| 项 | 值 |
+|---|---|
+| 默认 | 30 天（`--panel-retention-days` / `ASYNC_DASHBOARD_PANEL_RETENTION_DAYS` / `center.panel_retention_days`） |
+| 关掉 | 填 `0` |
+| 手动清 | `POST /api/v1/panels/purge[?days=N]`（要 admin token） |
 
 ### 服务端保留期：最多 4 周，到期自动删
 

@@ -40,7 +40,8 @@ from .webpage import pack_webpage
 
 CONFIG_KEYS = ("storage", "role", "server_id", "upstream", "token", "host", "port",
                "title", "sync_timeout", "machine", "client_id", "client_secret",
-               "password", "image_retention_days", "write_retry_after",
+               "password", "image_retention_days", "panel_retention_days",
+               "write_retry_after",
                "machine_tokens", "sync_mode", "allow_ingest", "pull_origins",
                "allowed_machines")
 
@@ -72,6 +73,7 @@ def build_dashboard(args) -> AsyncDashboard:
     for k, sk in (("upstream", "url"), ("token", "token"), ("password", "password"),
                   ("client_id", "client_id"), ("client_secret", "client_secret"),
                   ("image_retention_days", "image_retention_days"),
+                  ("panel_retention_days", "panel_retention_days"),
                   ("write_retry_after", "write_retry_after")):
         if not cfg.get(k) and sec.get(sk):
             cfg[k] = sec[sk]
@@ -160,7 +162,10 @@ def main(argv=None) -> int:
                         help="看板口令（配了就要登录才能看，读接口也要 Cookie）")
         sp.add_argument("--image-retention-days", dest="image_retention_days",
                         type=int, default=None,
-                        help="服务端图片保留天数（默认 7，上限 7；0=关掉自动清理）")
+                        help="服务端图片保留天数（默认 28，上限 28；0=关掉自动清理）")
+        sp.add_argument("--panel-retention-days", dest="panel_retention_days",
+                        type=int, default=None,
+                        help="服务端文字面板保留天数（默认 30；0=关掉自动清理）")
         sp.add_argument("--write-retry-after", dest="write_retry_after",
                         type=int, default=None,
                         help="写文件忙时让客户端等多少秒再来（默认 300）")
