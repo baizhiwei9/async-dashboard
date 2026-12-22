@@ -233,9 +233,14 @@ with lock.write():  # 写写互斥、读写互斥
 | `MemoryBackend` | 默认，进程内，零依赖，重启清空 |
 | `FileBackend` | 单 JSON 快照 + 跨进程锁，重启不丢，数据量小 |
 | `backends.sqlite.SqliteBackend` | 可选，给需要真正落库的子类 |
+| `backends.mysql.MysqlBackend` | 可选，MySQL/MariaDB（`pymysql` 驱动）；规格 `mysql://user:pw@host:3306/db` |
 
 选择权在子类：`AsyncDashboard(storage=FileBackend("/var/lib/dash/dash.json"))`。
 框架本身不创建任何数据库文件。
+
+切库（SQLite → MySQL，只改配置）：`ASYNC_DASHBOARD_STATE=mysql://app:pw@127.0.0.1:3306/precious?charset=utf8mb4`
+（precious 页面的 `pages_service.sh` 从 `~/.config/stock-dashboard/db.env` 读 `PAGES_PRECIOUS_STATE`）。
+搬家脚本：`python3 migrate_backend.py --src sqlite:/path/precious.db --dst 'mysql://...'`（幂等，可先 `--dry-run`）。
 
 ## 范本样
 

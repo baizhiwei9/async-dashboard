@@ -265,6 +265,7 @@ def backend_from_spec(spec: Any) -> StorageBackend:
     - None / "" / "memory" → MemoryBackend
     - "file:/path/x.json"  → FileBackend
     - "sqlite:/path/x.db"  → SqliteBackend（需要可选模块）
+    - "mysql://user:pw@host:3306/db" → MysqlBackend（需要 pymysql）
     - 已是 StorageBackend  → 原样返回
     """
     if isinstance(spec, StorageBackend):
@@ -277,6 +278,12 @@ def backend_from_spec(spec: Any) -> StorageBackend:
     if s.startswith("sqlite:"):
         from .backends.sqlite import SqliteBackend
         return SqliteBackend(s[7:])
+    if s.startswith("mysql://") or s.startswith("mariadb://"):
+        from .backends.mysql import MysqlBackend
+        return MysqlBackend(s)
+    if s.startswith("mysql:") or s.startswith("mariadb:"):
+        from .backends.mysql import MysqlBackend
+        return MysqlBackend("mysql://" + s.split(":", 1)[1])
     # 裸路径按文件后端处理（后缀 .db 视为 sqlite）
     if s.endswith(".db"):
         from .backends.sqlite import SqliteBackend
