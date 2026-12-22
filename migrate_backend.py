@@ -39,6 +39,20 @@ def _rows_from_mysql(be) -> list:
     return [(r["ns"], r["k"], r["doc"]) for r in rows]
 
 
+def _rows_from_file(path: str) -> list:
+    try:
+        with open(path, encoding="utf-8") as f:
+            snap = json.load(f)
+    except FileNotFoundError:
+        return []
+    data = snap.get("data") if isinstance(snap, dict) else {}
+    rows = []
+    for ns, items in sorted((data or {}).items()):
+        for key, doc in sorted((items or {}).items()):
+            rows.append((ns, key, json.dumps(doc, ensure_ascii=False)))
+    return rows
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__ or "")
     ap.add_argument("--src", required=True, help="源：sqlite:/path.db | file:/path.json | mysql://...")
@@ -53,13 +67,16 @@ def main(argv=None) -> int:
 
     if src_spec.startswith("sqlite:"):
         rows = _rows_from_sqlite(src_spec[7:])
+    elif src_spec.startswith("file:"):
+        rows = _rows_from_file(src_spec[5:])
     else:
         rows = _rows_from_mysql(backend_from_spec(src_spec))
 
-    print(f"[migrate] 源 {len(rows)} 条（{src_spec.split('?')[0]}）", flush=True)
+    sys.stdout.write(f"[migrate] 源 {len(rows)} 条（{src_spec.split('?')[0]}）\n")
+    sys.stdout.flush()
     if a.dry_run:
         from collections import Counter
-        print("[migrate] 预演：", dict(Counter(r[0] for r in rows)))
+        sys.stdout.write("[migrate] 预演： %s\n" % dict(Counter(r[0] for r in rows)))
         return 0
 
     dst = backend_from_spec(dst_spec)
@@ -72,8 +89,10 @@ def main(argv=None) -> int:
         dst.put(ns, key, obj)
         n += 1
         if n % 50 == 0:
-            print(f"[migrate] {n}/{len(rows)}", flush=True)
-    print(f"[migrate] 写入 {n} 条 → {dst_spec.split('?')[0]}；dst revision={dst.revision()}")
+            sys.stdout.write(f"[migrate] {n}/{len(rows)}\n")
+            sys.stdout.flush()
+    sys.stdout.write(
+        f"[migrate] 写入 {n} 条 → {dst_spec.split('?')[0]}；dst revision={dst.revision()}\n")
     return 0
 
 

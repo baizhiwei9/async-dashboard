@@ -146,7 +146,7 @@ class MysqlBackend(StorageBackend):
                     "INSERT INTO meta(k, v) VALUES('revision', '1') "
                     "ON DUPLICATE KEY UPDATE v = CAST(v AS UNSIGNED) + 1")
             conn.commit()
-        except Exception:
+        except Exception:                               # noqa: BLE001
             conn.rollback()
             raise
 
@@ -206,7 +206,7 @@ class MysqlBackend(StorageBackend):
                         "ON DUPLICATE KEY UPDATE v = CAST(v AS UNSIGNED) + 1")
             conn.commit()
             return bool(n)
-        except Exception:
+        except Exception:                               # noqa: BLE001
             conn.rollback()
             raise
 
@@ -251,7 +251,7 @@ class MysqlBackend(StorageBackend):
                 n = int(cur.rowcount or 0)
             conn.commit()
             return n
-        except Exception:
+        except Exception:                               # noqa: BLE001
             conn.rollback()
             raise
 
@@ -267,7 +267,7 @@ class MysqlBackend(StorageBackend):
                 n = int(cur.rowcount or 0)
             conn.commit()
             return n
-        except Exception:
+        except Exception:                               # noqa: BLE001
             conn.rollback()
             raise
 
