@@ -473,3 +473,18 @@ def test_hidden_task_key_not_rendered():
     html = render_dashboard(_state(tabs))
     assert "xq_watch__report" not in html
     assert "北向方向估算" in html
+
+
+def test_predict_is_own_top_level_type():
+    """概率回补报告独立成「预测回补」顶层 tab，不落进其他。"""
+    from async_dashboard.render import TYPE_ORDER, TYPE_TITLES, _panel_type, _tab_type
+    assert "predict" in TYPE_ORDER
+    assert TYPE_TITLES["predict"] == "预测回补"
+    tab = {"id": "p_predict", "title": "预测回补", "machine": "coze",
+           "meta": {"section": "predict", "tasks": ["predict_backfill_daily"]}}
+    assert _tab_type(tab) == "predict"
+    assert _panel_type({"title": "涨跌概率回补调优日报",
+                        "meta": {"task": "predict_backfill_daily"}}, tab) == "predict"
+    assert _panel_type({"title": "涨跌概率回补调优日报", "meta": {}}, tab) == "predict"
+    assert _panel_type({"title": "随便什么", "meta": {}},
+                       {"id": "p_predict"}) == "predict"

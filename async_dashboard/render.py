@@ -1309,7 +1309,9 @@ TYPE_ORDER = (
     "realestate", "industry", "stock", "allocation", "bond", "credit", "macro",
     "fiscal",
               "liquidity",
-              "factor", "futures", "image", "overview", "misc")
+              "factor", "futures",
+              # 2026-12-24：涨跌概率回补调优日报独立成「预测回补」顶层 tab。
+              "predict", "image", "overview", "misc")
 TYPE_TITLES = {"intraday": "盘中",
                "realestate": "地产", "industry": "行业",
                "stock": "股票", "bond": "债券",
@@ -1322,7 +1324,8 @@ TYPE_TITLES = {"intraday": "盘中",
                # 2026-12-07 用户要求：选股类单独成「资产配置」，股票 tab 只管指数。
                "allocation": "资产配置",
                "liquidity": "流动性", "factor": "因子",
-               "futures": "期货", "image": "我的图片", "overview": "总览",
+               "futures": "期货", "predict": "预测回补",
+               "image": "我的图片", "overview": "总览",
                "misc": "其他"}
 TYPE_RANK = {k: i for i, k in enumerate(TYPE_ORDER)}
 
@@ -1350,6 +1353,9 @@ _SECTION_ALIASES = {
     "factor": "factor", "因子": "factor",
     "futures": "futures", "future": "futures", "commodity": "futures",
     "期货": "futures",
+    # 2026-12-24：概率回补/校准报告单独成「预测回补」tab
+    "predict": "predict", "predict_backfill": "predict",
+    "预测回补": "predict", "回补调优": "predict",
     "image": "image", "images": "image", "upload": "image", "图片": "image",
     "overview": "overview", "总览": "overview",
     "misc": "misc", "other": "misc", "其他": "misc", "private": "misc",
@@ -1365,6 +1371,7 @@ _TASK_TYPES = {
     "tda_spd": "allocation", "xi_d_rrg": "allocation",
     # 2026-12-17：行业层任务归「行业」tab
     "industry_matrix": "industry",
+    "predict_backfill_daily": "predict",
     "bond_three_factor": "bond",
     "term_premium": "bond",
     # 信用线整体归「信用」tab（2026-12-07 用户要求拆分）
@@ -1405,6 +1412,7 @@ _TITLE_TYPE_RULES = (
      "liquidity"),
     (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
     (("期货", "原油", "商品", "基差"), "futures"),
+    (("预测回补", "回补调优", "回补"), "predict"),
     (("因子", "factor"), "factor"),
     (("选股", "买点", "备选池", "弃选池", "自选股", "实盘", "吸筹",
       "资产配置"), "allocation"),
