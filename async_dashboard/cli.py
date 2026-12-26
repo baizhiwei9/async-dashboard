@@ -9,6 +9,7 @@
     python -m async_dashboard push   --url http://main:8790 --token x --file payload.json
     python -m async_dashboard image  push --url http://main:8790 --tab t --file a.png
     python -m async_dashboard bundle push --url http://main:8790 --tab t --file r.zip
+    python -m async_dashboard archive push /path/code.tar.gz --url http://main:8790 --token x
     python -m async_dashboard settings                     # 看配置从哪读、有哪些键
     python -m async_dashboard demo   --out demo.html      # 生成一页演示看板
 
@@ -31,6 +32,9 @@ import urllib.parse
 from typing import Any, Dict
 
 from . import settings
+from .archive_sync import (DEFAULT_CHUNK_SIZE, DEFAULT_TASK, ArchiveError,
+                           list_archives, pull_archive, push_archive,
+                           resolve_archive_token)
 from .client import DashboardClient
 from .dashboard import AsyncDashboard
 from .bundles import BundleError
@@ -288,6 +292,22 @@ def main(argv=None) -> int:
     sp.add_argument("--expect-sha256", dest="expect_sha256", default="",
                     help="get 时按上传返回的 sha256 核对（宿主注入会不等，会标注）")
 
+    sp = sub.add_parser("archive", help="压缩包大文件：自动切片上传 / 校验 / 拉回重组")
+    add_common(sp)
+    sp.add_argument("action", nargs="?", default="push",
+                    choices=["push", "pull", "list"])
+    sp.add_argument("target", nargs="?", default="",
+                    help="push 的本地压缩包路径 / pull 的远端压缩包名")
+    sp.add_argument("--url", default="", help="服务端地址（默认 center.url / PRECIOUS_URL）")
+    sp.add_argument("--task", default=DEFAULT_TASK, help="远端 task_key（默认 archives）")
+    sp.add_argument("--name", default="", help="push 时覆盖远端文件名")
+    sp.add_argument("--chunk-size", dest="chunk_size", type=int,
+                    default=DEFAULT_CHUNK_SIZE,
+                    help="分片大小字节数（默认 8MiB；网关单请求约 16MB）")
+    sp.add_argument("--dest", default=".", help="pull 保存目录")
+    sp.add_argument("--extract", action="store_true",
+                    help="pull 后解压 .tar/.tar.gz/.tgz")
+
     sp = sub.add_parser("push", help="推一条消息或一批事实行")
     sp.add_argument("--url", required=True)
     sp.add_argument("--token", default="")
@@ -534,6 +554,69 @@ def main(argv=None) -> int:
                     or "html" in str(i.get("mime") or "").lower()]
             got = {"ok": got.get("ok", True), "key": args.tab, "count": len(rows),
                    "pages": rows}
+        print(json.dumps(got, ensure_ascii=False, indent=2))
+        return 0 if got.get("ok") else 1
+
+    if args.cmd == "archive":
+        sec = settings.center() if not (args.url and args.token) else {}
+        url = args.url or sec.get("url", "") or os.environ.get("PRECIOUS_URL", "")
+        if not url:
+            print("archive 需要 --url（或 center.url / PRECIOUS_URL）", file=sys.stderr)
+            return 2
+        token = args.token or sec.get("token", "") or resolve_archive_token(config_path=args.config)
+        client = DashboardClient(url, token, timeout=120.0,
+                                 server_id=args.server_id or "",
+                                 client_id=args.client_id or sec.get("client_id", ""),
+                                 client_secret=args.client_secret
+                                 or sec.get("client_secret", ""))
+        def progress(ev):
+            kind = ev.get("type")
+            if kind == "start":
+                print("文件: %s\n大小: %d 字节  分片: %d x %d 字节\n整包 sha256: %s"
+                      % (ev["archive"], ev["total_size"], ev["parts"],
+                         ev["chunk_size"], ev["total_sha256"]),
+                      file=sys.stderr, flush=True)
+            elif kind == "part":
+                print("[%d/%d] %s (%d 字节) ..." % (ev["index"], ev["total"],
+                                                   ev["name"], ev["size"]),
+                      file=sys.stderr, flush=True)
+            elif kind == "manifest":
+                print("上传清单 %s (%d 字节) ..." % (ev["name"], ev["size"]),
+                      file=sys.stderr, flush=True)
+            elif kind == "pull_start":
+                print("下载 %s -> %s (%d 分片 / %d 字节)"
+                      % (ev["archive"], ev["dest"], ev["parts"], ev["total_size"]),
+                      file=sys.stderr, flush=True)
+            elif kind == "pull_part":
+                print("[%d/%d] %s (%d 字节) ..." % (ev["index"], ev["total"],
+                                                   ev["name"], ev["size"]),
+                      file=sys.stderr, flush=True)
+            elif kind == "extract":
+                print("解压到 %s ..." % ev["target"], file=sys.stderr, flush=True)
+            elif kind == "extract_skipped":
+                print(ev["reason"], file=sys.stderr, flush=True)
+        act = args.action or "push"
+        try:
+            if act == "push":
+                if not args.target:
+                    print("push 需要本地压缩包路径", file=sys.stderr)
+                    return 2
+                got = push_archive(client, args.target, task=args.task,
+                                   name=args.name, chunk_size=args.chunk_size,
+                                   progress=progress)
+            elif act == "pull":
+                remote = args.target or args.name
+                if not remote:
+                    print("pull 需要远端压缩包名", file=sys.stderr)
+                    return 2
+                got = pull_archive(client, remote, dest=args.dest, task=args.task,
+                                   extract=args.extract, progress=progress)
+            else:
+                got = list_archives(client, task=args.task)
+        except ArchiveError as e:
+            print(json.dumps({"ok": False, "error": str(e)},
+                             ensure_ascii=False, indent=2))
+            return 1
         print(json.dumps(got, ensure_ascii=False, indent=2))
         return 0 if got.get("ok") else 1
 

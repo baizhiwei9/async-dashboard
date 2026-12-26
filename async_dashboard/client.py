@@ -465,6 +465,31 @@ class DashboardClient:
                                "主体内容不变，可直接 iframe。要按原文核验请比对二进制资源。")
         return out
 
+    def fetch_image_sync(self, tab: str, name: str, timeout: float = 180.0) -> Dict[str, Any]:
+        """按 ``GET /api/v1/images/<tab>/<name>`` 取回原始字节（图片/附件/分片）。
+
+        返回 ``{ok, key, name, data, bytes, sha256, content_type}``；错误语义与
+        :meth:`_request` 一致（404 → ``unsupported``，401 → ``auth_failed``）。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        import hashlib
+        path = "/api/v1/images/%s/%s" % (urllib.parse.quote(str(tab or ""), safe=""),
+                                         urllib.parse.quote(str(name or ""), safe=""))
+        req = urllib.request.Request(self.base + path, method="GET",
+                                     headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=max(float(timeout), 15.0)) as r:
+                data = r.read()
+                ctype = str(r.headers.get("Content-Type") or "")
+        except urllib.error.HTTPError as e:
+            return self._http_error(e, "image")
+        except Exception as e:                                    # noqa: BLE001
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+        return {"ok": True, "key": tab, "name": name, "data": data,
+                "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                "content_type": ctype}
+
     def push_images_sync(self, tab: str, files, *,
                          title: str = "", panel: str = "") -> Dict[str, Any]:
         """一次推多张图；逐张调 :meth:`push_image_sync`，返回汇总。
