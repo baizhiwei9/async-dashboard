@@ -622,6 +622,47 @@ inlined:{css,js,img,css_url}, missing:[…]}}`；`missing` 是没找到的资源
 `injected_by_host: true` 并给 `hint`，主体内容不变；要按原文核验请比对二进制资源
 （图片/zip 这类不会被注入，md5 一致）。
 
+### 大压缩包分片同步（archive）
+
+网关单请求体上限约 16MB，100MB 以上的代码/数据压缩包不能整包直传。`archive`
+一条命令完成**自动切片 → 上传 → 逐片校验 → 上传并回读清单**，接收端按清单
+**逐片校验 → 整包校验 → 原子重组**，可选解压 tar：
+
+```bash
+# 发送端：文件仍按原样命名；默认 8MiB 一片，任务 key 是 archives
+python -m async_dashboard archive push /path/to/code-20261226.tar.gz \
+    --url https://precious.coze.site --token "$PRECIOUS_TOKEN"
+
+# 接收端：先拿 <archive>.manifest.json，再逐片拉回并校验
+python -m async_dashboard archive pull code-20261226.tar.gz \
+    --url https://precious.coze.site --token "$PRECIOUS_TOKEN" \
+    --dest /root/work/incoming --extract
+
+# 看远端有哪些文件（需要 token）
+python -m async_dashboard archive list --url https://precious.coze.site \
+    --token "$PRECIOUS_TOKEN" --task archives
+```
+
+协议（走媒体服务的 `/api/v1/images/<task_key>`，分片名只含 ASCII）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/v1/images/<task_key>?name=<archive>.part00000` | 原始分片字节 |
+| POST | `/api/v1/images/<task_key>?name=<archive>.manifest.json` | 最后上传的清单 |
+| GET | `/api/v1/images/<task_key>/<文件名>` | 回读分片/清单 |
+| GET | `/api/v1/images/<task_key>` | 列表（需 token） |
+
+清单记录 `total_size` / `total_sha256` / `chunk_size` / 每个分片的
+`{name, size, sha256}`。上传每片都核对服务端回执的 sha256 与大小，清单上传后
+再回读一次核对；只有清单出现后接收端才会开始拉，不会把半截包当完整包。
+拉回时逐片核对、整包再核，写临时文件成功后原子替换；`--extract` 只处理
+`.tar/.tar.gz/.tgz`，拒绝绝对路径、`..` 穿越、链接与非常规文件。
+
+`--chunk-size` 可调（256KiB ~ 12MiB，默认 8MiB）；token 解析顺序为
+`--token` > `center.token` > `ARCHIVE_SYNC_TOKEN` / `PRECIOUS_API_TOKEN` /
+`PRECIOUS_SYNC_SECRET` > 仓外 `secrets.json` 的 `precious_sync.secret`。
+目标服务需能按 ASCII 文件名存任意二进制（`precious-server` 的图片接口即可）。
+
 ### tab key 已存在：回告「本地已有」+ 飞书提醒
 
 写 bundle / 图片 / 标签时，服务端只看 **tab key**（不看标题）判断是否已有：
