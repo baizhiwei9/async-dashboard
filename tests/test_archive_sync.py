@@ -232,6 +232,22 @@ def test_extract_rejects_path_traversal(tmp_path):
     assert not (tmp_path / "escape.txt").exists()
 
 
+def test_extract_allows_dot_root_entry(tmp_path):
+    """`tar -czf x.tar.gz -C dir .` 会带 `.` 与 `./file` 条目，不应被当成越界。"""
+    src = tmp_path / "payload.bin"
+    src.write_bytes(b"hello")
+    arc = tmp_path / "dot-root.tar.gz"
+    with tarfile.open(arc, "w:gz") as tf:
+        root = tarfile.TarInfo(".")
+        root.type = tarfile.DIRTYPE
+        tf.addfile(root)
+        tf.add(str(src), arcname="./payload.bin")
+
+    target = tmp_path / "out"
+    archive_sync._safe_extract_tar(str(arc), str(target))
+    assert (target / "payload.bin").read_bytes() == b"hello"
+
+
 def test_cli_archive_push_pull(media, tmp_path, capsys):
     arc, payload = _make_tar_gz(tmp_path, size=300 * 1024)
     rc = cli.main(["archive", "push", str(arc), "--url", media,

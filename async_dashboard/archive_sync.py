@@ -242,6 +242,12 @@ def _safe_extract_tar(archive_path: str, target: str) -> None:
         for member in tf.getmembers():
             raw = str(member.name or "").replace("\\", "/")
             norm = os.path.normpath(raw)
+            # `tar -czf x.tar.gz -C dir .` 会带 `.` / `./xx` 这类根目录条目，属正常
+            # 打包形态；跳过根目录条目本身，其余路径再做越界校验。
+            if raw in (".", "./"):
+                if member.isdir():
+                    continue
+                raise ArchiveError("压缩包里有非法路径，拒绝解压：%s" % member.name)
             if (raw.startswith("/") or os.path.isabs(raw) or norm in (".", "..")
                     or norm.startswith("../")):
                 raise ArchiveError("压缩包里有越界路径，拒绝解压：%s" % member.name)
