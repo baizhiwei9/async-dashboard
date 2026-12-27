@@ -700,7 +700,7 @@ class AsyncDashboard:
                    register: bool = True, order: int = 5,
                    height: str = "", panel: str = "",
                    machine: str = "", data_date: str = "",
-                   blob: bool = False) -> Dict[str, Any]:
+                   blob: bool = False, raw: bool = False) -> Dict[str, Any]:
         """落一组图片并（默认）注册图片窗口。
 
         与 :meth:`put_bundle` 的区别：**不要求 HTML 入口页**，专门给「任务只产图」
@@ -717,6 +717,8 @@ class AsyncDashboard:
 
         ``blob=True``（``web push`` 用）：允许收 ``.html/.htm`` 附件，按附件登记、
         **不注册图片窗口**、不打水印；回读按 ``text/html`` 原样给（issue #34）。
+        ``raw=True``（归档分片/清单用）：任意扩展名按原始附件收，平铺落盘、
+        不打水印、不注册图片窗口。
         """
         items = list(files.items()) if isinstance(files, dict) else list(files or [])
         if panel and len(items) > 1:
@@ -727,8 +729,9 @@ class AsyncDashboard:
                                        machine=owner,
                                        server_id=self.server_id,
                                        origin=owner,
-                                       watermark=not blob,
-                                       data_date=data_date, blob=blob)
+                                       watermark=not blob and not raw,
+                                       data_date=data_date, blob=blob,
+                                       raw=raw)
         # 网页附件只登记附件行、不当图片窗口：渲染层按 <img> 显示会裂图，
         # 怎么用这个附件由调用方决定（issue #34）。但同一请求里的普通图片
         # 仍然要注册窗口，不能因为请求带了 blob 就整批跳过（#87 P3-1）。
@@ -742,7 +745,8 @@ class AsyncDashboard:
         panels = []
         if register:
             for n, item in enumerate(info["images"]):
-                if item.get("web") or str(item.get("mime") or "").startswith("text/html"):
+                if (item.get("web") or item.get("raw")
+                        or str(item.get("mime") or "").startswith("text/html")):
                     continue
                 digest = hashlib.sha1(item["name"].encode("utf-8")).hexdigest()[:8]
                 stem = slug(os.path.splitext(item["name"])[0].replace("/", "_"))[:20]
@@ -941,7 +945,8 @@ class AsyncDashboard:
                     title=str(doc.get("title") or ""),
                     # 附件行必须带上 blob，否则主站按内容把 .html 重解释成网页包
                     blob=bool(doc.get("web")
-                              or str(doc.get("mime") or "").startswith("text/html")))
+                              or str(doc.get("mime") or "").startswith("text/html")),
+                    raw=bool(doc.get("raw")))
             else:
                 self.retries.give_up(rid, "未知类型：%s" % kind)
                 out["dead"] += 1
@@ -1162,7 +1167,8 @@ class AsyncDashboard:
                 date=str(doc.get("data_date") or ""),
                 # .html 附件同步时同样要带 blob：主站不然会当成网页包（#87 P1-1）
                 blob=bool(doc.get("web")
-                          or str(doc.get("mime") or "").startswith("text/html")))
+                          or str(doc.get("mime") or "").startswith("text/html")),
+                raw=bool(doc.get("raw")))
             ok = bool(got.get("ok"))
             if ok:
                 self.bundles.mark_image_synced(tab, name, sha, origin=origin)

@@ -647,16 +647,24 @@ python -m async_dashboard archive list --url https://precious.coze.site \
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/v1/images/<task_key>?name=<archive>.part00000` | 原始分片字节 |
-| POST | `/api/v1/images/<task_key>?name=<archive>.manifest.json` | 最后上传的清单 |
+| POST | `/api/v1/images/<task_key>?name=<archive>.part<token><index>&raw=1` | 原始分片字节 |
+| POST | `/api/v1/images/<task_key>?name=<archive>.manifest.json&raw=1` | 最后上传的清单 |
 | GET | `/api/v1/images/<task_key>/<文件名>` | 回读分片/清单 |
 | GET | `/api/v1/images/<task_key>` | 列表（需 token） |
 
+`raw=1` 是本仓服务端（`async_dashboard/api.py`）的原始附件模式：跳过图片扩展名
+白名单、内容嗅探与 JSON 批量分支，任意扩展名按原样平铺落盘，不建图片窗口；
+`precious-server` 这类外部媒体服务忽略该参数，按文件名存原始字节。
+
 清单记录 `total_size` / `total_sha256` / `chunk_size` / 每个分片的
-`{name, size, sha256}`。上传每片都核对服务端回执的 sha256 与大小，清单上传后
-再回读一次核对；只有清单出现后接收端才会开始拉，不会把半截包当完整包。
-拉回时逐片核对、整包再核，写临时文件成功后原子替换；`--extract` 只处理
-`.tar/.tar.gz/.tgz`，拒绝绝对路径、`..` 穿越、链接与非常规文件。
+`{name, size, sha256}`。分片文件名带一次推送独立的随机 token
+（`<archive>.part<token><index>`），同名重推失败不会覆盖旧版本分片，旧清单
+仍可拉回；旧的 `<archive>.partNNNNN` 清单也兼容。上传每片都核对服务端回执的
+sha256 与大小，push 期间会用增量 sha256/大小复算，发现文件被改写就中止且不
+发布清单；清单上传后再回读一次核对；只有清单出现后接收端才会开始拉，不会把
+半截包当完整包。拉回时逐片核对、整包再核，写临时文件成功后原子替换；
+`--extract` 只处理 `.tar/.tar.gz/.tgz`，拒绝绝对路径、`..` 穿越、链接与
+非常规文件，损坏的 tar 会报 `ArchiveError`（归档保留、解压目录清理）。
 
 `--chunk-size` 可调（256KiB ~ 12MiB，默认 8MiB）；token 解析顺序为
 `--token` > `center.token` > `ARCHIVE_SYNC_TOKEN` / `PRECIOUS_API_TOKEN` /

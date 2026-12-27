@@ -602,6 +602,7 @@ class DashboardAPI:
         """图片：**不要求 HTML 入口页**，客户端产图直接推上来。
 
         POST   /api/v1/images/<tab>?name=<文件名>&date=<YYYY-MM-DD>   body=图片原始字节
+        POST   /api/v1/images/<tab>?name=<文件名>&raw=1  原始附件（任意扩展名，跳过嗅探/JSON）
         POST   /api/v1/images/<tab>                    JSON {"images":[{"name":..,"b64":..}],"title":..}
         GET    /api/v1/images[?tab=..]                 列表（带 /files 可访问 URL、available）
         GET    /api/v1/images/<tab>                    某个 tab 下的图片
@@ -643,13 +644,15 @@ class DashboardAPI:
             if len(rest) > 1:
                 name = "/".join(rest[1:])
                 rows = await asyncio.to_thread(self.dash.images, tab)
-                origin = next((self.dash.origin_of(d) for d in rows
-                               if str(d.get("name") or "") == name), "")
+                doc = next((d for d in rows
+                            if str(d.get("name") or "") == name), {})
+                origin = self.dash.origin_of(doc) if doc else ""
                 full, err = await asyncio.to_thread(
                     self.dash.bundles._file_existing, tab, name, "", origin)
                 if err or not full:
                     return Response.error("没有这个附件：%s" % name, 404)
-                return await self._serve_static(full)
+                return await self._serve_static(
+                    full, allow_raw=bool(doc.get("raw")))
             got = await asyncio.to_thread(self.dash.images, tab)
             for doc in got:
                 doc["url"] = self.dash.bundle_url(self.dash.origin_of(doc),
@@ -684,10 +687,13 @@ class DashboardAPI:
         # 之前分流，否则 _bundles 再进一次闸门会被当成「忙」。
         # ``?blob=1`` 保留原来的 blob 语义（``web push`` 内联后的自包含 HTML
         # 靠它当图片附件读回），不参与网页包分流。
+        # ``?raw=1`` 是原始附件模式（归档分片/清单）：任意扩展名的原始字节，
+        # 跳过扩展名白名单、内容嗅探与 JSON 批量分支，平铺落盘不建窗口（#98）。
         raw_name = str(req.query.get("name") or "")
         raw_body = req.body or b""
         wants_blob = str(req.query.get("blob") or "").lower() in ("1", "true", "yes")
-        if (not wants_blob and raw_name
+        wants_raw = str(req.query.get("raw") or "").lower() in ("1", "true", "yes")
+        if (not wants_blob and not wants_raw and raw_name
                 and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT):
             # 老节点转发 ``.html`` 附件时不会带 blob（#87 P1-1）。主站若已有同一
             # tab/name 的 text/html image 行，说明它本来就是附件，继续按附件收；
@@ -705,7 +711,7 @@ class DashboardAPI:
                 and (req.header("content-type") or "").lower().startswith("text/html"))
             if prior or html_attachment_push:
                 wants_blob = True
-        if (not wants_blob
+        if (not wants_blob and not wants_raw
                 and os.path.splitext(raw_name)[1].lower() not in IMAGE_EXT
                 and _sniff_kind(raw_body) in ("zip", "gzip", "html")):
             return await self._bundles(req)
@@ -721,7 +727,9 @@ class DashboardAPI:
         data_date = str(req.query.get("date")
                         or req.query.get("data_date") or "")
         files = []
-        if "json" in (req.header("content-type") or "").lower():
+        if wants_raw and raw_name:
+            files.append((raw_name, raw_body))
+        elif "json" in (req.header("content-type") or "").lower():
             payload = req.json() if isinstance(req.json(), dict) else {}
             title = str(payload.get("title") or title)
             panel = str(payload.get("panel") or payload.get("panel_key") or panel)
@@ -753,7 +761,7 @@ class DashboardAPI:
                                           title=title, panel=panel,
                                           machine=self._writer_name(req),
                                           data_date=data_date,
-                                          blob=wants_blob)
+                                          blob=wants_blob, raw=wants_raw)
         except BundleError as e:
             return Response.error(str(e), 400)
         except ValueError as e:                    # 多图共用 K2 等参数问题
@@ -866,10 +874,14 @@ class DashboardAPI:
                   ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".csv", ".pdf",
                   ".txt", ".md", ".woff", ".woff2", ".ttf", ".otf"}
 
-    async def _serve_static(self, full: str) -> Response:
-        """把一个解包出来的文件读成 200 响应（白名单/大小/Content-Type 统一在这）。"""
+    async def _serve_static(self, full: str, *, allow_raw: bool = False) -> Response:
+        """把一个解包出来的文件读成 200 响应（白名单/大小/Content-Type 统一在这）。
+
+        ``allow_raw=True`` 给 ``raw=1`` 归档分片/清单这类任意扩展名的原始附件用，
+        跳过扩展名白名单（仍受大小上限保护）。
+        """
         ext = os.path.splitext(full)[1].lower()
-        if ext not in self.STATIC_EXT:
+        if not allow_raw and ext not in self.STATIC_EXT:
             return Response.error("不支持的文件类型", 403)
         try:
             if os.path.getsize(full) > 50 * 1024 * 1024:

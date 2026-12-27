@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """压缩包分片同步：自动切片 / 上传校验 / 拉回重组 / 安全解压。"""
+import asyncio
 import hashlib
 import io
 import json
@@ -13,11 +14,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from async_dashboard import archive_sync, cli
+from async_dashboard import AsyncDashboard, archive_sync, cli
 from async_dashboard.archive_sync import (DEFAULT_TASK, MIN_CHUNK_SIZE,
                                           ArchiveError, list_archives,
                                           pull_archive, push_archive)
 from async_dashboard.client import DashboardClient
+from async_dashboard.http import AsyncHTTPServer
+from async_dashboard.storage import MemoryBackend
 
 TOKEN = "tok"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
@@ -27,6 +30,7 @@ class _Media(BaseHTTPRequestHandler):
     store = {}
     uploaded = []
     fail_uploads = 0
+    fail_part_index = None
     bad_sha_for = ""
 
     def log_message(self, *args):        # noqa: D401, ARG002
@@ -59,12 +63,17 @@ class _Media(BaseHTTPRequestHandler):
         if type(self).fail_uploads > 0:
             type(self).fail_uploads -= 1
             return self._json(503, {"detail": "temporarily unavailable"})
+        if (type(self).fail_part_index is not None
+                and name.endswith("%05d" % type(self).fail_part_index)):
+            return self._json(503, {"detail": "temporarily unavailable"})
         if not NAME_RE.match(name):
             return self._json(400, {"detail": "文件名非法（字母数字 . _ -，≤120）"})
         self.store[(task, name)] = data
         self.uploaded.append((task, name))
         sha = hashlib.sha256(data).hexdigest()
-        if self.bad_sha_for and name == self.bad_sha_for:
+        if (self.bad_sha_for
+                and (name == self.bad_sha_for
+                     or name.startswith(self.bad_sha_for))):
             sha = "0" * 64
         rec = {"id": len(self.uploaded), "task_key": task, "filename": name,
                "size_bytes": len(data), "sha256": sha,
@@ -108,6 +117,7 @@ def media():
     _Media.store = {}
     _Media.uploaded = []
     _Media.fail_uploads = 0
+    _Media.fail_part_index = None
     _Media.bad_sha_for = ""
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Media)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -169,13 +179,14 @@ def test_list_archives_returns_uploaded_files(media, tmp_path):
     assert got["ok"] is True and got["count"] == len(_Media.store)
     names = {row["filename"] for row in got["images"]}
     assert "bundle.tar.gz.manifest.json" in names
-    assert any(n.endswith(".part00000") for n in names)
+    assert any(re.search(r"\.part[0-9a-f]{4,8}00000$", n) for n in names)
 
 
 def test_pull_rejects_tampered_part_and_cleans_tmp(media, tmp_path):
     arc, _ = _make_tar_gz(tmp_path, size=300 * 1024)
-    push_archive(_client(media), str(arc), chunk_size=MIN_CHUNK_SIZE)
-    key = (DEFAULT_TASK, "bundle.tar.gz.part00000")
+    pushed = push_archive(_client(media), str(arc), chunk_size=MIN_CHUNK_SIZE)
+    pname = pushed["manifest"]["parts"][0]["name"]
+    key = (DEFAULT_TASK, pname)
     _Media.store[key] = b"tampered" + _Media.store[key][8:]
     out = tmp_path / "incoming"
     with pytest.raises(ArchiveError, match="sha256 不符"):
@@ -186,7 +197,7 @@ def test_pull_rejects_tampered_part_and_cleans_tmp(media, tmp_path):
 
 def test_push_stops_when_server_sha_mismatch(media, tmp_path):
     arc, _ = _make_tar_gz(tmp_path, size=300 * 1024)
-    _Media.bad_sha_for = "bundle.tar.gz.part00000"
+    _Media.bad_sha_for = "bundle.tar.gz.part"
     with pytest.raises(ArchiveError, match="sha256 不一致"):
         push_archive(_client(media), str(arc), chunk_size=MIN_CHUNK_SIZE)
     assert (DEFAULT_TASK, "bundle.tar.gz.manifest.json") not in _Media.store
@@ -218,6 +229,96 @@ def test_validation_rejects_bad_inputs(media, tmp_path):
         push_archive(client, str(tmp_path / "missing.tar.gz"))
     with pytest.raises(ArchiveError, match="文件名"):
         pull_archive(client, "../escape.tar.gz")
+
+
+def test_repush_failure_keeps_old_version_pullable(media, tmp_path, monkeypatch):
+    """同名重推中途失败不能破坏远端原有可用版本（#98 P2）。"""
+    monkeypatch.setattr(archive_sync.time, "sleep", lambda _s: None)
+    arc, old_payload = _make_tar_gz(tmp_path, size=300 * 1024)
+    old_bytes = arc.read_bytes()
+    old_sha = hashlib.sha256(old_bytes).hexdigest()
+    v1 = push_archive(_client(media), str(arc), chunk_size=MIN_CHUNK_SIZE)
+    old_manifest = _Media.store[(DEFAULT_TASK, "bundle.tar.gz.manifest.json")]
+
+    new_payload = os.urandom(300 * 1024)
+    with tarfile.open(arc, "w:gz") as tf:
+        info = tarfile.TarInfo("payload.bin")
+        info.size = len(new_payload)
+        tf.addfile(info, io.BytesIO(new_payload))
+    _Media.fail_part_index = 1
+    with pytest.raises(ArchiveError):
+        push_archive(_client(media), str(arc), chunk_size=MIN_CHUNK_SIZE)
+
+    # 旧清单原样保留，旧分片未被新内容覆盖
+    assert _Media.store[(DEFAULT_TASK, "bundle.tar.gz.manifest.json")] == old_manifest
+    old_names = {p["name"] for p in v1["manifest"]["parts"]}
+    assert old_names <= {n for _t, n in _Media.store}
+    out = tmp_path / "incoming"
+    res = pull_archive(_client(media), "bundle.tar.gz", dest=str(out))
+    assert res["ok"] is True and res["sha256"] == old_sha
+    assert (out / "bundle.tar.gz").read_bytes() == old_bytes
+
+
+def test_push_file_changed_during_push_aborts_without_manifest(media, tmp_path):
+    """push 期间文件被改写：增量校验发现不一致，报错且不发布清单（#98 P2）。"""
+    arc, _ = _make_tar_gz(tmp_path, size=300 * 1024)
+
+    def progress(ev):
+        if ev.get("type") == "start":
+            with open(arc, "ab") as f:
+                f.write(b"x" * 100)
+
+    with pytest.raises(ArchiveError, match="发生变化"):
+        push_archive(_client(media), str(arc), chunk_size=MIN_CHUNK_SIZE,
+                     progress=progress)
+    assert (DEFAULT_TASK, "bundle.tar.gz.manifest.json") not in _Media.store
+
+
+def test_pull_extract_bad_tar_reports_archive_error(media, tmp_path, capsys):
+    """损坏/伪造的 tar 解压失败要报 ArchiveError（CLI 输出 JSON 错误），不能 traceback。"""
+    bad = tmp_path / "bad.tar.gz"
+    bad.write_bytes(os.urandom(300 * 1024))
+    push_archive(_client(media), str(bad), chunk_size=MIN_CHUNK_SIZE)
+    out = tmp_path / "out"
+    rc = cli.main(["archive", "pull", "bad.tar.gz", "--url", media,
+                   "--token", TOKEN, "--dest", str(out), "--extract"])
+    assert rc == 1
+    got = json.loads(capsys.readouterr().out)
+    assert got["ok"] is False and "解压失败" in got["error"]
+    assert (out / "bad.tar.gz").exists()
+    assert not (out / "bad").exists()
+
+
+def test_push_list_pull_against_builtin_server(tmp_path):
+    """端到端：本仓自带 /api/v1/images 服务端（raw 模式）push/list/pull 全链路。"""
+    async def run():
+        dash = AsyncDashboard(MemoryBackend(), role="main", server_id="main",
+                              token=TOKEN, bundle_root=str(tmp_path / "store"))
+        srv = AsyncHTTPServer("127.0.0.1", 0, dash.api().handle)
+        await srv.start()
+        try:
+            base = "http://127.0.0.1:%d" % srv.port_actual
+            client = DashboardClient(base, TOKEN, timeout=30.0)
+            arc, payload = _make_tar_gz(tmp_path)
+            got = await asyncio.to_thread(
+                push_archive, client, str(arc), chunk_size=MIN_CHUNK_SIZE)
+            assert got["ok"] is True and got["parts"] >= 2
+            listed = await asyncio.to_thread(list_archives, client)
+            assert listed["ok"] is True
+            names = {str(r.get("name") or r.get("filename") or "")
+                     for r in listed["images"]}
+            assert "bundle.tar.gz.manifest.json" in names
+            assert got["manifest"]["parts"][0]["name"] in names
+            out = tmp_path / "incoming"
+            res = await asyncio.to_thread(
+                pull_archive, client, "bundle.tar.gz", dest=str(out),
+                extract=True)
+            assert res["ok"] is True
+            assert res["sha256"] == hashlib.sha256(arc.read_bytes()).hexdigest()
+            assert (out / "bundle" / "payload.bin").read_bytes() == payload
+        finally:
+            await srv.close()
+    asyncio.run(run())
 
 
 def test_extract_rejects_path_traversal(tmp_path):

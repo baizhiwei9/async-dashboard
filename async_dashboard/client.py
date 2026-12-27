@@ -356,12 +356,14 @@ class DashboardClient:
     # ── 图片：不要求 HTML，客户端产图直接推 ──
     def push_image_sync(self, tab: str, name: str, data: bytes, *,
                         title: str = "", panel: str = "",
-                        blob: bool = False,
+                        blob: bool = False, raw: bool = False,
                         date: str = "") -> Dict[str, Any]:
         """推单张图片：body 为原始字节，文件名走 query；``panel`` 是窗口 key（K2）。
 
         ``blob=True`` 带 ``?blob=1``，告诉新服务「即使看内容是 HTML 也按图片
         附件存」——``web push`` 的内联自包含页依赖这个，回读/iframe 语义不变。
+        ``raw=True`` 带 ``?raw=1``：任意扩展名的原始字节附件（归档分片/清单），
+        服务端跳过图片扩展名白名单、内容嗅探与 JSON 分支，按附件平铺落盘。
         ``date``（``YYYY-MM-DD``）是这张图的数据/产生日期，和收图时间分开记，
         历史补推时查看页才能说清「这张图是哪天的」。
 
@@ -373,6 +375,8 @@ class DashboardClient:
             return {"ok": False, "skipped": "no url"}
         import mimetypes
         ctype = mimetypes.guess_type(str(name))[0] or "application/octet-stream"
+        if raw:
+            ctype = "application/octet-stream"
         query = {"name": str(name or ""),
                  "title": str(title or ""),
                  "panel": panel or ""}
@@ -380,6 +384,8 @@ class DashboardClient:
             query["date"] = str(date)
         if blob:
             query["blob"] = "1"
+        if raw:
+            query["raw"] = "1"
         query = urllib.parse.urlencode(query)
         path = "/api/v1/images/%s?%s" % (urllib.parse.quote(str(tab or ""), safe=""),
                                          query)
