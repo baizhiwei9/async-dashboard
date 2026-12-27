@@ -3,7 +3,8 @@
 """压缩包大文件同步：自动切片 / 上传 / 校验 / 拉回重组。
 
 网关单请求体上限约 16MB，整包直接上传会被 413 挡住。这里把压缩包按固定
-大小切片，逐片走媒体附件接口 ``POST /api/v1/images/<task_key>?name=...``：
+大小切片，逐片走媒体附件接口
+``POST /api/v1/images/<task_key>?name=...&raw=1``：
 
 1. 发送端流式算整包 sha256，再按 ``chunk_size`` 逐片上传；
 2. 每片核对服务端返回的 sha256 / 大小，全部成功后才上传
@@ -12,8 +13,10 @@
 4. 接收端按清单逐片下载、逐片校验，最后校验总大小与整包 sha256，原子替换
    落盘，可选安全解压 ``.tar/.tar.gz/.tgz``。
 
-目标服务只要是能按文件名存原始字节的媒体接口即可（如 ``precious-server``
-的 ``/api/v1/images/<task_key>``）。
+分片文件名带一次推送独立的随机版本段（``<archive>.part<token><index>``），
+清单记录完整文件名：同名重推失败不会覆盖旧版本的分片，旧清单仍可拉回。
+``raw=1`` 是本仓服务端的原始附件模式（任意扩展名、跳过嗅探/JSON 分支）；
+``precious-server`` 这类媒体服务忽略该参数，直接按文件名存原始字节。
 """
 from __future__ import annotations
 
@@ -22,6 +25,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
 import tarfile
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -37,6 +42,9 @@ TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MANIFEST_SUFFIX = ".manifest.json"
 PART_SUFFIX = ".part%05d"
+PART_PREFIX = ".part"
+PART_TOKEN_RE = re.compile(r"^[0-9a-f]{4,8}$")
+NAME_MAX = 120
 PERMANENT_HTTP = (400, 401, 403, 404)
 
 
@@ -152,7 +160,14 @@ def _validate_manifest(manifest: Any, name: str) -> Dict[str, Any]:
         pname = str(part.get("name") or "")
         expected = name + (PART_SUFFIX % i)
         if pname != expected:
-            raise ArchiveError("清单分片名不符合：%r != %s" % (pname, expected))
+            # 新版本分片名：<name>.part<4~8位hex token><5位序号>，兼容旧的
+            # <name>.partNNNNN（远端旧清单仍可拉回）。
+            idx = "%05d" % i
+            prefix = name + PART_PREFIX
+            mid = pname[len(prefix):-len(idx)] if (
+                pname.startswith(prefix) and pname.endswith(idx)) else ""
+            if not PART_TOKEN_RE.match(mid):
+                raise ArchiveError("清单分片名不符合：%r != %s" % (pname, expected))
         if not NAME_RE.match(pname):
             raise ArchiveError("清单分片名不合法：%r" % pname)
         size = part.get("size")
@@ -167,6 +182,13 @@ def _validate_manifest(manifest: Any, name: str) -> Dict[str, Any]:
     if total_size == 0 and parts:
         raise ArchiveError("清单为空文件却带了分片")
     return manifest
+
+
+def _part_token(name: str) -> str:
+    """生成一次推送的分片版本段（hex）；保证分片名总长不超过 120。"""
+    room = NAME_MAX - len(name) - len(PART_PREFIX) - 5
+    width = max(4, min(8, room))
+    return secrets.token_hex(4)[:width]
 
 
 def push_archive(client: DashboardClient, path: str, *, task: str = DEFAULT_TASK,
@@ -189,35 +211,46 @@ def push_archive(client: DashboardClient, path: str, *, task: str = DEFAULT_TASK
                      "parts": n_parts, "chunk_size": chunk_size,
                      "total_sha256": total_sha})
 
+    token = _part_token(name)
     parts: List[Dict[str, Any]] = []
+    seen = hashlib.sha256()
+    actual_size = 0
+    tail = b""
     with open(path, "rb") as f:
         for i in range(n_parts):
             data = f.read(chunk_size)
             if not data:
                 break
-            pname = name + (PART_SUFFIX % i)
+            seen.update(data)
+            actual_size += len(data)
+            pname = name + PART_PREFIX + token + ("%05d" % i)
             psha = hashlib.sha256(data).hexdigest()
             _emit(progress, {"type": "part", "index": i + 1, "total": n_parts,
                              "name": pname, "size": len(data)})
             got = _with_retry(lambda d=data, n=pname:
-                              client.push_image_sync(task, n, d))
+                              client.push_image_sync(task, n, d, raw=True))
             _verify_upload(got, pname, len(data), psha)
             parts.append({"name": pname, "size": len(data), "sha256": psha})
+        tail = f.read(1)
+    if tail or actual_size != total_size or seen.hexdigest() != total_sha:
+        raise ArchiveError("文件在 push 期间发生变化（大小/摘要与开始时不一致），"
+                           "已中止上传清单：%s" % path)
 
     manifest = {
         "version": 1,
         "archive": name,
-        "total_size": total_size,
+        "total_size": actual_size,
         "total_sha256": total_sha,
         "chunk_size": chunk_size,
         "parts": parts,
         "created_at": dt.datetime.now().isoformat(timespec="seconds"),
     }
+    _validate_manifest(manifest, name)
     mdata = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
     mname = name + MANIFEST_SUFFIX
     msha = hashlib.sha256(mdata).hexdigest()
     _emit(progress, {"type": "manifest", "name": mname, "size": len(mdata)})
-    got = _with_retry(lambda: client.push_image_sync(task, mname, mdata))
+    got = _with_retry(lambda: client.push_image_sync(task, mname, mdata, raw=True))
     _verify_upload(got, mname, len(mdata), msha)
 
     # 回读清单确认整条链路已落库
@@ -237,31 +270,42 @@ def push_archive(client: DashboardClient, path: str, *, task: str = DEFAULT_TASK
 
 def _safe_extract_tar(archive_path: str, target: str) -> None:
     target_real = os.path.realpath(target)
-    os.makedirs(target_real, exist_ok=True)
-    with tarfile.open(archive_path, "r:*") as tf:
-        for member in tf.getmembers():
-            raw = str(member.name or "").replace("\\", "/")
-            norm = os.path.normpath(raw)
-            # `tar -czf x.tar.gz -C dir .` 会带 `.` / `./xx` 这类根目录条目，属正常
-            # 打包形态；跳过根目录条目本身，其余路径再做越界校验。
-            if raw in (".", "./"):
-                if member.isdir():
-                    continue
-                raise ArchiveError("压缩包里有非法路径，拒绝解压：%s" % member.name)
-            if (raw.startswith("/") or os.path.isabs(raw) or norm in (".", "..")
-                    or norm.startswith("../")):
-                raise ArchiveError("压缩包里有越界路径，拒绝解压：%s" % member.name)
-            dest = os.path.realpath(os.path.join(target_real, norm))
-            if dest != target_real and not dest.startswith(target_real + os.sep):
-                raise ArchiveError("压缩包里有越界路径，拒绝解压：%s" % member.name)
-            if member.issym() or member.islnk():
-                raise ArchiveError("压缩包里有链接文件，拒绝解压：%s" % member.name)
-            if not (member.isfile() or member.isdir()):
-                raise ArchiveError("压缩包里有非常规文件，拒绝解压：%s" % member.name)
-        if hasattr(tarfile, "data_filter"):
-            tf.extractall(target_real, filter="data")
-        else:
-            tf.extractall(target_real)
+    created = not os.path.exists(target_real)
+    try:
+        os.makedirs(target_real, exist_ok=True)
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                raw = str(member.name or "").replace("\\", "/")
+                norm = os.path.normpath(raw)
+                # `tar -czf x.tar.gz -C dir .` 会带 `.` / `./xx` 这类根目录条目，属正常
+                # 打包形态；跳过根目录条目本身，其余路径再做越界校验。
+                if raw in (".", "./"):
+                    if member.isdir():
+                        continue
+                    raise ArchiveError("压缩包里有非法路径，拒绝解压：%s" % member.name)
+                if (raw.startswith("/") or os.path.isabs(raw) or norm in (".", "..")
+                        or norm.startswith("../")):
+                    raise ArchiveError("压缩包里有越界路径，拒绝解压：%s" % member.name)
+                dest = os.path.realpath(os.path.join(target_real, norm))
+                if dest != target_real and not dest.startswith(target_real + os.sep):
+                    raise ArchiveError("压缩包里有越界路径，拒绝解压：%s" % member.name)
+                if member.issym() or member.islnk():
+                    raise ArchiveError("压缩包里有链接文件，拒绝解压：%s" % member.name)
+                if not (member.isfile() or member.isdir()):
+                    raise ArchiveError("压缩包里有非常规文件，拒绝解压：%s" % member.name)
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(target_real, filter="data")
+            else:
+                tf.extractall(target_real)
+    except ArchiveError:
+        if created:
+            shutil.rmtree(target_real, ignore_errors=True)
+        raise
+    except (tarfile.TarError, EOFError, OSError) as e:
+        if created:
+            shutil.rmtree(target_real, ignore_errors=True)
+        raise ArchiveError("解压失败（归档已保存到 %s）：%s"
+                           % (archive_path, e)) from None
 
 
 def pull_archive(client: DashboardClient, name: str, dest: str = ".", *,

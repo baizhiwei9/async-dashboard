@@ -200,8 +200,8 @@ class _SyncClient:
         self.calls = []
 
     def push_image_sync(self, tab, name, data, *, title="", date="",
-                        panel="", blob=False):
-        self.calls.append({"tab": tab, "name": name, "blob": blob})
+                        panel="", blob=False, raw=False):
+        self.calls.append({"tab": tab, "name": name, "blob": blob, "raw": raw})
         return {"ok": True}
 
 
@@ -211,10 +211,12 @@ def test_sync_forwards_blob_for_html_attachments(tmp_path):
                        bundle_root=str(tmp_path))
     d.put_images("websync", [("daily.html", HTML)], blob=True)
     d.put_images("websync", [("a.png", PNG)])
+    d.put_images("websync", [("bundle.tar.gz.part00000", b"chunk")], raw=True)
     client = _SyncClient()
     d.client = client
     got = d.sync_images_once()
-    assert got["ok"] and got["pushed"] == 2
-    by_name = {c["name"]: c["blob"] for c in client.calls}
-    assert by_name["daily.html"] is True
-    assert by_name["a.png"] is False
+    assert got["ok"] and got["pushed"] == 3
+    by_name = {c["name"]: (c["blob"], c["raw"]) for c in client.calls}
+    assert by_name["daily.html"] == (True, False)
+    assert by_name["a.png"] == (False, False)
+    assert by_name["bundle.tar.gz.part00000"] == (False, True)

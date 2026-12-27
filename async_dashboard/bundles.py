@@ -869,7 +869,8 @@ class BundleStore:
     def put_images(self, tab: str, items, *, title: str = "",
                    machine: str = "", server_id: str = "",
                    origin: str = "", watermark: bool = False,
-                   data_date: str = "", blob: bool = False) -> Dict[str, Any]:
+                   data_date: str = "", blob: bool = False,
+                   raw: bool = False) -> Dict[str, Any]:
         """收一组图片，写到 ``<root>/<tab>/<YYYY-MM>/<name>``（新图）或老平铺路径。
 
         与 :meth:`put` 的区别：**不要求入口页**，专门给「任务只产图」的客户端。
@@ -880,6 +881,8 @@ class BundleStore:
         图片按月分桶（``data_date`` 优先，其次收图时间）；同一 ``tab/name`` 的
         文件 URL 仍然是 ``/files/bundles/<tab>/<name>``，读时自动找月份目录。
         ``blob=True`` 时 ``.html/.htm`` 按网页附件原样收（平铺、不加水印）。
+        ``raw=True`` 时任意扩展名都按原始附件收（平铺、不加水印、不建窗口）：
+        给归档分片/清单这类二进制大文件用。
 
         ``watermark=True``（看板收图入口默认开）时，落盘前给 PNG/JPEG 右上角
         打红色收图时间；注释里带标记，已打过的不重复打。同一 ``tab/name`` 的
@@ -904,39 +907,40 @@ class BundleStore:
             self._put_images_write, tab, items, out, owner,
             watermark=bool(watermark), data_date=str(data_date or ""),
             title=str(title or ""), machine=str(machine or ""),
-            server_id=str(server_id or ""), blob=bool(blob))
+            server_id=str(server_id or ""), blob=bool(blob), raw=bool(raw))
 
     def _put_images_write(self, tab: str, items, out: str, owner: str,
                           *, watermark: bool, data_date: str,
                           title: str, machine: str, server_id: str,
-                          blob: bool = False) -> Dict[str, Any]:
+                          blob: bool = False, raw: bool = False) -> Dict[str, Any]:
         """put_images 的落盘部分：统一由写队列（单线程）顺序执行。"""
         saved: List[Dict[str, Any]] = []
+        is_raw = bool(raw)
         for raw_name, data in items:
             rel = _safe_rel(raw_name)
             ext = os.path.splitext(rel)[1].lower()
             is_web = bool(blob) and ext in WEB_EXT
-            if ext not in IMAGE_EXT and not is_web:
+            if ext not in IMAGE_EXT and not is_web and not is_raw:
                 raise BundleError("不支持的图片类型：%s" % rel)
-            raw = bytes(data or b"")
-            if not raw:
+            body_raw = bytes(data or b"")
+            if not body_raw:
                 raise BundleError("图片为空：%s" % rel)
-            if len(raw) > self.max_image:
+            if len(body_raw) > self.max_image:
                 raise BundleError("图片太大：%s（%d > %d 字节）"
-                                  % (rel, len(raw), self.max_image))
+                                  % (rel, len(body_raw), self.max_image))
             key = self._doc_key(tab, rel, owner)
             prev = self.storage.get(NS_IMAGE, key) or {}
-            if is_web:
+            if is_web or is_raw:
                 bucket = ""
             else:
                 bucket = str(prev.get("bucket") or "") or _month_bucket(
                     data_date or prev.get("data_date") or "",
                     _parse_ts(prev.get("uploaded_at")))
             dest = os.path.join(out, bucket, rel) if bucket else os.path.join(out, rel)
-            source_sha = hashlib.sha256(raw).hexdigest()
+            source_sha = hashlib.sha256(body_raw).hexdigest()
             # 同一张源图重复收集 / 重复转发：沿用上次结果，不重写文件，也不
             # 重新计时——否则每分钟一次收集会让水印时间和文件 sha 一直变。
-            old_path = _find_image(out, rel) if not is_web else (
+            old_path = _find_image(out, rel) if not (is_web or is_raw) else (
                 dest if os.path.isfile(dest) else "")
             if prev.get("source_sha256") == source_sha and old_path:
                 # 内容没变，但这次带了数据日期而旧行没有：补上，别让历史图
@@ -946,7 +950,8 @@ class BundleStore:
                     self.storage.put(NS_IMAGE, key, prev)
                 saved.append(prev)
                 continue
-            body = watermark_bytes(raw) if (watermark and not is_web) else raw
+            body = (watermark_bytes(body_raw)
+                    if (watermark and not is_web and not is_raw) else body_raw)
             os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
             tmp = dest + ".tmp.%d" % os.getpid()
             with open(tmp, "wb") as f:
@@ -974,6 +979,11 @@ class BundleStore:
                 # ``web`` 供同步/窗口注册逐文件判断，不靠请求级 blob 一刀切（#87）。
                 doc["mime"] = "text/html; charset=utf-8"
                 doc["web"] = True
+            if is_raw:
+                # 原始附件（归档分片/清单）：任意扩展名，平铺存、不加水印、
+                # 不建 image 面板；同步到主站时继续带 raw 标记。
+                doc["mime"] = "application/octet-stream"
+                doc["raw"] = True
             if data_date:
                 doc["data_date"] = str(data_date).strip()
             self.storage.put(NS_IMAGE, key, doc)
@@ -1424,15 +1434,16 @@ class BundleStore:
             rel = _safe_rel(name)
         except BundleError:
             return False
-        ext = os.path.splitext(rel)[1].lower()
-        if ext not in IMAGE_EXT and ext not in WEB_EXT:
-            return False
-        body = bytes(data or b"")
-        if not body or len(body) > self.max_image:
-            return False
         key = self._doc_key(tab, rel, origin)
         doc = self.storage.get(NS_IMAGE, key)
         if not doc:
+            return False
+        ext = os.path.splitext(rel)[1].lower()
+        if (ext not in IMAGE_EXT and ext not in WEB_EXT
+                and not doc.get("raw")):
+            return False
+        body = bytes(data or b"")
+        if not body or len(body) > self.max_image:
             return False
         sha = hashlib.sha256(body).hexdigest()
         if str(doc.get("sha256") or "").lower() not in ("", sha):
@@ -1440,14 +1451,15 @@ class BundleStore:
         owner = self._origin(origin)
         out = (os.path.join(self.root, owner, tab) if owner
                else os.path.join(self.root, tab))
-        if doc.get("web"):
+        if doc.get("web") or doc.get("raw"):
             bucket = str(doc.get("bucket") or "")
         else:
             bucket = str(doc.get("bucket") or "") or _month_bucket(
                 str(doc.get("data_date") or ""),
                 _parse_ts(doc.get("uploaded_at") or doc.get("updated_at")))
         dest = os.path.join(out, bucket, rel) if bucket else os.path.join(out, rel)
-        old_path = _find_image(out, rel) if not doc.get("web") else ""
+        old_path = (_find_image(out, rel)
+                    if not (doc.get("web") or doc.get("raw")) else "")
         os.makedirs(os.path.dirname(dest) or out, exist_ok=True)
         tmp = dest + ".tmp.%d" % os.getpid()
         with open(tmp, "wb") as f:
