@@ -1310,6 +1310,9 @@ TYPE_ORDER = (
     "fiscal",
               "liquidity",
               "factor", "futures",
+              # 2027-01-01：用户要求「大宗商品概览」独立成顶层大 tab（与股票/
+              # 期货平行），只装商品概览挑选的项目，不再混在期货策略里。
+              "commodity",
               # 2026-12-24：涨跌概率回补调优日报独立成「预测回补」顶层 tab。
               "predict", "image", "overview", "misc")
 TYPE_TITLES = {"intraday": "盘中",
@@ -1324,7 +1327,8 @@ TYPE_TITLES = {"intraday": "盘中",
                # 2026-12-07 用户要求：选股类单独成「资产配置」，股票 tab 只管指数。
                "allocation": "资产配置",
                "liquidity": "流动性", "factor": "因子",
-               "futures": "期货", "predict": "预测回补",
+               "futures": "期货", "commodity": "大宗商品概览",
+               "predict": "预测回补",
                "image": "我的图片", "overview": "总览",
                "misc": "其他"}
 TYPE_RANK = {k: i for i, k in enumerate(TYPE_ORDER)}
@@ -1351,7 +1355,11 @@ _SECTION_ALIASES = {
     "选股": "allocation", "pick": "allocation",
     "liquidity": "liquidity", "flow": "liquidity", "流动性": "liquidity",
     "factor": "factor", "因子": "factor",
-    "futures": "futures", "future": "futures", "commodity": "futures",
+    "futures": "futures", "future": "futures",
+    # 2027-01-01：commodity 不再并入 futures，独立成「大宗商品概览」顶层 tab。
+    "commodity": "commodity", "commodities": "commodity",
+    "commodity_overview": "commodity", "大宗商品": "commodity",
+    "大宗商品概览": "commodity",
     "期货": "futures",
     # 2026-12-24：概率回补/校准报告单独成「预测回补」tab
     "predict": "predict", "predict_backfill": "predict",
@@ -1411,6 +1419,8 @@ _TITLE_TYPE_RULES = (
     (("流动性", "资金面", "两融", "融资", "回购", "shibor", "同业"),
      "liquidity"),
     (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
+    # 2027-01-01：「大宗商品」先于泛「商品」规则，避免概览/比价日报落回期货。
+    (("大宗商品",), "commodity"),
     (("期货", "原油", "商品", "基差"), "futures"),
     (("预测回补", "回补调优", "回补"), "predict"),
     (("因子", "factor"), "factor"),
@@ -1470,10 +1480,15 @@ def _panel_type(panel: Dict[str, Any], tab: Dict[str, Any]) -> str:
     task = str(meta.get("task") or "").strip()
     if task in _TASK_TYPES:
         return _TASK_TYPES[task]
+    tab_type = _tab_type(tab)
+    # 2027-01-01：大宗商品概览是「按项目挑选」的独立大 tab，标签本身声明了
+    # section=commodity 时整页窗口跟着标签走——即使标题含「期货/商品」（如
+    # 期货基本面×缠论共振日报被挑进来），也不要被标题规则抢回期货。
+    if tab_type == "commodity":
+        return "commodity"
     from_title = _title_type(str(panel.get("title") or ""))
     if from_title:
         return from_title
-    tab_type = _tab_type(tab)
     if tab_type:
         return tab_type
     base = str(tab.get("id") or "").split("@", 1)[0]

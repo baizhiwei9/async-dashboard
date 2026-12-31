@@ -488,3 +488,29 @@ def test_predict_is_own_top_level_type():
     assert _panel_type({"title": "涨跌概率回补调优日报", "meta": {}}, tab) == "predict"
     assert _panel_type({"title": "随便什么", "meta": {}},
                        {"id": "p_predict"}) == "predict"
+
+
+def test_commodity_overview_is_own_top_level_type():
+    """「大宗商品概览」独立成顶层大 tab，不再并进期货；挑选进来的项目跟标签走。"""
+    from async_dashboard.render import (
+        TYPE_ORDER, TYPE_TITLES, _panel_type, _tab_type)
+    assert "commodity" in TYPE_ORDER
+    assert TYPE_TITLES["commodity"] == "大宗商品概览"
+    assert TYPE_ORDER.index("commodity") > TYPE_ORDER.index("futures")
+    tab = {"id": "p_commodity", "title": "大宗商品概览", "machine": "coze",
+           "meta": {"section": "commodity",
+                    "tasks": ["commodity_overview", "futures_base_tech_resonance"]}}
+    assert _tab_type(tab) == "commodity"
+    assert _panel_type({"title": "大宗商品概览", "meta": {}}, tab) == "commodity"
+    assert _panel_type({"title": "大宗商品比价与指数日报 · 2026-12-31 · 图 1",
+                        "meta": {}}, tab) == "commodity"
+    # 被挑进概览的期货/横截面报告跟着标签走，不被标题规则抢回期货
+    assert _panel_type({"title": "期货基本面×缠论共振日报 + TSMOM 横截面对冲（20:35）"},
+                       tab) == "commodity"
+    assert _panel_type({"title": "横截面对冲（含股指）配对日报 · 2026-12-31"},
+                       tab) == "commodity"
+    # 标题兜底也认「大宗商品」，但普通期货策略仍归期货
+    assert _panel_type({"title": "大宗商品概览", "meta": {}},
+                       {"id": "p_other"}) == "commodity"
+    assert _panel_type({"title": "有色金属基差日报", "meta": {}},
+                       {"id": "p_futures", "meta": {"section": "futures"}}) == "futures"
