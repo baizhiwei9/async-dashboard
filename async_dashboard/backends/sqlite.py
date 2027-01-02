@@ -69,6 +69,45 @@ class SqliteBackend(StorageBackend):
         conn.row_factory = sqlite3.Row
         return conn
 
+    @staticmethod
+    def _schema_kind(raw: Any) -> str:
+        """归一到 SQL 类型族；只比对列/类型族/主键，不比引擎的长度写法。"""
+        t = str(raw or "").lower()
+        if any(x in t for x in ("text", "char", "clob", "json")):
+            return "text"
+        if any(x in t for x in ("int", "bool")):
+            return "integer"
+        if any(x in t for x in ("real", "double", "float", "decimal", "numeric")):
+            return "number"
+        return t.split("(", 1)[0].strip() or "unknown"
+
+    def schema(self) -> Dict[str, Any]:
+        """供 DualBackend 启动时比对：核心表 docs/meta 的列与主键。"""
+        tables = {}
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                for name in ("docs", "meta"):
+                    rows = conn.execute("PRAGMA table_info(%s)" % name).fetchall()
+                    cols = []
+                    pk = []
+                    for r in rows:
+                        is_pk = bool(r["pk"])
+                        cols.append({
+                            "name": str(r["name"]),
+                            "type": self._schema_kind(r["type"]),
+                            "nullable": (not bool(r["notnull"])) and not is_pk,
+                        })
+                        if is_pk:
+                            pk.append((int(r["pk"]), str(r["name"])))
+                    tables[name] = {
+                        "columns": cols,
+                        "primary_key": [name_ for _, name_ in sorted(pk)],
+                    }
+            finally:
+                conn.close()
+        return {"tables": tables}
+
 
     def vacuum(self) -> Dict[str, Any]:
         """回收已删行占的页（VACUUM 需要独占，走写锁；失败不抛）。

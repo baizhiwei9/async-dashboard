@@ -6,6 +6,7 @@ import pytest
 
 from async_dashboard import AsyncDashboard
 from async_dashboard.backends.dual import DualBackend, DualBackendError
+from async_dashboard.backends.sqlite import SqliteBackend
 from async_dashboard.storage import MemoryBackend, backend_from_spec
 
 
@@ -104,3 +105,35 @@ def test_dual_spec_requires_sqlite_and_mysql_pair():
     with pytest.raises(DualBackendError, match="SQLite 后端"):
         backend_from_spec(
             'dual:{"sqlite":"memory","mysql":"memory"}')
+
+
+def test_main_role_requires_dual_storage(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASYNC_DASHBOARD_REQUIRE_DUAL", raising=False)
+    with pytest.raises(DualBackendError, match="主站启动要求 SQLite \\+ MySQL"):
+        AsyncDashboard(storage=MemoryBackend(), role="main")
+    # 分布式节点仍用单库；只强制主站。
+    AsyncDashboard(storage=MemoryBackend(), role="distributed",
+                   server_id="node-a")
+    # 测试/预览的显式豁免
+    monkeypatch.setenv("ASYNC_DASHBOARD_REQUIRE_DUAL", "0")
+    AsyncDashboard(storage=MemoryBackend(), role="main")
+
+
+def test_dual_schema_mismatch_refuses_startup(tmp_path):
+    class BadSchema(SqliteBackend):
+        def schema(self):
+            got = super().schema()
+            got["tables"]["docs"]["columns"][0]["name"] = "renamed"
+            return got
+
+    a = SqliteBackend(str(tmp_path / "a.db"))
+    b = BadSchema(str(tmp_path / "b.db"))
+    with pytest.raises(DualBackendError, match="表结构不一致"):
+        DualBackend({"a": a, "b": b}, primary="a")
+
+
+def test_dual_schema_same_core_tables_passes(tmp_path):
+    a = SqliteBackend(str(tmp_path / "a.db"))
+    b = SqliteBackend(str(tmp_path / "b.db"))
+    DualBackend({"a": a, "b": b}, primary="a")
+    assert a.schema() == b.schema()

@@ -21,5 +21,7 @@ def _no_real_notify(tmp_path_factory, monkeypatch):
     cfg = tmp_path_factory.mktemp("notify-isolation") / "secrets.json"
     cfg.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("ASYNC_DASHBOARD_CONFIG", str(cfg))
+    # 主站生产默认强制 SQLite + MySQL 双库；单测/本地 demo 用内存库时显式放开。
+    monkeypatch.setenv("ASYNC_DASHBOARD_REQUIRE_DUAL", "0")
     monkeypatch.delenv("ASYNC_DASHBOARD_FEISHU_WEBHOOK", raising=False)
     yield

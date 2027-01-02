@@ -131,6 +131,49 @@ class MysqlBackend(StorageBackend):
             finally:
                 pass
 
+    @staticmethod
+    def _schema_kind(raw: Any) -> str:
+        t = str(raw or "").lower()
+        if any(x in t for x in ("text", "char", "clob", "json")):
+            return "text"
+        if any(x in t for x in ("int", "bool")):
+            return "integer"
+        if any(x in t for x in ("real", "double", "float", "decimal", "numeric")):
+            return "number"
+        return t.split("(", 1)[0].strip() or "unknown"
+
+    def schema(self) -> Dict[str, Any]:
+        """与 SqliteBackend.schema 同一口径；供 DualBackend 启动时硬比对。"""
+        self._ensure()
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_KEY, "
+                    "IS_NULLABLE, ORDINAL_POSITION "
+                    "FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() "
+                    "AND TABLE_NAME IN ('docs','meta') "
+                    "ORDER BY TABLE_NAME, ORDINAL_POSITION")
+                rows = cur.fetchall() or []
+        except Exception:                               # noqa: BLE001
+            conn.rollback()
+            raise
+        tables: Dict[str, Any] = {}
+        for r in rows:
+            name = str(r["TABLE_NAME"])
+            col = {
+                "name": str(r["COLUMN_NAME"]),
+                "type": self._schema_kind(r["DATA_TYPE"]),
+                "nullable": (str(r["IS_NULLABLE"]).upper() == "YES"
+                             and str(r["COLUMN_KEY"]).upper() != "PRI"),
+            }
+            entry = tables.setdefault(name, {"columns": [], "primary_key": []})
+            entry["columns"].append(col)
+            if str(r["COLUMN_KEY"]).upper() == "PRI":
+                entry["primary_key"].append(str(r["COLUMN_NAME"]))
+        return {"tables": tables}
+
     # ── 协议 ─────────────────────────────────────────────
     def put(self, ns: str, key: str, doc: Dict[str, Any]) -> None:
         body = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))

@@ -110,6 +110,30 @@ class DualBackend(StorageBackend):
                 raise DualBackendError(
                     "双库后端 %s 启动探测失败：%s: %s"
                     % (name, type(e).__name__, str(e)[:300])) from e
+        # 表结构必须一致：核心表 docs/meta 的列、类型族、主键、可空性逐项比对。
+        schemas: Dict[str, Any] = {}
+        for name, be in sorted(self._backends.items()):
+            fn = getattr(be, "schema", None)
+            if callable(fn):
+                try:
+                    schemas[name] = fn()
+                except Exception as e:                        # noqa: BLE001
+                    raise DualBackendError(
+                        "双库后端 %s 读取表结构失败：%s: %s"
+                        % (name, type(e).__name__, str(e)[:300])) from e
+        if schemas:
+            if len(schemas) != len(self._backends):
+                raise DualBackendError(
+                    "双库必须两边都能报告表结构；只有：%s"
+                    % "、".join(sorted(schemas)))
+            names = sorted(schemas)
+            base = schemas[names[0]]
+            for other in names[1:]:
+                if schemas[other] != base:
+                    raise DualBackendError(
+                        "双库表结构不一致（%s != %s）；必须同时支持 "
+                        "SQLite 和 MySQL 且 docs/meta 表结构一致"
+                        % (names[0], other))
         self._verified = True
 
     @classmethod

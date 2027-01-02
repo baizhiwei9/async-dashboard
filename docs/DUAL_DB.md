@@ -10,6 +10,8 @@
 - `get` 先读当前主库，缺 key 时从另一个库补；
 - `list` 合并两边（同 key 主库优先），`revision` 取两边最大值；
 - 主库可以随时切换（配置 `primary` 后重启；运行期可调用 `switch_primary()`）。
+- 两个库的 **表结构必须一致**：启动时逐项比对 `docs`、`meta` 的列名、列顺序、
+  类型族（TEXT/VARCHAR/LONGTEXT 归为 text）、主键、可空性；不一致直接拒绝启动。
 
 ## 启动硬检查
 
@@ -25,6 +27,13 @@ revision()  →  put(probe)  →  get(probe)  →  list(probe)
 存储的 `verify()` 钩子；因此挂上双库的看板 **起不来**，不会带着「随时可切」
 但实际缺一半存储的状态启动。MySQL 驱动缺失、DSN 错误、连不上、DDL 建不出，
 都会在这个阶段失败。
+
+### 主站必须双库
+
+`role=main` 的主站默认**强制** `DualBackend`：如果启动时存储不是 SQLite +
+MySQL 双库，直接抛 `DualBackendError`，不会降级到单库。`role=distributed`
+的客户端和测试/一次性本地预览可以用单库；后者要显式设
+`ASYNC_DASHBOARD_REQUIRE_DUAL=0`。
 
 ## 配置
 

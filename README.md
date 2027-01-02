@@ -257,6 +257,11 @@ ASYNC_DASHBOARD_STATE='dual:{"primary":"sqlite","sqlite":"sqlite:/var/lib/dash/p
   `put → get → list → delete + revision` 探测；任一库连不上、缺协议、
   读回不一致或 revision 不递增，直接抛 `DualBackendError`，`AsyncDashboard`
   起不来。不是告警，是硬失败；
+- **表结构校验**：两个库的 `docs` / `meta` 表必须列名、列顺序、类型族、
+  主键、可空性逐项一致；不一致同样启动失败；
+- **主站默认强制双库**：`role=main` 时没有 dual 后端直接起不来；单库只允许
+  `role=distributed` 的客户端。测试/一次性本地预览要放开单库，显式设
+  `ASYNC_DASHBOARD_REQUIRE_DUAL=0`；
 - `bootstrap:true` 首次启动把主库 `docs` 补到另一个库；之后随时把
   `"primary"` 改成 `"mysql"` 重启即可切主库（两边已经同写）；
 - MySQL 需要 `pip install 'async-dashboard[mysql]'`（`pymysql`）；缺驱动同样启动失败。
