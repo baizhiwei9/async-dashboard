@@ -43,6 +43,7 @@ CANONICAL_ENDPOINTS = [
     "/api/v1/tabs",
     "/api/v1/panels",
     "/api/v1/facts",
+    "/api/v1/datasets",
     "/api/v1/images",
     "/api/v1/state",
 ]

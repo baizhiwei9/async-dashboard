@@ -100,6 +100,7 @@ dash.serve()
 | GET | `/api/v1/tabs` | 标签列表 |
 | GET | `/api/v1/tabs/<id>` | 单标签 + 窗口 |
 | GET | `/api/v1/facts?domain=&since=&limit=` | 事实行 |
+| GET | `/api/v1/datasets?task=&dataset=&machine=&date=` | 数据集快照（加 `include_rows=1` 返回行） |
 | GET | `/api/v1/events?since=<rev>&timeout=25` | 长轮询等版本变化 |
 | GET | `/api/v1/sync?date=&domain=&status=` | 同步账本：当天数据同步到 Server 没有 |
 | GET | `/api/v1/changes?origin=&since=&limit=` | 按 origin 的 seq 增量拉标签/窗口/事实/图片/墓碑 |
@@ -113,6 +114,7 @@ dash.serve()
 | POST | `/api/v1/tabs` | upsert 标签 |
 | POST | `/api/v1/panels` | upsert 窗口 |
 | POST | `/api/v1/publish` | 事实行，兼容 PR237 的 `{domain, rows}` |
+| POST | `/api/v1/datasets` | 数据集同步：gzip JSON（也可明文）落展示层 |
 | POST | `/api/v1/sync` | 整包同步（`allow_ingest=true` 的节点都能收，不只 main） |
 | POST | `/api/v1/sync/retry` | 强制重推 pending/failed |
 | GET | `/api/v1/drain?server=&since=` | 按游标拉某节点的事实行 |
@@ -245,11 +247,28 @@ with lock.write():  # 写写互斥、读写互斥
 ## 范本样
 
 - 标签一个窗口都没有 → 顶部展示范本样（`meta.template` 优先，其次该大类的内置样例；
-  `factor` 因子大类有专属样例，其余回退到通用样例）；
+  `factor` 因子大类、`physical` 实物研究站有专属样例，其余回退到通用样例）；
 - `template` 型窗口没拿到数据 → 顶部展示 `sample`；
 - `iframe` 缺 `src`、图片缺地址、图例为空 → 同样展示样例并说明原因。
 
 这样新接入的任务先看到「应该长什么样」，而不是空白页。
+
+## 数据集同步（gzip JSON，不是网页包）
+
+`POST /api/v1/datasets` 收 gzip 压缩的 JSON（`dataset/1`），解压后落到展示
+层 `datasets`，再直接生成 `table` 窗口。主站因此还能用
+`GET /api/v1/datasets` 取到行列做分析，而不是只拿到一页 HTML。
+
+- 展示层默认保留 7 天，调用方请求可到 30 天；客户端原始 SQLite 不动；
+- 按 `task + data_date` 防覆写：本机声明该任务且当天已有本机数据时拒收
+  （409），同来源同日不同内容拒收，同内容幂等 skip；
+- 机器白名单沿用 `allowed_machines`（部署里通常是 `NAS` / `coze` /
+  `DoMate` / `Hermes` 四台）；
+- 默认显示成「实物研究站」大 tab（`physical`）下的横向子 tab
+  （`meta.subtab=true`），不是纵向堆页；
+- 客户端：`DashboardClient.push_dataset_sync()` / `fetch_datasets_sync()`。
+
+字段、接口和冲突规则见 [docs/DATASET_SYNC.md](docs/DATASET_SYNC.md)。
 
 ## 测试
 
@@ -302,10 +321,10 @@ client 只能写/同步自己 `machine` 的数据，跨机器写直接 403。
   密钥**按机器名发**，只写在仓外 `secrets.json` 的 `center.machine_tokens`：
 
 ```json
-{"center": {"machine_tokens": {"NAS": "<密钥>", "DockerMate": "<密钥>", "扣子": "<密钥>"}}}
+{"center": {"machine_tokens": {"NAS": "<密钥>", "coze": "<密钥>", "DoMate": "<密钥>", "Hermes": "<密钥>"}}}
 ```
 
-三台机器现在可以**共用一把**（三个值写成同一个），以后也可以**一台一把**：服务端
+四台机器现在可以**共用一把**（四个值写成同一个），以后也可以**一台一把**：服务端
 按「这把密钥命中了哪几台机器」判断身份，拆分密钥不用改代码、不用重新签发。
 
 | 场景 | 请求头 | 结果 |

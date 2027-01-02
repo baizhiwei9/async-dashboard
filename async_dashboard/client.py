@@ -168,13 +168,17 @@ class DashboardClient:
 
     def _request_raw(self, path: str, data: bytes,
                      content_type: str = "application/zip",
-                     kind: str = "") -> Dict[str, Any]:
+                     kind: str = "",
+                     headers: Optional[Dict[str, str]] = None,
+                     timeout: Optional[float] = None) -> Dict[str, Any]:
         """二进制 POST（上传压缩包/图片用），错误语义与 ``_request`` 一致。"""
         req = urllib.request.Request(self.base + path, data=data, method="POST",
                                      headers={**self._headers(),
-                                              "Content-Type": content_type})
+                                              "Content-Type": content_type,
+                                              **(headers or {})})
         try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout, 15.0)) as r:
+            wait = self.timeout if timeout is None else float(timeout)
+            with urllib.request.urlopen(req, timeout=max(wait, 15.0)) as r:
                 raw = r.read().decode("utf-8", "replace")
             try:
                 return self._normalize(json.loads(raw), kind)
@@ -288,6 +292,80 @@ class DashboardClient:
         if not self.base:
             return {"ok": False, "skipped": "no url"}
         return self._request("GET", "/api/v1/state", None, None)
+
+    # ── 数据集同步：数据而不是网页，gzip JSON ─────────────────────────
+    def push_dataset_sync(self, task: str, columns=None, rows=None, *,
+                          dataset: str = "main", data_date: str = "",
+                          title: str = "", caption: str = "", note: str = "",
+                          source: str = "", retention_days: int = 7,
+                          display: Optional[Dict[str, Any]] = None,
+                          meta: Optional[Dict[str, Any]] = None,
+                          compress: bool = True,
+                          timeout: Optional[float] = None) -> Dict[str, Any]:
+        """把一张表（或一组行）压缩后 POST 到主站的数据集接口。
+
+        ``task`` 是防覆写的任务键；``dataset`` 是这张表的 key。默认显示目标
+        是「实物研究站」大 tab（``p_physical``），面板用 ``task`` 作 K2 子 tab；
+        调用方可用 ``display={...}`` 覆盖（tab/tab_title/panel/title/...）。
+
+        为了不互相覆盖，同一任务同一天只接受一包；平衡表 / 天气 / 矿端应使用
+        不同的 task 键（或自行保证同任务同一天只发一次）。
+        """
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        from .dataset_sync import DATASET_SCHEMA, encode_dataset
+
+        payload = {
+            "schema": DATASET_SCHEMA,
+            "task": task,
+            "dataset": dataset,
+            "data_date": data_date or time.strftime("%Y-%m-%d"),
+            "columns": columns,
+            "rows": rows or [],
+            "title": title,
+            "caption": caption,
+            "note": note,
+            "source": source,
+            "retention_days": int(retention_days or 7),
+            "meta": meta or {},
+            "display": display or {},
+        }
+        if compress:
+            raw = encode_dataset(payload)
+            return self._request_raw(
+                "/api/v1/datasets", raw, content_type="application/json",
+                kind="dataset", headers={"Content-Encoding": "gzip"},
+                timeout=timeout)
+        raw = json.dumps(payload, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+        return self._request_raw(
+            "/api/v1/datasets", raw, content_type="application/json",
+            kind="dataset", timeout=timeout)
+
+    def fetch_datasets_sync(self, task: str = "", dataset: str = "",
+                            machine: str = "", data_date: str = "",
+                            include_rows: bool = False) -> Dict[str, Any]:
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        return self._request("GET", "/api/v1/datasets", {
+            "task": task or None, "dataset": dataset or None,
+            "machine": machine or None, "date": data_date or None,
+            "include_rows": "1" if include_rows else None,
+        }, None)
+
+    def fetch_dataset_sync(self, task: str, dataset: str, *,
+                           machine: str = "", data_date: str = "",
+                           include_rows: bool = True) -> Dict[str, Any]:
+        if not self.base:
+            return {"ok": False, "skipped": "no url"}
+        path = "/api/v1/datasets/%s/%s" % (
+            urllib.parse.quote(str(task or ""), safe=""),
+            urllib.parse.quote(str(dataset or ""), safe=""),
+        )
+        return self._request("GET", path, {
+            "machine": machine or None, "date": data_date or None,
+            "include_rows": "1" if include_rows else None,
+        }, None)
 
     # ── HTML 压缩包：tab 是 key，zip 是 value ──
     def push_bundle_sync(self, tab: str, data: bytes, *, entry: str = "index.html",

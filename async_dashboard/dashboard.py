@@ -67,6 +67,12 @@ def _expired(expires_at, ref=None) -> bool:
     return ts <= base
 
 
+def _date_prefix(value: Any) -> str:
+    """取 ``YYYY-MM-DD`` 前缀；窗口日期、data_date、data_time 都可用。"""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", str(value or ""))
+    return m.group(1) if m else ""
+
+
 _ORIGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
 _LOG = logging.getLogger(__name__)
@@ -100,6 +106,7 @@ class AsyncDashboard:
     NS_META = "meta"          # 每 origin 的单调 seq、pull 游标
     NS_TOMB = "tombstones"    # 删除墓碑：{kind,key,origin,seq,deleted_at}
     NS_PENDING = "pull_pending"   # pull 方向还没取到本体的 blob（issue #55）
+    NS_DATASET = "datasets"   # 数据同步模式的展示层快照（TTL 7/30 天）
 
     #: pull 方向一次最多拉多少条
     PULL_LIMIT = 500
@@ -1096,6 +1103,7 @@ class AsyncDashboard:
                 last = (self.purge_panels() if self.panel_retention_days > 0
                         else {"skipped": "disabled", "removed": 0})
                 last["tombstones"] = self.purge_tombstones()
+                last["datasets"] = self.purge_datasets()
             except Exception as e:                             # noqa: BLE001
                 last = {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
             if once:
@@ -1487,6 +1495,288 @@ class AsyncDashboard:
             rows.append(doc)
         rows.sort(key=lambda x: (str(x.get("date") or ""), str(x.get("metric") or "")))
         return rows[-int(limit):] if limit else rows
+
+    # ── 数据集同步（gzip JSON → 展示层，短保留） ───────────────────────────
+    def local_task_keys(self) -> Set[str]:
+        """接收端本机当前声明的任务键。
+
+        优先取 ``labels.meta.tasks``（Precious 采集器就是这么声明本机任务的）。
+        没有标签元数据时，子类可以覆写本方法或设置 ``self.local_tasks``。
+        """
+        names = {str(x) for x in (self.machine, self.server_id) if str(x)}
+        out = {str(x) for x in (getattr(self, "local_tasks", None) or [])}
+        try:
+            tabs = self.tabs("all")
+        except Exception:                                      # noqa: BLE001
+            tabs = []
+        for tab in tabs:
+            owner = str(tab.get("machine") or tab.get("server_id") or "")
+            if owner and owner not in names:
+                continue
+            meta = _as_dict(tab.get("meta"))
+            for task in meta.get("tasks") or []:
+                if str(task or "").strip():
+                    out.add(str(task).strip())
+        return out
+
+    def dataset_local_day(self, task: str, data_date: str) -> bool:
+        """本机是否已有该任务当天的数据（防覆写检查）。
+
+        默认看两处本机自己的内容：展示层 dataset 快照，以及本机任务写在
+        窗口 ``meta.task`` / ``meta.date``（或 data_date / data_time）里的
+        当日页面。远端机器写的快照/窗口不算「本机」。
+        若某个部署的原始任务库不在展示层里，子类覆写本方法去查自己的库
+        即可；接口保持一致。
+        """
+        from .dataset_sync import is_expired
+        task, data_date = str(task or ""), str(data_date or "")
+        for doc in self.storage.list(self.NS_DATASET):
+            if is_expired(doc):
+                continue
+            if (str(doc.get("machine") or "") == str(self.machine)
+                    and str(doc.get("task") or "") == task
+                    and str(doc.get("data_date") or "") == data_date):
+                return True
+        for doc in self.storage.list(self.NS_PANEL):
+            meta = _as_dict(doc.get("meta"))
+            if str(meta.get("task") or "") != task:
+                continue
+            if str(doc.get("machine") or self.origin_of(doc) or "") != str(self.machine):
+                continue
+            raw = (meta.get("date") or meta.get("data_date")
+                   or meta.get("data_time") or "")
+            if _date_prefix(raw) == data_date:
+                return True
+        return False
+
+    def ingest_dataset(self, payload: Dict[str, Any], *, machine: str = "") -> Dict[str, Any]:
+        """收一包数据并落展示层；不接收网页包。
+
+        防覆写规则（按任务名 + 数据日）：
+
+        * 本机正在声明这个任务、且本机已经有当天的本机数据 → 409，跳过；
+        * 同一来源机器同一天已经有内容不同的包 → 409，不静默覆盖；
+        * 同一来源机器同一天、内容 sha 相同 → 幂等 skip；
+        * 本机没有该任务 / 没有当天数据 / 数据不是本机写的 → 接收。
+        """
+        from .dataset_sync import (DatasetError, dataset_public, expires_at_iso,
+                                   is_expired, normalize_payload, snapshot_base)
+        rec = normalize_payload(payload)
+        machine = str(machine or self.machine)
+        if not self.machine_allowed(machine):
+            raise DatasetError("机器名不在白名单内：%s" % machine,
+                               code="machine_not_allowed", status=403)
+
+        task, data_date = rec["task"], rec["data_date"]
+        live = [d for d in self.storage.list(self.NS_DATASET) if not is_expired(d)]
+        same_task_day = [d for d in live
+                         if str(d.get("task") or "") == task
+                         and str(d.get("data_date") or "") == data_date]
+        same_source = [d for d in same_task_day
+                       if str(d.get("machine") or "") == machine]
+
+        # 本机自己正在跑这个任务，且当天已有本机数据：不让远端覆盖。
+        if task in self.local_task_keys() and self.dataset_local_day(task, data_date):
+            raise DatasetError(
+                "本机任务 %s 在 %s 已有当天数据；拒绝远端覆盖" % (task, data_date),
+                code="local_day_exists", status=409)
+
+        if same_source:
+            if any(str(d.get("content_sha256") or "") == rec["content_sha256"]
+                   for d in same_source):
+                return {
+                    "ok": True, "skipped": True, "reason": "duplicate",
+                    "task": task, "dataset": rec["dataset"],
+                    "data_date": data_date, "machine": machine,
+                    "message": "同一来源机器同一天同内容，已跳过一次",
+                }
+            raise DatasetError(
+                "来源机器 %s 的任务 %s 在 %s 已有不同内容的数据；"
+                "不静默覆盖" % (machine, task, data_date),
+                code="same_origin_day_conflict", status=409)
+
+        # 同一任务的同名数据（不同机器）分别落在各 origin 下，互不覆盖；
+        # 本机自己写的任务才会触发上面的 local_day_exists。
+        base = snapshot_base(machine, task, rec["dataset"], data_date)
+        received_at = now_iso()
+        display = rec["display"]
+        row = {
+            "schema": rec["schema"],
+            "machine": machine,
+            "task": task,
+            "dataset": rec["dataset"],
+            "data_date": data_date,
+            "columns": rec["columns"],
+            "rows": rec["rows"],
+            "column_count": rec["column_count"],
+            "row_count": rec["row_count"],
+            "truncated_cols": rec["truncated_cols"],
+            "truncated_rows": rec["truncated_rows"],
+            "caption": rec["caption"],
+            "note": rec["note"],
+            "title": rec["title"],
+            "meta": rec["meta"],
+            "source": rec["source"],
+            "retention_days": rec["retention_days"],
+            "content_sha256": rec["content_sha256"],
+            "received_at": received_at,
+            "expires_at": expires_at_iso(rec["expires_at_ts"]),
+            "expires_at_ts": rec["expires_at_ts"],
+            "display": display,
+        }
+        key, stored = self._put_doc(self.NS_DATASET, base, row, origin=machine)
+
+        panel_result = None
+        if display.get("enabled", True):
+            table_data = {
+                "columns": rec["columns"],
+                "rows": rec["rows"],
+                "caption": rec["caption"] or rec["title"],
+                "note": rec["note"],
+            }
+            if rec["truncated_rows"]:
+                table_data["truncated_rows"] = rec["truncated_rows"]
+            if rec["truncated_cols"]:
+                table_data["truncated_cols"] = rec["truncated_cols"]
+            panel_meta = {
+                "section": display.get("section") or "physical",
+                "subtab": True,
+                "sync_mode": "dataset",
+                "task": task,
+                "dataset": rec["dataset"],
+                "data_date": data_date,
+                "received_at": received_at,
+                "expires_at": stored.get("expires_at"),
+                "expires_at_ts": stored.get("expires_at_ts"),
+                "snapshot": base,
+                "machine": machine,
+                "source": rec["source"],
+            }
+            msg = Message(
+                tab_id=display["tab"],
+                tab_title=display["tab_title"],
+                mode="upsert",
+                order=display["order"],
+                server_id=machine,
+                machine=machine,
+                visibility=display["visibility"],
+                meta={"section": display.get("section") or "physical",
+                      "dataset_sync": True},
+                panels=[Panel(
+                    id=display["panel"],
+                    label_id=display["tab"],
+                    title=display["title"],
+                    kind="table",
+                    order=display["panel_order"],
+                    data=table_data,
+                    server_id=machine,
+                    machine=machine,
+                    meta=panel_meta,
+                )],
+            )
+            panel_result = self.write_message(msg)
+
+        public = dataset_public(stored, include_rows=False)
+        return {
+            "ok": True,
+            "stored": True,
+            "task": task,
+            "dataset": rec["dataset"],
+            "data_date": data_date,
+            "machine": machine,
+            "snapshot": public,
+            "display": panel_result,
+        }
+
+    def list_datasets(self, *, task: str = "", dataset: str = "",
+                      machine: str = "", data_date: str = "",
+                      include_rows: bool = False) -> List[Dict[str, Any]]:
+        from .dataset_sync import dataset_public, is_expired
+        out: List[Dict[str, Any]] = []
+        for doc in self.storage.list(self.NS_DATASET):
+            if is_expired(doc):
+                continue
+            if task and str(doc.get("task") or "") != str(task):
+                continue
+            if dataset and str(doc.get("dataset") or "") != str(dataset):
+                continue
+            if machine and str(doc.get("machine") or "") != str(machine):
+                continue
+            if data_date and str(doc.get("data_date") or "") != str(data_date):
+                continue
+            out.append(dataset_public(doc, include_rows=include_rows))
+        out.sort(key=lambda d: (str(d.get("task") or ""),
+                                str(d.get("dataset") or ""),
+                                str(d.get("data_date") or ""),
+                                str(d.get("machine") or "")))
+        return out
+
+    def get_dataset(self, task: str, dataset: str, *, machine: str = "",
+                    data_date: str = "", include_rows: bool = True) -> Optional[Dict[str, Any]]:
+        from .dataset_sync import dataset_public, is_expired
+        candidates = []
+        for doc in self.storage.list(self.NS_DATASET):
+            if is_expired(doc):
+                continue
+            if (str(doc.get("task") or "") != str(task)
+                    or str(doc.get("dataset") or "") != str(dataset)):
+                continue
+            if machine and str(doc.get("machine") or "") != str(machine):
+                continue
+            if data_date and str(doc.get("data_date") or "") != str(data_date):
+                continue
+            candidates.append(doc)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda d: (str(d.get("data_date") or ""),
+                                       str(d.get("received_at") or "")),
+                        reverse=True)
+        return dataset_public(candidates[0], include_rows=include_rows)
+
+    def purge_datasets(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """清掉展示层里过期的 dataset 快照，以及对应的 table 窗口。"""
+        from .dataset_sync import is_expired
+        ref = time.time() if now is None else float(now)
+        removed = 0
+        panels = 0
+        for doc in list(self.storage.list(self.NS_DATASET)):
+            if not is_expired(doc, ref):
+                continue
+            base = str(doc.get("key") or "")
+            origin = self.origin_of(doc)
+            try:
+                if self.storage.delete(self.NS_DATASET,
+                                       self._scoped_key(base, origin)):
+                    removed += 1
+            except Exception:                                  # noqa: BLE001
+                continue
+            if not base:
+                continue
+            for panel in list(self.storage.list(self.NS_PANEL)):
+                meta = _as_dict(panel.get("meta"))
+                if meta.get("sync_mode") != "dataset":
+                    continue
+                if str(meta.get("snapshot") or "") != base:
+                    continue
+                try:
+                    if self._delete_with_tombstone(
+                            self.NS_PANEL, panel, "panel",
+                            "%s/%s" % (panel.get("label_id") or "",
+                                       panel.get("id") or ""),
+                            tab=panel.get("label_id") or "",
+                            panel=panel.get("id") or "",
+                            reason="dataset_retention"):
+                        panels += 1
+                except Exception:                              # noqa: BLE001
+                    continue
+        out: Dict[str, Any] = {"datasets": removed, "panels": panels}
+        vac = getattr(self.storage, "vacuum", None)
+        if (removed or panels) and callable(vac):
+            try:
+                out["vacuum"] = vac()
+            except Exception as e:                             # noqa: BLE001
+                out["vacuum"] = {"ok": False, "error": str(e)[:120]}
+        return out
 
     # ── 同步 ──
     def _is_local_doc(self, doc: Dict[str, Any]) -> bool:
@@ -2464,6 +2754,7 @@ class AsyncDashboard:
         return {"images": self.purge_images(days=days),
                 "bundles": self.purge_bundles(now=None),
                 "panels": self.purge_panels(days=days),
+                "datasets": self.purge_datasets(),
                 "tombstones": self.purge_tombstones()}
 
     def mount_routes(self, app) -> None:
@@ -2511,6 +2802,7 @@ class AsyncDashboard:
                 if self.panel_retention_days > 0:
                     await asyncio.to_thread(self.purge_panels)
                 await asyncio.to_thread(self.purge_tombstones)
+                await asyncio.to_thread(self.purge_datasets)
             except Exception:                                 # noqa: BLE001
                 pass
             await asyncio.sleep(max(600.0, float(interval)))

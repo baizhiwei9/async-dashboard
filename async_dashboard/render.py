@@ -60,7 +60,40 @@ FACTOR_SAMPLE = """
 </div>
 """
 
-TYPE_SAMPLES = {"factor": FACTOR_SAMPLE}
+#: 实物研究站：一个大 tab，下面横向切平衡表 / 天气 / 矿端，不纵向堆页。
+PHYSICAL_SAMPLE = """
+<div class="sample-card">
+  <div class="sample-title">范本样 · 实物研究站</div>
+  <nav class="subtabs">
+    <button data-sub="phys_balance" class="active">平衡表</button>
+    <button data-sub="phys_weather">天气</button>
+    <button data-sub="phys_mine">矿端</button>
+  </nav>
+  <div class="subpanel active" data-sub="phys_balance">
+    <div class="sample-grid">
+      <div class="sample-kpi"><b>玉米</b><span>供需平衡表</span></div>
+      <div class="sample-kpi"><b>大豆</b><span>供需平衡表</span></div>
+      <div class="sample-kpi"><b>精炼铜</b><span>供需平衡表</span></div>
+    </div>
+  </div>
+  <div class="subpanel" data-sub="phys_weather">
+    <div class="sample-grid">
+      <div class="sample-kpi"><b>ENSO</b><span>状态跟踪</span></div>
+      <div class="sample-kpi"><b>Nino-3.4</b><span>产区线索</span></div>
+    </div>
+  </div>
+  <div class="subpanel" data-sub="phys_mine">
+    <div class="sample-grid">
+      <div class="sample-kpi"><b>矿端事件</b><span>披露台账</span></div>
+      <div class="sample-kpi"><b>事件触发</b><span>影响路径</span></div>
+    </div>
+  </div>
+  <div class="sample-note">接入方用数据同步模式推真实数据后，这里会换成
+    平衡表 / 天气 / 矿端三个横向子 tab；没有窗口时保留本范本样。</div>
+</div>
+"""
+
+TYPE_SAMPLES = {"factor": FACTOR_SAMPLE, "physical": PHYSICAL_SAMPLE}
 
 
 def type_sample(type_key: str) -> str:
@@ -831,7 +864,10 @@ def _is_window(panel: Dict[str, Any]) -> bool:
     meta = panel.get("meta") or {}
     if kind in ("htmlzip", "iframe", "image"):
         return True
-    return bool(meta.get("embed") or meta.get("bundle") or meta.get("image"))
+    # 结构化 table/metrics 默认纵向排；数据同步模式显式标 subtab 的才进
+    # 二级横向 tab，避免把所有已有表格页都改成 tab 布局。
+    return bool(meta.get("embed") or meta.get("bundle") or meta.get("image")
+                or meta.get("subtab"))
 
 
 def _render_panel_group(panels: List[Dict[str, Any]], *, local: str,
@@ -1267,7 +1303,8 @@ def _drop_test_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 _CANONICAL_SECTION_TABS = {"p_realestate", "p_industry", "p_stock", "p_bond",
                            "p_macro", "p_liquidity", "p_factor", "p_futures",
-                           "p_image", "p_macro_bond", "p_misc"}
+                           "p_image", "p_macro_bond", "p_misc",
+                           "p_physical"}
 
 
 def _drop_retired_tabs(tabs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1313,6 +1350,9 @@ TYPE_ORDER = (
               # 2027-01-01：用户要求「大宗商品概览」独立成顶层大 tab（与股票/
               # 期货平行），只装商品概览挑选的项目，不再混在期货策略里。
               "commodity",
+              # 2027-01-02：实物研究站独立成顶层大 tab；下面用 K2 横向子 tab
+              # 切平衡表 / 天气 / 矿端，不做成纵向堆叠的子页面。
+              "physical",
               # 2026-12-24：涨跌概率回补调优日报独立成「预测回补」顶层 tab。
               "predict", "image", "overview", "misc")
 TYPE_TITLES = {"intraday": "盘中",
@@ -1328,6 +1368,7 @@ TYPE_TITLES = {"intraday": "盘中",
                "allocation": "资产配置",
                "liquidity": "流动性", "factor": "因子",
                "futures": "期货", "commodity": "大宗商品概览",
+               "physical": "实物研究站",
                "predict": "预测回补",
                "image": "我的图片", "overview": "总览",
                "misc": "其他"}
@@ -1360,6 +1401,10 @@ _SECTION_ALIASES = {
     "commodity": "commodity", "commodities": "commodity",
     "commodity_overview": "commodity", "大宗商品": "commodity",
     "大宗商品概览": "commodity",
+    # 2027-01-02：实物研究站（平衡表 / 天气 / 矿端）独立成顶层 tab。
+    "physical": "physical", "physical_research": "physical",
+    "physical_station": "physical", "实物研究站": "physical",
+    "实物研究": "physical", "实物供给": "physical",
     "期货": "futures",
     # 2026-12-24：概率回补/校准报告单独成「预测回补」tab
     "predict": "predict", "predict_backfill": "predict",
@@ -1397,6 +1442,8 @@ _TASK_TYPES = {
     "local_debt_weekly": "fiscal", "mpa_briefing": "fiscal",
     "usd_repo_collateral": "liquidity", "margin_season": "liquidity",
     "crude_weekly": "futures", "smc_watch": "futures",
+    # 2027-01-02：实物研究站的子任务（平衡表 / 天气 / 矿端）归「实物研究站」。
+    "physical_research": "physical", "physical_station": "physical",
     # 选股类（个股名单/买点/持仓）归「资产配置」；指数与大盘留在股票
     "concept_scan": "allocation", "five_system_concept": "allocation",
     "general_growth": "allocation", "longxia": "allocation",
@@ -1419,6 +1466,8 @@ _TITLE_TYPE_RULES = (
     (("流动性", "资金面", "两融", "融资", "回购", "shibor", "同业"),
      "liquidity"),
     (("楼市", "地产", "二手房", "房价", "房地产", "挂牌"), "realestate"),
+    # 2027-01-02：实物研究站先于「大宗商品」/「商品」规则。
+    (("实物研究", "实物供给", "矿端事件"), "physical"),
     # 2027-01-01：「大宗商品」先于泛「商品」规则，避免概览/比价日报落回期货。
     (("大宗商品",), "commodity"),
     (("期货", "原油", "商品", "基差"), "futures"),
@@ -1486,6 +1535,8 @@ def _panel_type(panel: Dict[str, Any], tab: Dict[str, Any]) -> str:
     # 期货基本面×缠论共振日报被挑进来），也不要被标题规则抢回期货。
     if tab_type == "commodity":
         return "commodity"
+    if tab_type == "physical":
+        return "physical"
     from_title = _title_type(str(panel.get("title") or ""))
     if from_title:
         return from_title
