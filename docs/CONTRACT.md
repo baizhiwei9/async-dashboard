@@ -100,6 +100,8 @@ GET /api/v1/tabs
 GET /api/v1/tabs/<id>
 GET /api/v1/panels?tab=<id>
 GET /api/v1/facts?domain=&since=&limit=
+GET /api/v1/datasets?task=&dataset=&machine=&date=&include_rows=1
+GET /api/v1/datasets/<task>/<dataset>
 GET /api/v1/events?since=<rev>&timeout=25
 GET /
 ```
@@ -111,6 +113,7 @@ POST /api/v1/messages
 POST /api/v1/tabs
 POST /api/v1/panels
 POST /api/v1/publish
+POST /api/v1/datasets       # gzip(JSON) 数据集同步，落展示层
 POST /api/v1/sync          # allow_ingest=true 的节点都能收
 POST /api/v1/servers
 GET  /api/v1/drain?server=&since=
@@ -230,7 +233,8 @@ with lock.write(): ...
 ## 九、范本样
 
 - 标签没有窗口 → 顶部展示范本样（`tab.template` 优先，其次该大类的内置样例）；
-- 内置样例按大类区分：`factor`（因子）有专属样例，其余大类回退到通用样例；
+- 内置样例按大类区分：`factor`（因子）、`physical`（实物研究站）有专属样例，
+  其余大类回退到通用样例；
 - `template` 窗口没有 `data` → 顶部展示 `sample`；
 - `iframe` 缺 `src`、图片缺地址、图例为空 → 展示样例并写明缺什么。
 
@@ -247,7 +251,7 @@ with lock.write(): ...
 
 ### 按机器名的密钥（推 / 拉）
 
-- 配置：`center.machine_tokens = {"NAS": "...", "DockerMate": "...", "扣子": "..."}`
+- 配置：`center.machine_tokens = {"NAS": "...", "coze": "...", "DoMate": "...", "Hermes": "..."}`
   （值可以是字符串或 `{"token": ..., "enabled": false}`）；
 - 请求头：`X-Dashboard-Token: <密钥>`，或 `Authorization: Bearer <密钥>`；
 - 一台一把 → 机器名由密钥直接绑定，写别台 403；
@@ -264,3 +268,21 @@ with lock.write(): ...
 - 渲染器**不输出** machine / server；
 - `GET /api/v1/machines`、`/machines/<name>`、`tabs?machine=`、`sync/retry?machine=`；
 - 同步账本键：`server|machine|domain|date|target`。
+
+## 十一、数据集同步（dataset sync）
+
+- **数据，不是网页**：`POST /api/v1/datasets` 收 `gzip(JSON)` 或明文 JSON，
+  schema 为 `dataset/1`；落展示层 `datasets`，并生成 `table` 窗口；
+- **展示层短保留**：默认 7 天、最长 30 天；客户端原始 SQLite 不传、不改；
+- **防覆写**：按 task + data_date。本机声明该任务且本机当天已有本机数据
+  → 409 `local_day_exists`；同来源机器同日同内容 → 幂等 skip；同来源
+  同日不同内容 → 409 `same_origin_day_conflict`；不同机器各自按 origin 保存；
+- **本机判定**：默认用 `labels.meta.tasks`；本机当天数据默认查展示层。
+  只存原始库的部署可覆写 `dataset_local_day()`；
+- **显示**：默认 `physical`「实物研究站」顶层大类、`p_physical` 标签；
+  多个数据集用 `meta.subtab=true` 的 table 窗口，横向子 tab 切换；
+- **机器白名单**：沿用 `allowed_machines`（NAS / coze / DoMate / Hermes…）；
+- **客户端**：`DashboardClient.push_dataset_sync()`、`fetch_datasets_sync()`，
+  服务端读取用 `GET /api/v1/datasets[/<task>/<dataset>]`。
+
+完整字段与示例见 [docs/DATASET_SYNC.md](DATASET_SYNC.md)。

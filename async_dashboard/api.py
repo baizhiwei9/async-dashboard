@@ -290,6 +290,7 @@ class DashboardAPI:
                                                 "/api/v1/changes",
                                                 "/api/v1/bundles", "/api/v1/embeds",
                                                 "/api/v1/panels/purge",
+                                                "/api/v1/datasets",
                                                 "/api/v1/images", "/api/v1/blobs/<sha256>",
                                                 "/api/v1/write-status",
                                                 "/api/v1/events",
@@ -311,6 +312,8 @@ class DashboardAPI:
             return await self._embeds(req)
         if path.startswith("/api/v1/bundles") or path.startswith("/api/bundles"):
             return await self._bundles(req)
+        if path.startswith("/api/v1/datasets") or path.startswith("/api/datasets"):
+            return await self._datasets(req)
         if not self._read_ok(req):
             return Response.error("密钥/token 不对", 401)
 
@@ -362,6 +365,75 @@ class DashboardAPI:
         if not self._write_ok(req):
             return Response.error("写接口需要 token（X-Dashboard-Token）", 401)
         return await fn(req.json(), req)
+
+    # ── 数据集同步：/api/v1/datasets（POST gzip JSON；GET 反向拉取）──
+    async def _datasets(self, req: Request) -> Response:
+        from .dataset_sync import DatasetError, decode_dataset
+
+        parts = _split(req.path)
+        if parts and parts[0] == "api":
+            parts = parts[1:]
+        if parts and parts[0] == "v1":
+            parts = parts[1:]
+        rest = parts[1:] if parts and parts[0] == "datasets" else []
+
+        if req.method == "POST":
+            if rest == ["purge"]:
+                if not self._admin_ok(req):
+                    return Response.error("清理接口需要 admin token", 401)
+                got = await asyncio.to_thread(self.dash.purge_datasets)
+                return Response.json({"ok": True, **got})
+            if rest:
+                return Response.error("数据接口只支持 POST /api/v1/datasets", 404)
+            if not self._write_ok(req):
+                return Response.error("写接口需要 token（X-Dashboard-Token）", 401)
+            busy = self.dash.write_busy()
+            if busy.get("busy"):
+                return self._busy_response("dataset")
+            try:
+                payload = decode_dataset(req.body,
+                                         req.header("content-encoding") or "")
+                got = await asyncio.to_thread(
+                    self.dash.ingest_dataset, payload,
+                    machine=self._writer_name(req))
+            except DatasetError as e:
+                return Response.json({
+                    "ok": False, "error": e.code,
+                    "message": e.message, "skipped": e.status == 409,
+                }, status=e.status)
+            except Exception as e:                            # noqa: BLE001
+                return Response.error("%s: %s" % (type(e).__name__,
+                                                  str(e)[:300]), 500)
+            return Response.json(got)
+
+        if req.method != "GET":
+            return Response.error("只支持 GET / POST", 405)
+        if not self._read_ok(req):
+            return Response.error("密钥/token 不对", 401)
+        if not rest:
+            rows = await asyncio.to_thread(
+                self.dash.list_datasets,
+                task=req.query.get("task") or "",
+                dataset=req.query.get("dataset") or "",
+                machine=req.query.get("machine") or "",
+                data_date=req.query.get("date") or req.query.get("data_date") or "",
+                include_rows=_query_bool(req.query.get("include_rows"), False),
+            )
+            return Response.json({"ok": True, "datasets": rows,
+                                  "count": len(rows)})
+        if len(rest) == 2:
+            got = await asyncio.to_thread(
+                self.dash.get_dataset, rest[0], rest[1],
+                machine=req.query.get("machine") or "",
+                data_date=req.query.get("date") or req.query.get("data_date") or "",
+                include_rows=_query_bool(req.query.get("include_rows"), True),
+            )
+            if not got:
+                return Response.json({"ok": False, "error": "dataset_not_found",
+                                      "message": "没有这份数据集"},
+                                     status=404)
+            return Response.json({"ok": True, "dataset": got})
+        return Response.error("数据接口路径不对", 404)
 
     # ── 读 ──
     async def _health(self) -> Response:
