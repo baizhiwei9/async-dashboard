@@ -126,8 +126,15 @@ class DualBackend(StorageBackend):
             if not str(data.get(key) or "").strip():
                 raise DualBackendError("双库配置缺少 %s" % key)
         from ..storage import backend_from_spec
-        sqlite = backend_from_spec(str(data["sqlite"]))
-        mysql = backend_from_spec(str(data["mysql"]))
+        try:
+            sqlite = backend_from_spec(str(data["sqlite"]))
+            mysql = backend_from_spec(str(data["mysql"]))
+        except DualBackendError:
+            raise
+        except Exception as e:                            # noqa: BLE001
+            raise DualBackendError(
+                "双库后端初始化失败：%s: %s"
+                % (type(e).__name__, str(e)[:300])) from e
         if getattr(sqlite, "name", "") != "sqlite":
             raise DualBackendError("dual.sqlite 必须解析成 SQLite 后端，得到 %s"
                                    % getattr(sqlite, "name", "?"))
