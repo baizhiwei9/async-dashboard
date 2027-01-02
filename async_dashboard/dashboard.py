@@ -129,6 +129,11 @@ class AsyncDashboard:
             else backend_from_spec(storage)
         if not hasattr(self.storage, "put"):
             self.storage = MemoryBackend()
+        # 数据库接口启动检查：双库后端会在这里硬校验两边都能写/读；
+        # 任一库不可用直接抛错，服务不带着「随时可切」的假象启动。
+        verify = getattr(self.storage, "verify", None)
+        if callable(verify):
+            verify()
         self.role = role if role in ("main", "distributed") else "main"
         default_id = "main" if self.role == "main" else socket.gethostname()
         self.server_id = as_id(server_id or default_id, fallback="server")

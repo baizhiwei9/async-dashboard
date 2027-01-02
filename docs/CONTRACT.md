@@ -210,7 +210,15 @@ class StorageBackend:
 ```
 
 内置：`MemoryBackend`（默认）、`FileBackend`（JSON 快照 + 跨进程锁）、
-`backends.sqlite.SqliteBackend`（可选）。**框架不创建数据库**，用哪种由子类决定。
+`backends.sqlite.SqliteBackend`、`backends.mysql.MysqlBackend`（可选），以及
+`backends.dual.DualBackend`（SQLite + MySQL 同时写、主库读）。
+**框架不创建数据库**，用哪种由子类决定。
+
+`DualBackend` 在构造时对两个后端做真实的 put/get/list/delete 探测；任一库
+不可用或写读不一致就抛 `DualBackendError`，`AsyncDashboard` 直接起不来。
+配置为 `ASYNC_DASHBOARD_STATE='dual:{"primary":"sqlite","sqlite":"sqlite:/...","mysql":"mysql://..."}'`。
+`primary` 可切到 `mysql`，`bootstrap:true` 首次补齐 docs。详见
+[docs/DUAL_DB.md](DUAL_DB.md)。
 
 命名空间约定：`labels` / `panels` / `facts` / `servers` / `sync_state`。
 

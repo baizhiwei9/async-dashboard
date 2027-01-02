@@ -234,6 +234,7 @@ with lock.write():  # 写写互斥、读写互斥
 | `FileBackend` | 单 JSON 快照 + 跨进程锁，重启不丢，数据量小 |
 | `backends.sqlite.SqliteBackend` | 可选，给需要真正落库的子类 |
 | `backends.mysql.MysqlBackend` | 可选，MySQL/MariaDB（`pymysql` 驱动）；规格 `mysql://user:pw@host:3306/db` |
+| `backends.dual.DualBackend` | **SQLite + MySQL 双库**：两边都写、主库读；启动硬校验两边都能存取；规格见下 |
 
 选择权在子类：`AsyncDashboard(storage=FileBackend("/var/lib/dash/dash.json"))`。
 框架本身不创建任何数据库文件。
@@ -241,6 +242,26 @@ with lock.write():  # 写写互斥、读写互斥
 切库（SQLite → MySQL，只改配置）：`ASYNC_DASHBOARD_STATE=mysql://app:pw@127.0.0.1:3306/precious?charset=utf8mb4`
 （precious 页面的 `pages_service.sh` 从 `~/.config/stock-dashboard/db.env` 读 `PAGES_PRECIOUS_STATE`）。
 搬家脚本：`python3 migrate_backend.py --src sqlite:/path/precious.db --dst 'mysql://...'`（幂等，可先 `--dry-run`）。
+
+## SQLite + MySQL 双库（硬启动检查）
+
+要用「两个库同时入库、都随时可读，主库随时切 MySQL」，配一个 `dual:` 规格：
+
+```bash
+ASYNC_DASHBOARD_STATE='dual:{"primary":"sqlite","sqlite":"sqlite:/var/lib/dash/precious.db","mysql":"mysql://app:pw@127.0.0.1:3306/precious?charset=utf8mb4","bootstrap":true}'
+```
+
+- `put` / `delete` 两边都执行，任一边失败会尽力回滚并抛错；
+- `get` 先读主库，主库没有时再从另一个库补；`list` 是两边按 key 合并（主库优先）；
+- **启动检查**：`DualBackend.__init__` 对两个库各做一轮真实的
+  `put → get → list → delete + revision` 探测；任一库连不上、缺协议、
+  读回不一致或 revision 不递增，直接抛 `DualBackendError`，`AsyncDashboard`
+  起不来。不是告警，是硬失败；
+- `bootstrap:true` 首次启动把主库 `docs` 补到另一个库；之后随时把
+  `"primary"` 改成 `"mysql"` 重启即可切主库（两边已经同写）；
+- MySQL 需要 `pip install 'async-dashboard[mysql]'`（`pymysql`）；缺驱动同样启动失败。
+
+详细约束见 [docs/DUAL_DB.md](docs/DUAL_DB.md)。
 
 ## 范本样
 

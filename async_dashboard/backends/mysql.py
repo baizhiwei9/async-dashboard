@@ -193,6 +193,38 @@ class MysqlBackend(StorageBackend):
                 continue
         return out
 
+    def namespaces(self) -> List[str]:
+        self._ensure()
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT DISTINCT ns FROM docs ORDER BY ns")
+                return [str(r["ns"]) for r in (cur.fetchall() or [])]
+        except Exception:                               # noqa: BLE001
+            conn.rollback()
+            return []
+
+    def items(self, ns: str) -> List[tuple]:
+        """按 key 排序列出 ``(key, doc)``；双库 bootstrap 用。"""
+        self._ensure()
+        conn = self._conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT `key`, doc FROM docs WHERE ns=%s ORDER BY `key`",
+                    (ns,))
+                rows = cur.fetchall() or []
+        except Exception:                               # noqa: BLE001
+            conn.rollback()
+            return []
+        out = []
+        for r in rows:
+            try:
+                out.append((str(r["key"]), json.loads(r["doc"])))
+            except ValueError:
+                continue
+        return out
+
     def delete(self, ns: str, key: str) -> bool:
         self._ensure()
         conn = self._conn()

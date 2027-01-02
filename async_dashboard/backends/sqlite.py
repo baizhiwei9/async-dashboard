@@ -258,6 +258,34 @@ class SqliteBackend(StorageBackend):
                 continue
         return out
 
+    def namespaces(self) -> List[str]:
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                rows = conn.execute(
+                    "SELECT DISTINCT ns FROM docs ORDER BY ns").fetchall()
+                return [str(r["ns"]) for r in rows]
+            finally:
+                conn.close()
+
+    def items(self, ns: str) -> List[tuple]:
+        """按 key 排序列出 ``(key, doc)``；双库 bootstrap 用。"""
+        with self.lock.read():
+            conn = self._conn()
+            try:
+                rows = conn.execute(
+                    "SELECT key, doc FROM docs WHERE ns=? ORDER BY key",
+                    (ns,)).fetchall()
+            finally:
+                conn.close()
+        out = []
+        for r in rows:
+            try:
+                out.append((str(r["key"]), json.loads(r["doc"])))
+            except ValueError:
+                continue
+        return out
+
     def delete(self, ns: str, key: str) -> bool:
         with self.lock.write():
             conn = self._conn()

@@ -14,12 +14,14 @@
     revision()              单调递增的版本号，供长轮询判断“有没有新东西”
     wait(since, timeout)    异步等待版本变化（默认实现就是轮询，后端可覆盖）
 
-内置三个实现：
+内置实现：
 
 - ``MemoryBackend``：进程内字典，零依赖，默认。重启即清空，适合单机/演示/测试。
 - ``FileBackend``：一个 JSON 快照 + ``RWLock`` 跨进程读写锁，不引入数据库文件，
   适合“要重启不丢、但数据量不大”的看板。
 - ``backends.sqlite.SqliteBackend``：可选的 SQLite 实现，给需要真正落库的子类用。
+- ``backends.mysql.MysqlBackend``：可选的 MySQL/MariaDB 实现。
+- ``backends.dual.DualBackend``：SQLite + MySQL 同时写、主库读；构造时硬校验。
 
 选择权在子类：``AsyncDashboard(storage=...)``。框架不替任何子类决定持久化。
 """
@@ -69,6 +71,10 @@ class StorageBackend:
     def health(self) -> Dict[str, Any]:
         return {"backend": self.name, "revision": self.revision()}
 
+    def verify(self) -> None:
+        """启动自检钩子；默认后端没有额外能力要断言。"""
+        return None
+
     def close(self) -> None:
         return None
 
@@ -111,6 +117,15 @@ class MemoryBackend(StorageBackend):
             items = self._data.get(ns, {})
             return [_copy(v) for k, v in sorted(items.items())
                     if not prefix or k.startswith(prefix)]
+
+    def namespaces(self) -> List[str]:
+        with self._lock:
+            return sorted(k for k, v in self._data.items() if v)
+
+    def items(self, ns: str) -> List[tuple]:
+        """按 key 排序列出 ``(key, doc)``；双库 bootstrap 用。"""
+        with self._lock:
+            return [(k, _copy(v)) for k, v in sorted(self._data.get(ns, {}).items())]
 
     def delete(self, ns: str, key: str) -> bool:
         with self._cond:
@@ -232,6 +247,19 @@ class FileBackend(StorageBackend):
                 return [_copy(v) for k, v in sorted(items.items())
                         if not prefix or k.startswith(prefix)]
 
+    def namespaces(self) -> List[str]:
+        with self.lock.read():
+            self._reload()
+            with self._local:
+                return sorted(k for k, v in self._data.items() if v)
+
+    def items(self, ns: str) -> List[tuple]:
+        with self.lock.read():
+            self._reload()
+            with self._local:
+                return [(k, _copy(v)) for k, v in
+                        sorted((self._data.get(ns) or {}).items())]
+
     def delete(self, ns: str, key: str) -> bool:
         with self.lock.write():
             self._reload()
@@ -266,6 +294,8 @@ def backend_from_spec(spec: Any) -> StorageBackend:
     - "file:/path/x.json"  → FileBackend
     - "sqlite:/path/x.db"  → SqliteBackend（需要可选模块）
     - "mysql://user:pw@host:3306/db" → MysqlBackend（需要 pymysql）
+    - 'dual:{"sqlite":"sqlite:/path.db","mysql":"mysql://...","primary":"sqlite"}'
+      → SQLite + MySQL 同时写、主库读（缺一个就启动失败）
     - 已是 StorageBackend  → 原样返回
     """
     if isinstance(spec, StorageBackend):
@@ -278,6 +308,13 @@ def backend_from_spec(spec: Any) -> StorageBackend:
     if s.startswith("sqlite:"):
         from .backends.sqlite import SqliteBackend
         return SqliteBackend(s[7:])
+    if s.startswith("dual:"):
+        from .backends.dual import DualBackend, DualBackendError
+        try:
+            data = json.loads(s[5:].strip())
+        except ValueError as e:
+            raise DualBackendError("dual: 后面必须是 JSON：%s" % e) from e
+        return DualBackend.from_mapping(data)
     if s.startswith("mysql://") or s.startswith("mariadb://"):
         from .backends.mysql import MysqlBackend
         return MysqlBackend(s)
