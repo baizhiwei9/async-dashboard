@@ -129,7 +129,25 @@ class AsyncDashboard:
             else backend_from_spec(storage)
         if not hasattr(self.storage, "put"):
             self.storage = MemoryBackend()
+        # 数据库接口启动检查：双库后端会在这里硬校验两边都能写/读；
+        # 任一库不可用直接抛错，服务不带着「随时可切」的假象启动。
+        verify = getattr(self.storage, "verify", None)
+        if callable(verify):
+            verify()
         self.role = role if role in ("main", "distributed") else "main"
+        # 主站默认必须同时接 SQLite 和 MySQL：不是 dual 后端就不让起。
+        # 测试/一次性预览可显式设 ASYNC_DASHBOARD_REQUIRE_DUAL=0；生产不留默认豁免。
+        _required = str(os.environ.get("ASYNC_DASHBOARD_REQUIRE_DUAL") or "").strip().lower()
+        require_dual = (self.role == "main") if _required == "" else (
+            _required not in ("0", "false", "no", "off"))
+        if require_dual and not getattr(self.storage, "supports_dual", False):
+            from .backends.dual import DualBackendError
+            raise DualBackendError(
+                "主站启动要求 SQLite + MySQL 同时可用（dual 后端）；"
+                "当前存储 %s 不支持双库。请配置 "
+                "ASYNC_DASHBOARD_STATE='dual:{...}'（测试/预览可临时设 "
+                "ASYNC_DASHBOARD_REQUIRE_DUAL=0）"
+                % getattr(self.storage, "name", type(self.storage).__name__))
         default_id = "main" if self.role == "main" else socket.gethostname()
         self.server_id = as_id(server_id or default_id, fallback="server")
         self.machine = str(machine or os.environ.get("ASYNC_DASHBOARD_MACHINE")
