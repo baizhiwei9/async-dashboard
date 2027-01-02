@@ -31,9 +31,13 @@
 
 ```bash
 python -m async_dashboard demo -o demo.html         # 一页演示，覆盖所有窗口类型
-python -m async_dashboard serve --port 8790         # 空看板 + API
+ASYNC_DASHBOARD_REQUIRE_DUAL=0 \
+  python -m async_dashboard serve --port 8790       # 空看板 + API（本地演示）
 python -m async_dashboard render --storage file:/tmp/dash.json -o index.html
 ```
+
+正式主站（`role=main`）默认强制 SQLite + MySQL 双库；上面的空看板是本地
+演示，显式用 `ASYNC_DASHBOARD_REQUIRE_DUAL=0` 放开单库，正式环境不要带这个开关。
 
 作为库使用：
 
@@ -236,7 +240,8 @@ with lock.write():  # 写写互斥、读写互斥
 | `backends.mysql.MysqlBackend` | 可选，MySQL/MariaDB（`pymysql` 驱动）；规格 `mysql://user:pw@host:3306/db` |
 | `backends.dual.DualBackend` | **SQLite + MySQL 双库**：两边都写、主库读；启动硬校验两边都能存取；规格见下 |
 
-选择权在子类：`AsyncDashboard(storage=FileBackend("/var/lib/dash/dash.json"))`。
+选择权在子类：`AsyncDashboard(storage=FileBackend("/var/lib/dash/dash.json"), role="distributed")`
+（主站必须 dual；File/内存只给客户端/测试）。
 框架本身不创建任何数据库文件。
 
 切库（SQLite → MySQL，只改配置）：`ASYNC_DASHBOARD_STATE=mysql://app:pw@127.0.0.1:3306/precious?charset=utf8mb4`
